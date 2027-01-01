@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import type { KillSwitchState } from "../generated";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { DeviceCardView, KillSwitchState } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
 import { HALT_SOURCE_LABELS } from "../lib/catalog";
+import { detectMentionedNodes } from "../lib/nodePreview";
 import {
   IconBolt,
   IconBrand,
@@ -15,6 +16,8 @@ import {
 export type ViewMode = "grid" | "list";
 
 interface TopBarProps {
+  fleetId: string;
+  library: readonly DeviceCardView[];
   mode: ConnectionMode;
   viewMode: ViewMode;
   onViewModeChange: (next: ViewMode) => void;
@@ -31,6 +34,8 @@ interface TopBarProps {
 }
 
 export function TopBar({
+  fleetId,
+  library,
   mode,
   viewMode,
   onViewModeChange,
@@ -47,6 +52,11 @@ export function TopBar({
 }: TopBarProps) {
   const [broadcastText, setBroadcastText] = useState("");
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const detectedTargets = useMemo(
+    () => detectMentionedNodes(broadcastText, library),
+    [broadcastText, library],
+  );
 
   useEffect(() => {
     if (!quickOpen) {
@@ -115,6 +125,13 @@ export function TopBar({
               <IconBrand size={16} />
             </div>
             <span className="brand-title">AUTARKY CENTRAL</span>
+            <span
+              className="fleet-pill"
+              data-named={fleetId !== "default"}
+              title={`Active fleet namespace: ${fleetId}`}
+            >
+              Fleet: {fleetId}
+            </span>
             <span className="conn-pill" title="Transport status">
               <span className="conn-dot" data-mode={mode} />
               <span>{connectionLabel}</span>
@@ -203,19 +220,45 @@ export function TopBar({
                   </button>
                 </div>
 
-                <form className="broadcast-form" onSubmit={handleBroadcastSubmit}>
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={broadcastText}
-                    onChange={(event) => setBroadcastText(event.target.value)}
-                    placeholder="Broadcast command to fleet..."
-                    aria-label="Broadcast command"
-                  />
-                  <button type="submit" className="ghost-btn">
-                    Send
-                  </button>
-                </form>
+                <div className="broadcast-block">
+                  <form className="broadcast-form" onSubmit={handleBroadcastSubmit}>
+                    <input
+                      type="text"
+                      className="text-input"
+                      value={broadcastText}
+                      onChange={(event) => setBroadcastText(event.target.value)}
+                      placeholder="node 1 check tests, node 2 inspect logs, node 3 triage screen..."
+                      aria-label="Broadcast command"
+                    />
+                    <button type="submit" className="ghost-btn">
+                      Send
+                    </button>
+                  </form>
+                  {detectedTargets.length > 0 && (
+                    <div
+                      className="target-preview-strip"
+                      aria-label="Detected target nodes"
+                    >
+                      <span className="target-preview-label">Targets:</span>
+                      {detectedTargets.map((target) => (
+                        <span
+                          key={target.id}
+                          className="target-chip"
+                          data-online={target.online}
+                        >
+                          <span
+                            className="status-dot"
+                            data-online={target.online}
+                          />
+                          <span>
+                            {target.ordinal !== null ? `#${target.ordinal} ` : ""}
+                            {target.id}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 <div className="popover-row">
                   <div>

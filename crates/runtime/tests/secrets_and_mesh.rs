@@ -1,12 +1,15 @@
+use autarky_core::decisions::FleetIntent;
 use autarky_core::fleet::{
-    DeviceTier, HaltSource, KillSwitchLatch, MeshBindAddr, PairInviteUri, RoutePolicy,
+    DeviceTier, FleetId, HaltSource, KillSwitchLatch, MeshBindAddr, PairInviteUri, RoutePolicy,
     RoutePreference, ResolvedRoute, SpokeId,
 };
 use autarky_core::secrecy::{OpSecretRef, SealedSecret, SecretRedactor};
+use autarky_core::tasks::TaskId;
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuTelemetry, McuTransport, MAX_MCU_FRAME_BYTES};
 use autarky_runtime::mesh::{
     probe_route_candidates, MeshClient, MeshClientFrame, MeshError, MeshEvent, MeshServer,
-    PairTokenLedger, PeerAllowlist, PeerIdentity,
+    PairTokenLedger, PeerAllowlist, PeerIdentity, RemoteTaskOutcome, RemoteTaskProgress,
+    RemoteTaskRequest, MAX_SCREEN_FRAME_WIRE_BYTES,
 };
 use autarky_runtime::secrets::{
     decrypt_mcu_lease, CommandSpec, EnvBinding, HealthCheckFuture, LeaseTarget, LeaseTtl,
@@ -998,4 +1001,302 @@ async fn mesh_server_idle_timeout_disconnects_silent_peer() {
 
     drop(client);
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn mesh_dispatch_runs_parallel_across_spokes_cancels_and_fails_on_disconnect() {
+    let brain_id = PeerIdentity::generate();
+    let spoke_a_keys = PeerIdentity::generate();
+    let spoke_b_keys = PeerIdentity::generate();
+    let spoke_a = SpokeId::parse("node1-mac").expect("spoke a");
+    let spoke_b = SpokeId::parse("node2-mac").expect("spoke b");
+    let allowlist = PeerAllowlist::new();
+    allowlist.insert(spoke_a_keys.public_key_bytes(), spoke_a.clone());
+    allowlist.insert(spoke_b_keys.public_key_bytes(), spoke_b.clone());
+
+    let ledger = PairTokenLedger::new();
+    let studio_fleet = FleetId::parse("studio").expect("fleet id");
+    let invite = ledger.mint_for_fleet(
+        MeshBindAddr::parse("100.96.0.2:7421").expect("mesh addr"),
+        brain_id.public_key_bytes(),
+        DeviceTier::TierACompute,
+        Duration::from_secs(60),
+        now_ms(),
+        Some(studio_fleet.clone()),
+    );
+    assert_eq!(invite.fleet, Some(studio_fleet));
+
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id.clone(),
+        allowlist,
+        ledger,
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind server");
+    let handle = Arc::new(server.spawn().expect("spawn server"));
+
+    let client_a = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_a_keys,
+        spoke_a.clone(),
+    )
+    .await
+    .expect("connect spoke a");
+    let mut client_b = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_b_keys,
+        spoke_b.clone(),
+    )
+    .await
+    .expect("connect spoke b");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !(handle.is_peer_connected(&spoke_a) && handle.is_peer_connected(&spoke_b)) {
+        assert!(Instant::now() < wait_deadline, "peers did not register");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (mut reader_a, tx_a) = client_a.split();
+    let (progress_tx_a, mut progress_rx_a) = tokio::sync::mpsc::channel(8);
+    let handle_a = Arc::clone(&handle);
+    let spoke_a_clone = spoke_a.clone();
+    let dispatch_a = tokio::spawn(async move {
+        handle_a
+            .dispatch_task(
+                &spoke_a_clone,
+                TaskId(101),
+                RemoteTaskRequest::ExecuteIntent {
+                    intent: FleetIntent::CheckTests,
+                    instruction: "slow task".to_string(),
+                },
+                Some(progress_tx_a),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+
+    let handle_b = Arc::clone(&handle);
+    let spoke_b_clone = spoke_b.clone();
+    let dispatch_b = tokio::spawn(async move {
+        handle_b
+            .dispatch_task(
+                &spoke_b_clone,
+                TaskId(202),
+                RemoteTaskRequest::ExecuteIntent {
+                    intent: FleetIntent::InspectLogs,
+                    instruction: "fast task".to_string(),
+                },
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+    });
+
+    let frame_a = tokio::time::timeout(Duration::from_secs(2), reader_a.recv_frame())
+        .await
+        .expect("spoke a recv timeout")
+        .expect("spoke a recv");
+    assert!(matches!(
+        frame_a,
+        MeshClientFrame::TaskDispatch {
+            task_id: TaskId(101),
+            ..
+        }
+    ));
+    tx_a.send_task_progress(TaskId(101), RemoteTaskProgress::Started)
+        .await
+        .expect("send progress");
+
+    let frame_b = tokio::time::timeout(Duration::from_secs(2), client_b.recv_frame())
+        .await
+        .expect("spoke b recv timeout")
+        .expect("spoke b recv");
+    assert!(matches!(
+        frame_b,
+        MeshClientFrame::TaskDispatch {
+            task_id: TaskId(202),
+            ..
+        }
+    ));
+
+    client_b
+        .send_task_result(
+            TaskId(202),
+            RemoteTaskOutcome::Summary {
+                text: "fast ok".to_string(),
+                latency_ms: 12,
+            },
+        )
+        .await
+        .expect("spoke b send result");
+
+    let outcome_b = tokio::time::timeout(Duration::from_secs(1), dispatch_b)
+        .await
+        .expect("dispatch b must finish while a is blocked")
+        .expect("join b")
+        .expect("outcome b ok");
+    assert_eq!(
+        outcome_b,
+        RemoteTaskOutcome::Summary {
+            text: "fast ok".to_string(),
+            latency_ms: 12,
+        }
+    );
+
+    let progress = tokio::time::timeout(Duration::from_secs(1), progress_rx_a.recv())
+        .await
+        .expect("progress recv timeout")
+        .expect("progress item");
+    assert_eq!(progress, RemoteTaskProgress::Started);
+
+    assert!(handle.cancel_task(&spoke_a, TaskId(101), "operator cancelled"));
+    let cancel_frame = tokio::time::timeout(Duration::from_secs(1), reader_a.recv_frame())
+        .await
+        .expect("cancel recv timeout")
+        .expect("cancel frame");
+    assert_eq!(
+        cancel_frame,
+        MeshClientFrame::TaskCancel {
+            task_id: TaskId(101),
+            reason: "operator cancelled".to_string(),
+        }
+    );
+
+    tx_a.send_task_result(TaskId(101), RemoteTaskOutcome::Cancelled)
+        .await
+        .expect("send cancelled result");
+    let outcome_a = dispatch_a
+        .await
+        .expect("join a")
+        .expect("outcome a ok");
+    assert_eq!(outcome_a, RemoteTaskOutcome::Cancelled);
+
+    let oversized_err = client_b
+        .send_task_result(
+            TaskId(999),
+            RemoteTaskOutcome::ScreenCaptured {
+                app_name: "Ghostty".to_string(),
+                bundle_id: None,
+                window_title: "term".to_string(),
+                width: 960,
+                height: 540,
+                jpeg_bytes: vec![0u8; MAX_SCREEN_FRAME_WIRE_BYTES + 1],
+                frame_sha256: [0u8; 32],
+                captured_at_ms: 1,
+            },
+        )
+        .await
+        .expect_err("oversized frame must be rejected");
+    assert!(matches!(oversized_err, MeshError::FrameTooLarge { .. }));
+
+    let handle_disc = Arc::clone(&handle);
+    let spoke_b_disc = spoke_b.clone();
+    let disc_start = Instant::now();
+    let dispatch_disc = tokio::spawn(async move {
+        handle_disc
+            .dispatch_task(
+                &spoke_b_disc,
+                TaskId(303),
+                RemoteTaskRequest::CaptureScreenForTriage {
+                    state_prefix: "test".to_string(),
+                },
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+    });
+    let frame_disc = tokio::time::timeout(Duration::from_secs(2), client_b.recv_frame())
+        .await
+        .expect("disc frame timeout")
+        .expect("disc frame");
+    assert!(matches!(
+        frame_disc,
+        MeshClientFrame::TaskDispatch {
+            task_id: TaskId(303),
+            ..
+        }
+    ));
+    drop(client_b);
+    let disc_err = tokio::time::timeout(Duration::from_secs(1), dispatch_disc)
+        .await
+        .expect("disconnect must fail dispatch immediately")
+        .expect("join disc")
+        .expect_err("expected PeerDisconnected");
+    assert!(disc_start.elapsed() < Duration::from_secs(2));
+    assert!(matches!(disc_err, MeshError::PeerDisconnected(ref id) if id == &spoke_b));
+
+    let mut reconnected = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_a_keys,
+        spoke_a.clone(),
+    )
+    .await
+    .expect("reconnect spoke a");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(reader_a);
+    drop(tx_a);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        handle.is_peer_connected(&spoke_a),
+        "dropping old socket must not evict newer reconnected socket"
+    );
+
+    let handle_reconn = Arc::clone(&handle);
+    let spoke_a_reconn = spoke_a.clone();
+    let dispatch_reconn = tokio::spawn(async move {
+        handle_reconn
+            .dispatch_task(
+                &spoke_a_reconn,
+                TaskId(404),
+                RemoteTaskRequest::ExecuteIntent {
+                    intent: FleetIntent::StatusSummary,
+                    instruction: "after reconnect".to_string(),
+                },
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+    });
+    let reconn_frame = tokio::time::timeout(Duration::from_secs(1), reconnected.recv_frame())
+        .await
+        .expect("reconnected recv timeout")
+        .expect("reconnected frame");
+    assert!(matches!(
+        reconn_frame,
+        MeshClientFrame::TaskDispatch {
+            task_id: TaskId(404),
+            ..
+        }
+    ));
+    reconnected
+        .send_task_result(
+            TaskId(404),
+            RemoteTaskOutcome::Summary {
+                text: "reconnected ok".to_string(),
+                latency_ms: 5,
+            },
+        )
+        .await
+        .expect("send reconnected result");
+    let reconn_outcome = dispatch_reconn
+        .await
+        .expect("join reconn")
+        .expect("reconn outcome ok");
+    assert_eq!(
+        reconn_outcome,
+        RemoteTaskOutcome::Summary {
+            text: "reconnected ok".to_string(),
+            latency_ms: 5,
+        }
+    );
+
+    drop(reconnected);
+    if let Ok(owned) = Arc::try_unwrap(handle) {
+        owned.shutdown();
+    }
 }

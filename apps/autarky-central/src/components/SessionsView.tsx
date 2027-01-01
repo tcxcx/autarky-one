@@ -198,9 +198,21 @@ export function SessionsView({
                 </div>
               )}
 
-              {lastVerdict ? (
+              {lastVerdict ? (() => {
+                const verdictSpokeId = lastVerdict.spokeId;
+                return (
                 <div className="triage-verdict">
                   <div className="badge-cluster">
+                    {verdictSpokeId && (
+                      <button
+                        type="button"
+                        className="mono-tag"
+                        style={{ cursor: "pointer" }}
+                        onClick={() => onOpenSpoke(verdictSpokeId)}
+                      >
+                        {verdictSpokeId}
+                      </button>
+                    )}
                     {lastVerdict.blockedByPrivacy ? (
                       <span className="badge" data-tone="warn">
                         Blocked by privacy boundary
@@ -232,7 +244,8 @@ export function SessionsView({
                     <div className="triage-summary">{lastVerdict.summaryLabel}</div>
                   )}
                 </div>
-              ) : (
+                );
+              })() : (
                 <div className="triage-empty">
                   No verdict recorded yet. Run Triage now to inspect the active screen via Clef-Flash.
                 </div>

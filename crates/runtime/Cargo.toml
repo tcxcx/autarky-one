@@ -7,8 +7,12 @@ license.workspace = true
 [features]
 default = ["brain-full"]
 brain-full = ["spoke", "decisions", "voice"]
-spoke = ["edge", "orca"]
+spoke = ["edge", "orca", "screen-capture"]
 edge = ["secrets", "mesh", "mcu"]
+screen-capture = [
+    "dep:rand_core",
+    "dep:tokio",
+]
 secrets = [
     "dep:chacha20poly1305",
     "dep:keyring",
@@ -23,6 +27,7 @@ mesh = [
     "dep:base64",
     "dep:ed25519-dalek",
     "dep:futures-util",
+    "dep:libc",
     "dep:rand_core",
     "dep:serde",
     "dep:serde_json",
@@ -45,12 +50,14 @@ orca = [
 ]
 decisions = [
     "dep:base64",
+    "dep:futures-util",
     "dep:rand_core",
     "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
     "dep:tokio",
     "dep:zeroize",
+    "screen-capture",
 ]
 voice = [
     "dep:base64",

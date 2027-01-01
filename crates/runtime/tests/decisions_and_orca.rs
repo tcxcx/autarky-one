@@ -1,5 +1,6 @@
 use autarky_core::decisions::{
-    CompiledSystemPrefix, ConfidenceGate, DecisionOutcome, FleetIntent,
+    ClauseDecision, CompiledSystemPrefix, ConfidenceGate, DecisionOutcome, DecisionSource,
+    FleetIntent,
 };
 use autarky_core::fleet::{FleetRoster, HaltSource, KillSwitchLatch, SpokeId, TopologyNode};
 use autarky_core::secrecy::{ScrubbedText, SealedSecret, SecretRedactor};
@@ -656,4 +657,234 @@ async fn live_qwen3_metal_decisions_latency_accuracy_and_clean_drop() {
         .map(|s| s.success())
         .unwrap_or(false);
     assert!(!still_alive, "llama-server pid {pid} survived supervisor drop");
+}
+
+#[tokio::test]
+async fn decision_engine_decide_batch_runs_four_clauses_in_parallel_and_preempts_halt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut roster = sample_roster();
+    roster.nodes.push(TopologyNode {
+        id: SpokeId::parse("node4-pi").expect("node4"),
+        display_name: "Node 4 Pi".to_string(),
+        ordinal: Some(4),
+        aliases: vec!["pi".to_string()],
+        dual_boot_pair: None,
+        online: true,
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind parallel mock llama");
+    let port = listener.local_addr().expect("mock addr").port();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let in_flight_task = Arc::clone(&in_flight);
+    let max_conc_task = Arc::clone(&max_concurrent);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let in_flight = Arc::clone(&in_flight_task);
+            let max_conc = Arc::clone(&max_conc_task);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                while let Ok(n) = socket.read(&mut chunk).await {
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let req: Value = serde_json::from_slice(&buf[end..]).unwrap_or(Value::Null);
+                let user_msg = req["messages"][1]["content"].as_str().unwrap_or("");
+                let cmd_line = user_msg
+                    .lines()
+                    .find(|line| line.starts_with("Command:"))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_conc.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let (token, top_lp, runner_token, runner_lp) = if cmd_line.contains("halt") {
+                    if cmd_line.contains("maybe") {
+                        ("H", -0.20, "S", -1.30)
+                    } else {
+                        ("H", -0.02, "S", -3.50)
+                    }
+                } else if cmd_line.contains("test") {
+                    ("T", -0.03, "S", -3.20)
+                } else if cmd_line.contains("log") {
+                    ("L", -0.03, "S", -3.20)
+                } else if cmd_line.contains("sync") || cmd_line.contains("git") {
+                    ("G", -0.03, "S", -3.20)
+                } else {
+                    ("S", -0.03, "T", -3.20)
+                };
+
+                let response_body = json!({
+                    "choices": [{
+                        "logprobs": {
+                            "content": [{
+                                "token": token,
+                                "logprob": top_lp,
+                                "top_logprobs": [
+                                    { "token": token, "logprob": top_lp },
+                                    { "token": runner_token, "logprob": runner_lp }
+                                ]
+                            }]
+                        }
+                    }]
+                });
+                let encoded = serde_json::to_vec(&response_body).expect("encode resp");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    encoded.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.write_all(&encoded).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let engine = DecisionEngine::with_endpoint(
+        format!("http://127.0.0.1:{port}"),
+        DecisionEngineConfig::phase1_qwen3_local(),
+        KillSwitchLatch::new(),
+    )
+    .expect("build batch engine");
+
+    let batch = engine
+        .decide_batch(
+            &ScrubbedText::from_static(
+                "run tests on node 1, inspect logs on node 2, sync git on node 3, and check status on node 4",
+            ),
+            &roster,
+            None,
+        )
+        .await
+        .expect("batch decision ok");
+
+    assert_eq!(batch.source, DecisionSource::LogprobModel);
+    assert_eq!(batch.clauses.len(), 4);
+    assert!(
+        max_concurrent.load(Ordering::SeqCst) >= 2,
+        "expected parallel clause classification, observed max_concurrent={}",
+        max_concurrent.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        batch.focus_sheet.as_ref().map(SpokeId::as_str),
+        Some("node1-mac")
+    );
+    let intents: Vec<(FleetIntent, String)> = batch
+        .clauses
+        .iter()
+        .map(|clause| match clause {
+            ClauseDecision::Execute {
+                intent, targets, ..
+            } => (*intent, targets[0].as_str().to_string()),
+            other => panic!("expected Execute clause, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        intents,
+        vec![
+            (FleetIntent::CheckTests, "node1-mac".to_string()),
+            (FleetIntent::InspectLogs, "node2-mac".to_string()),
+            (FleetIntent::SyncGit, "node3-win".to_string()),
+            (FleetIntent::StatusSummary, "node4-pi".to_string()),
+        ]
+    );
+
+    let halted_batch = engine
+        .decide_batch(
+            &ScrubbedText::from_static("run tests on node 1 and halt everything"),
+            &roster,
+            None,
+        )
+        .await
+        .expect("halt preemption batch ok");
+    assert_eq!(halted_batch.source, DecisionSource::LogprobModel);
+    assert_eq!(halted_batch.focus_sheet, None);
+    assert!(halted_batch.all_targets.is_empty());
+    assert_eq!(halted_batch.clauses.len(), 1);
+    assert!(matches!(
+        &halted_batch.clauses[0],
+        ClauseDecision::Execute {
+            intent: FleetIntent::HaltAutomation,
+            targets,
+            ..
+        } if targets.is_empty()
+    ));
+
+    let uncertain_halt_batch = engine
+        .decide_batch(
+            &ScrubbedText::from_static("run tests on node 1 and maybe halt"),
+            &roster,
+            None,
+        )
+        .await
+        .expect("uncertain halt batch ok");
+    assert_eq!(uncertain_halt_batch.clauses.len(), 2);
+    assert!(matches!(
+        &uncertain_halt_batch.clauses[0],
+        ClauseDecision::Execute {
+            intent: FleetIntent::CheckTests,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &uncertain_halt_batch.clauses[1],
+        ClauseDecision::Clarify { .. }
+    ));
+
+    let dedup_batch = engine
+        .decide_batch(
+            &ScrubbedText::from_static("node 1 brain check tests"),
+            &roster,
+            None,
+        )
+        .await
+        .expect("dedup batch ok");
+    assert_eq!(dedup_batch.clauses.len(), 1);
+    match &dedup_batch.clauses[0] {
+        ClauseDecision::Execute {
+            intent: FleetIntent::CheckTests,
+            targets,
+            ..
+        } => {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].as_str(), "node1-mac");
+        }
+        other => panic!("expected deduplicated Execute clause, got {other:?}"),
+    }
+
+    server.abort();
 }

@@ -14,6 +14,9 @@ pub fn enabled_profile() -> &'static str {
 pub mod fs_util;
 
 #[cfg(feature = "mesh")]
+pub mod fleet_lock;
+
+#[cfg(feature = "mesh")]
 pub mod mesh;
 
 #[cfg(feature = "secrets")]
@@ -28,7 +31,7 @@ pub mod orca;
 #[cfg(feature = "decisions")]
 pub mod decisions;
 
-#[cfg(feature = "decisions")]
+#[cfg(feature = "screen-capture")]
 pub mod screen;
 
 #[cfg(feature = "voice")]

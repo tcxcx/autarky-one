@@ -3,10 +3,13 @@ import type {
   DeviceClass,
   DeviceTier,
   DiscoverySource,
+  FleetIntent,
   HaltSource,
+  NodeTaskStatus,
   RoutePolicy,
   ScreenAction,
   SessionStatus,
+  TaskExecutionLocation,
   ThemePreset,
 } from "../generated";
 
@@ -264,6 +267,43 @@ export const SCREEN_ACTION_META: Record<
   prompt_user: { label: "Prompt User", tone: "warn" },
   alert_halted: { label: "Alert Halted", tone: "bad" },
 };
+
+export const INTENT_META: Record<
+  FleetIntent,
+  { label: string; shortLabel: string; tone: "ok" | "muted" | "warn" | "bad" | "info" | "accent" }
+> = {
+  check_tests: { label: "Check Tests", shortLabel: "Tests", tone: "info" },
+  inspect_logs: { label: "Inspect Logs", shortLabel: "Logs", tone: "accent" },
+  focus_node: { label: "Focus Node", shortLabel: "Focus", tone: "accent" },
+  sync_git: { label: "Sync Git", shortLabel: "Git", tone: "info" },
+  status_summary: { label: "Status", shortLabel: "Status", tone: "ok" },
+  halt_automation: { label: "Halt", shortLabel: "Halt", tone: "bad" },
+  screen_triage: { label: "Screen Triage", shortLabel: "Triage", tone: "warn" },
+};
+
+export const TASK_STATUS_META: Record<
+  NodeTaskStatus,
+  { label: string; tone: "ok" | "muted" | "warn" | "bad" | "info" | "accent" }
+> = {
+  queued: { label: "Queued", tone: "info" },
+  running: { label: "Running", tone: "accent" },
+  succeeded: { label: "Succeeded", tone: "ok" },
+  failed: { label: "Failed", tone: "bad" },
+  cancelled: { label: "Cancelled", tone: "muted" },
+  halted: { label: "Halted", tone: "bad" },
+};
+
+export const TASK_LOCATION_LABELS: Record<TaskExecutionLocation, string> = {
+  local_brain: "Local Brain",
+  remote_mesh: "Remote Mesh",
+};
+
+export const QUICK_NODE_TASKS: readonly { intent: FleetIntent; label: string }[] = [
+  { intent: "check_tests", label: "Check Tests" },
+  { intent: "inspect_logs", label: "Inspect Logs" },
+  { intent: "status_summary", label: "Status" },
+  { intent: "screen_triage", label: "Screen Triage" },
+];
 
 export const HALT_SOURCE_LABELS: Record<HaltSource, string> = {
   local_hotkey: "Hardware hotkey",

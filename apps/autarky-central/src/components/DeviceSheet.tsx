@@ -1,14 +1,23 @@
+import { useEffect, useState } from "react";
 import type {
   CapabilityAction,
+  DeviceCardView,
   DeviceDetailView,
+  FleetIntent,
   RoutePolicy,
+  TaskId,
 } from "../generated";
 import {
   CAPABILITY_META,
   CAPABILITY_SUPPORT,
   CLASS_META,
+  INTENT_META,
+  QUICK_NODE_TASKS,
   ROUTE_OPTIONS,
   routePolicyKey,
+  SCREEN_ACTION_META,
+  TASK_LOCATION_LABELS,
+  TASK_STATUS_META,
   transportTone,
 } from "../lib/catalog";
 import { DeviceIllustration } from "./DeviceIllustration";
@@ -16,23 +25,51 @@ import { IconChevronRight, IconClose, IconKey, IconShield } from "./Icons";
 
 interface DeviceSheetProps {
   detail: DeviceDetailView;
+  batchTargets: readonly DeviceCardView[];
   halted: boolean;
   onClose: () => void;
+  onSwitchNode: (spokeId: string) => void;
   onSetRoute: (spokeId: string, route: RoutePolicy) => void;
   onTriggerCapability: (spokeId: string, capability: CapabilityAction) => void;
+  onDispatchTask: (spokeId: string, intent: FleetIntent, instruction: string | null) => void;
+  onSubmitNodePrompt: (spokeId: string, text: string) => void;
+  onCancelTask: (spokeId: string, taskId: TaskId) => void;
 }
 
 export function DeviceSheet({
   detail,
+  batchTargets,
   halted,
   onClose,
+  onSwitchNode,
   onSetRoute,
   onTriggerCapability,
+  onDispatchTask,
+  onSubmitNodePrompt,
+  onCancelTask,
 }: DeviceSheetProps) {
   const { card } = detail;
+  const [promptText, setPromptText] = useState("");
+
+  useEffect(() => {
+    setPromptText("");
+  }, [card.id]);
+
   const classMeta = CLASS_META[card.class];
   const currentRouteKey = routePolicyKey(card.routePolicy);
   const tone = transportTone(card.activeTransport, card.online);
+  const activeTask = card.evaristo.activeTask;
+  const lastVerdict = card.evaristo.lastScreenVerdict;
+
+  const handlePromptSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmed = promptText.trim();
+    if (halted || trimmed.length === 0) {
+      return;
+    }
+    onSubmitNodePrompt(card.id, trimmed);
+    setPromptText("");
+  };
 
   return (
     <div
@@ -61,6 +98,9 @@ export function DeviceSheet({
                   data-pulse={card.evaristoActive && card.online}
                 />
                 <h2 className="sheet-title">{card.name}</h2>
+                {card.ordinal !== null && (
+                  <span className="ordinal-tag">#{card.ordinal}</span>
+                )}
               </div>
               <p className="sheet-sub">{detail.osSummary}</p>
               <div className="endpoint-row" style={{ marginTop: "7px" }}>
@@ -90,6 +130,41 @@ export function DeviceSheet({
         </div>
 
         <div className="modal-body">
+          {batchTargets.length > 1 && (
+            <div
+              className="batch-switcher"
+              role="navigation"
+              aria-label="Active batch targets"
+            >
+              <span className="batch-switcher-label">Active batch:</span>
+              <div className="batch-pill-row">
+                {batchTargets.map((target) => {
+                  const isCurrent = target.id === card.id;
+                  return (
+                    <button
+                      key={target.id}
+                      type="button"
+                      className="batch-pill"
+                      data-active={isCurrent}
+                      aria-current={isCurrent ? "true" : undefined}
+                      onClick={() => onSwitchNode(target.id)}
+                    >
+                      <span
+                        className="batch-dot"
+                        data-busy={target.evaristo.busy}
+                        data-online={target.online}
+                      />
+                      <span>
+                        {target.ordinal !== null ? `#${target.ordinal} ` : ""}
+                        {target.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {(detail.chipSummary || detail.loadPct !== null || detail.batteryPct !== null) && (
             <section>
               <h3 className="section-label">Hardware Telemetry</h3>
@@ -138,6 +213,175 @@ export function DeviceSheet({
               )}
             </section>
           )}
+
+          <section className="evaristo-node-section" aria-label="Node Evaristo">
+            <div className="node-section-head">
+              <h3 className="section-label" style={{ margin: 0 }}>
+                Node Evaristo
+              </h3>
+              <span
+                className="badge"
+                data-tone={
+                  activeTask
+                    ? activeTask.status === "queued"
+                      ? "info"
+                      : "accent"
+                    : "muted"
+                }
+              >
+                {activeTask
+                  ? `${TASK_STATUS_META[activeTask.status].label}${
+                      card.evaristo.queuedCount > 0
+                        ? ` +${card.evaristo.queuedCount} queued`
+                        : ""
+                    }`
+                  : "Idle"}
+              </span>
+            </div>
+
+            <form className="node-prompt-form" onSubmit={handlePromptSubmit}>
+              <input
+                type="text"
+                className="text-input"
+                value={promptText}
+                onChange={(event) => setPromptText(event.target.value)}
+                placeholder={`Direct task to ${card.name}...`}
+                aria-label={`Direct task to ${card.name}`}
+                disabled={halted}
+              />
+              <button
+                type="submit"
+                className="primary-btn"
+                disabled={halted || promptText.trim().length === 0}
+              >
+                Send
+              </button>
+            </form>
+
+            <div className="quick-task-row" role="group" aria-label={`Quick tasks for ${card.name}`}>
+              {QUICK_NODE_TASKS.map((item) => (
+                <button
+                  key={item.intent}
+                  type="button"
+                  className="ghost-btn quick-task-btn"
+                  disabled={halted}
+                  aria-label={`${item.label} on ${card.name}`}
+                  onClick={() => onDispatchTask(card.id, item.intent, null)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {activeTask && (
+              <div className="active-task-banner" role="status" aria-live="polite">
+                <div className="active-task-head">
+                  <div className="badge-cluster">
+                    <span
+                      className="badge"
+                      data-tone={TASK_STATUS_META[activeTask.status].tone}
+                    >
+                      {TASK_STATUS_META[activeTask.status].label}
+                    </span>
+                    <span className="badge" data-tone={INTENT_META[activeTask.intent].tone}>
+                      {INTENT_META[activeTask.intent].label}
+                    </span>
+                    <span className="mono-tag">
+                      {TASK_LOCATION_LABELS[activeTask.location]}
+                    </span>
+                    {card.evaristo.queuedCount > 0 && (
+                      <span className="mono-tag">+{card.evaristo.queuedCount} queued</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="danger-btn quick-cancel-btn"
+                    aria-label={`Cancel ${INTENT_META[activeTask.intent].label} on ${card.name}`}
+                    onClick={() => onCancelTask(card.id, activeTask.taskId)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="active-task-text">{activeTask.instruction}</div>
+                {activeTask.summary && activeTask.summary.trim().length > 0 && (
+                  <div className="task-row-summary">{activeTask.summary}</div>
+                )}
+              </div>
+            )}
+
+            {lastVerdict && (
+              <div className="node-verdict-box" aria-label={`Last screen triage for ${card.name}`}>
+                <div className="node-verdict-label">Last Screen Triage</div>
+                <div className="badge-cluster">
+                  {lastVerdict.blockedByPrivacy ? (
+                    <span className="badge" data-tone="warn">
+                      Blocked by privacy boundary
+                    </span>
+                  ) : (
+                    <>
+                      <span
+                        className="badge"
+                        data-tone={SCREEN_ACTION_META[lastVerdict.recommendedAction].tone}
+                      >
+                        {SCREEN_ACTION_META[lastVerdict.recommendedAction].label}
+                      </span>
+                      <span className="mono-tag">
+                        {Math.round(lastVerdict.actionableProb * 100)}% actionable
+                      </span>
+                      <span className="mono-tag">
+                        {lastVerdict.urgencyScore.toFixed(1)} / 4.0
+                      </span>
+                      <span className="mono-tag">{lastVerdict.latencyMs} ms</span>
+                    </>
+                  )}
+                  {lastVerdict.appName.trim().length > 0 && (
+                    <span className="mono-tag">{lastVerdict.appName}</span>
+                  )}
+                </div>
+                {lastVerdict.summaryLabel.trim().length > 0 && (
+                  <div className="triage-summary">{lastVerdict.summaryLabel}</div>
+                )}
+              </div>
+            )}
+
+            <div className="recent-tasks-block">
+              <div className="node-verdict-label">Recent Node Tasks</div>
+              {detail.recentTasks.length === 0 ? (
+                <div className="triage-empty">No recent node tasks yet.</div>
+              ) : (
+                <div className="recent-tasks-list">
+                  {detail.recentTasks.map((task) => {
+                    const statusMeta = TASK_STATUS_META[task.status];
+                    const intentMeta = INTENT_META[task.intent];
+                    return (
+                      <div className="task-row" key={task.taskId}>
+                        <div className="task-row-head">
+                          <div className="badge-cluster">
+                            <span className="badge" data-tone={intentMeta.tone}>
+                              {intentMeta.shortLabel}
+                            </span>
+                            <span className="badge" data-tone={statusMeta.tone}>
+                              {statusMeta.label}
+                            </span>
+                            <span className="mono-tag">
+                              {TASK_LOCATION_LABELS[task.location]}
+                            </span>
+                          </div>
+                          {task.latencyMs !== null && (
+                            <span className="latency-pill">{task.latencyMs} ms</span>
+                          )}
+                        </div>
+                        <div className="task-row-text">{task.instruction}</div>
+                        {task.summary && task.summary.trim().length > 0 && (
+                          <div className="task-row-summary">{task.summary}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
 
           <section>
             <h3 className="section-label">Capabilities</h3>

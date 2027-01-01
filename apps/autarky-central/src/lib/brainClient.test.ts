@@ -18,7 +18,10 @@ import {
   connectBrainClient,
   isSnapshot,
   isUiEvent,
+  loadStoredTheme,
   MAX_RECENT_TURNS,
+  saveStoredTheme,
+  themeStorageKeyForFleet,
   type ConnectionMode,
   type FleetClientState,
 } from "./brainClient";
@@ -645,6 +648,41 @@ describe("applyLocalCommand", () => {
         high: true,
       }),
     ).toBe(initial);
+  });
+});
+
+describe("fleet-scoped theme storage", () => {
+  test("keys theme persistence by fleetId without cross-fleet collisions", () => {
+    const originalWindow = globalThis.window;
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        localStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, val: string) => {
+            store.set(key, val);
+          },
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      expect(themeStorageKeyForFleet("studio")).toBe("autarky_theme_studio");
+      expect(themeStorageKeyForFleet("lab")).toBe("autarky_theme_lab");
+      saveStoredTheme("gruvbox", "studio");
+      saveStoredTheme("everforest", "lab");
+      expect(loadStoredTheme("studio")).toBe("gruvbox");
+      expect(loadStoredTheme("lab")).toBe("everforest");
+      expect(loadStoredTheme("default")).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });
 

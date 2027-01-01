@@ -1,7 +1,9 @@
 use autarky_core::fleet::SerialPortPath;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -22,6 +24,8 @@ pub enum McuError {
     Io(#[from] std::io::Error),
     #[error("MCU operation timed out after {0:?}")]
     Timeout(Duration),
+    #[error("serial port {0} is busy")]
+    PortBusy(String),
     #[cfg(feature = "secrets")]
     #[error("lease error: {0}")]
     Lease(#[from] SecretsError),
@@ -225,9 +229,25 @@ impl McuBridge {
     ) -> Result<McuTelemetry, McuError> {
         #[cfg(unix)]
         {
+            let started = Instant::now();
+            let lock = serial_port_lock(port);
+            let _guard = tokio::time::timeout(io_timeout, lock.lock())
+                .await
+                .map_err(|_| McuError::Timeout(io_timeout))?;
+            let Some(remaining) = io_timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(McuError::Timeout(io_timeout));
+            };
             let file = open_serial_port_raw(Path::new(port.as_str()))?;
             let mut async_file = AsyncSerialFile::new(file)?;
-            Self::send_command_io(&mut async_file, command, io_timeout).await
+            Self::send_command_io(&mut async_file, command, remaining)
+                .await
+                .map_err(|err| match err {
+                    McuError::Timeout(_) => McuError::Timeout(io_timeout),
+                    other => other,
+                })
         }
         #[cfg(not(unix))]
         {
@@ -241,21 +261,50 @@ impl McuBridge {
 }
 
 #[cfg(unix)]
-fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, std::io::Error> {
+fn serial_port_lock(port: &SerialPortPath) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let table = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(port.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+#[cfg(unix)]
+fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, McuError> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+            return Err(McuError::PortBusy(path.display().to_string()));
+        }
+        Err(err) => return Err(McuError::Io(err)),
+    };
 
     let fd = file.as_raw_fd();
     if unsafe { libc::isatty(fd) } == 1 {
+        if unsafe { libc::ioctl(fd, libc::TIOCEXCL as _, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                return Err(McuError::PortBusy(path.display().to_string()));
+            }
+            return Err(McuError::Io(err));
+        }
         let mut termios: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(McuError::Io(std::io::Error::last_os_error()));
         }
         unsafe { libc::cfmakeraw(&mut termios) };
         termios.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
@@ -265,13 +314,13 @@ fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, std::io::Error> {
         termios.c_cc[libc::VMIN] = 1;
         termios.c_cc[libc::VTIME] = 0;
         if unsafe { libc::cfsetispeed(&mut termios, libc::B115200) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(McuError::Io(std::io::Error::last_os_error()));
         }
         if unsafe { libc::cfsetospeed(&mut termios, libc::B115200) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(McuError::Io(std::io::Error::last_os_error()));
         }
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(McuError::Io(std::io::Error::last_os_error()));
         }
     }
 
