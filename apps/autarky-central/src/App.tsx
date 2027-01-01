@@ -299,9 +299,21 @@ export function App() {
         closeDevice();
         setSessionSpokeFilter(spokeId);
         setActiveTab("sessions");
+        return;
+      }
+      if (capability === "screen_share") {
+        setOpenCardMenuId(null);
+        closeDevice();
+        setActiveTab("sessions");
+        if (!client.snapshot.killSwitch.halted) {
+          dispatchCommand({ type: "trigger_screen_triage" });
+          showToast("Clef-Flash screen triage requested.");
+        } else {
+          showToast("Fleet is halted. Reset kill-switch to triage.", "error");
+        }
       }
     },
-    [closeDevice],
+    [client.snapshot.killSwitch.halted, closeDevice, dispatchCommand, showToast],
   );
 
   const handleSelectTierFilter = useCallback((tier: DeviceTier | "all") => {
@@ -566,9 +578,19 @@ export function App() {
         {activeTab === "nearby" && (
           <NearbyView
             candidates={client.snapshot.nearby}
+            mcuPorts={client.snapshot.mcuPorts}
+            halted={client.snapshot.killSwitch.halted}
             onPair={(candidateId, name) => {
               dispatchCommand({ type: "pair_nearby", candidateId, name });
               showToast(`Paired ${name} into Library.`);
+            }}
+            onPingMcu={(port) => {
+              dispatchCommand({ type: "ping_mcu", port });
+              showToast(`Ping sent to ${port}.`);
+            }}
+            onSetMcuPin={(port, pin, high) => {
+              dispatchCommand({ type: "set_mcu_pin", port, pin, high });
+              showToast(`GPIO ${pin} set ${high ? "high" : "low"} on ${port}.`);
             }}
           />
         )}
@@ -577,6 +599,8 @@ export function App() {
           <SessionsView
             sessions={client.snapshot.sessions}
             recentTurns={client.snapshot.recentTurns}
+            screenWatcher={client.snapshot.screenWatcher}
+            halted={client.snapshot.killSwitch.halted}
             spokeFilter={sessionSpokeFilter}
             onClearSpokeFilter={() => setSessionSpokeFilter(null)}
             onOpenSpoke={(spokeId) => {
@@ -586,6 +610,16 @@ export function App() {
               if (found) {
                 openDevice(found);
               }
+            }}
+            onToggleScreenWatcher={(enabled) => {
+              dispatchCommand({ type: "toggle_screen_watcher", enabled });
+              showToast(
+                enabled ? "Clef-Flash screen watcher active." : "Clef-Flash screen watcher paused.",
+              );
+            }}
+            onTriggerScreenTriage={() => {
+              dispatchCommand({ type: "trigger_screen_triage" });
+              showToast("Clef-Flash screen triage requested.");
             }}
           />
         )}

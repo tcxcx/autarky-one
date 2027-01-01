@@ -1,14 +1,25 @@
 import { useState } from "react";
-import type { NearbyCandidateView } from "../generated";
+import type { McuPortView, NearbyCandidateView } from "../generated";
 import { CLASS_META, DISCOVERY_META, DISCOVERY_ORDER } from "../lib/catalog";
 import { DeviceIllustration } from "./DeviceIllustration";
 
 interface NearbyViewProps {
   candidates: readonly NearbyCandidateView[];
+  mcuPorts: readonly McuPortView[];
+  halted: boolean;
   onPair: (candidateId: string, name: string) => void;
+  onPingMcu: (port: string) => void;
+  onSetMcuPin: (port: string, pin: number, high: boolean) => void;
 }
 
-export function NearbyView({ candidates, onPair }: NearbyViewProps) {
+export function NearbyView({
+  candidates,
+  mcuPorts,
+  halted,
+  onPair,
+  onPingMcu,
+  onSetMcuPin,
+}: NearbyViewProps) {
   const [nameOverrides, setNameOverrides] = useState<Record<string, string>>({});
 
   const grouped = DISCOVERY_ORDER.map((source) => ({
@@ -116,6 +127,88 @@ export function NearbyView({ candidates, onPair }: NearbyViewProps) {
           ))}
         </div>
       )}
+
+      <div className="group-card mcu-section" aria-label="USB Serial MCU Bridges">
+        <div className="group-header">
+          <div>
+            <div className="group-title">USB Serial MCU Bridges</div>
+            <div className="group-desc">
+              Send framed serial ping and GPIO 13 pin commands over host USB bridges.
+            </div>
+          </div>
+          <span className="badge" data-tone={mcuPorts.length > 0 ? "info" : "muted"}>
+            {mcuPorts.length} {mcuPorts.length === 1 ? "port" : "ports"}
+          </span>
+        </div>
+
+        {mcuPorts.length === 0 ? (
+          <div className="empty-state">
+            <strong>No USB serial MCU ports detected.</strong>
+            <span>
+              Run autarky-one mcu scan on a host spoke or plug in a board for USB auto-detection.
+            </span>
+          </div>
+        ) : (
+          <div className="candidate-list">
+            {mcuPorts.map((entry) => (
+              <div className="mcu-row" key={entry.port}>
+                <div className="candidate-left">
+                  <div className="hw-frame-sm">
+                    <DeviceIllustration
+                      deviceClass="microcontroller"
+                      online={!halted}
+                      compact
+                    />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="device-name" style={{ fontSize: "14px" }}>
+                      {entry.label}
+                    </div>
+                    <div className="endpoint-row" style={{ marginTop: "4px" }}>
+                      <span className="mono-tag">{entry.port}</span>
+                      {entry.lastStatus && (
+                        <span className="badge" data-tone="ok">
+                          {entry.lastStatus}
+                        </span>
+                      )}
+                      {entry.lastTelemetry && (
+                        <span className="mono-tag">{entry.lastTelemetry}</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mcu-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={halted}
+                    onClick={() => onPingMcu(entry.port)}
+                  >
+                    Ping
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={halted}
+                    onClick={() => onSetMcuPin(entry.port, 13, true)}
+                  >
+                    GPIO 13 High
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={halted}
+                    onClick={() => onSetMcuPin(entry.port, 13, false)}
+                  >
+                    GPIO 13 Low
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   );
 }
