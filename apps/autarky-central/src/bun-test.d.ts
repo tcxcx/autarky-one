@@ -20,4 +20,7 @@ declare const Bun: {
   file(path: string | URL): {
     text(): Promise<string>;
   };
+  Glob: new (pattern: string) => {
+    scan(root: string): AsyncIterable<string>;
+  };
 };

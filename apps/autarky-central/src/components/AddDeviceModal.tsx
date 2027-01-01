@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { DeviceClass } from "../generated";
 import type { PairInviteState } from "../lib/brainClient";
 import { CLASS_META, ONBOARDING_CLASSES } from "../lib/catalog";
@@ -10,6 +10,18 @@ interface AddDeviceModalProps {
   onMintInvite: (deviceClass: DeviceClass) => void;
   onCopy: (text: string, label: string) => void;
   onClose: () => void;
+}
+
+export function describeInviteExpiry(uri: string, nowMs: number): string {
+  const expiresAtMs = Number(/[?&]exp=(\d+)/.exec(uri)?.[1]);
+  if (!Number.isFinite(expiresAtMs)) {
+    return "Single use";
+  }
+  const seconds = Math.ceil((expiresAtMs - nowMs) / 1000);
+  if (seconds <= 0) {
+    return "Invite expired. Create a new one.";
+  }
+  return `Single use. Expires in ${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
 function CopyBlock({
@@ -49,6 +61,13 @@ export function AddDeviceModal({
   const [selectedClass, setSelectedClass] =
     useState<DeviceClass>(invite?.deviceClass ?? "linux_omarchy");
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const meta = CLASS_META[selectedClass];
   const isMcu = selectedClass === "microcontroller";
   const activeInvite = invite && invite.deviceClass === selectedClass ? invite : null;
@@ -71,7 +90,7 @@ export function AddDeviceModal({
           <div>
             <h2 className="sheet-title">Add Device</h2>
             <p className="sheet-sub">
-              Pair with a single-use Ed25519 invite over Cloudflare One Mesh.
+              Create a single-use invite, then run it on the device.
             </p>
           </div>
           <button
@@ -120,7 +139,7 @@ export function AddDeviceModal({
                 className="primary-btn"
                 onClick={() => onMintInvite(selectedClass)}
               >
-                {activeInvite ? "Re-mint token" : "Generate invite"}
+                {activeInvite ? "Create new invite" : "Create invite"}
               </button>
             </div>
 
@@ -160,7 +179,7 @@ export function AddDeviceModal({
         <div className="modal-footer">
           <span className="security-footer-inline">
             <IconShield />
-            <span>Short-lived Ed25519 token · No plaintext secrets embedded</span>
+            <span>{activeInvite ? describeInviteExpiry(activeInvite.uri, nowMs) : "No invite created yet"}</span>
           </span>
           <span className="mono">{meta.shortLabel}</span>
         </div>

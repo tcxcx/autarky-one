@@ -894,23 +894,87 @@ summary:focus-visible,
 }
 
 .empty-state {
-  padding: 48px 24px;
-  text-align: center;
-  color: var(--text-muted);
-  font-size: 13px;
+  padding: 22px 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 4px;
-}
-
-.empty-state strong {
-  color: var(--text-primary);
-  font-weight: var(--font-weight-light);
+  align-items: flex-start;
+  gap: 6px;
 }
 
 .empty-state[data-framed="true"] {
+  padding: 33px 22px;
   border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.empty-state p {
+  max-width: 56ch;
+  color: var(--text-secondary);
+}
+
+.empty-state .button-row {
+  margin-top: 9px;
+}
+
+.search-results .empty-state {
+  padding: 22px 15px;
+}
+
+.modal-body .empty-state {
+  padding: 0;
+}
+
+.loading-note,
+.connection-screen[data-waiting="true"] .connection-copy {
+  animation: fade-in 200ms var(--ease-out) 300ms backwards;
+}
+
+.connection-screen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.connection-stage {
+  height: 42vh;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 33px max(var(--gutter), calc(50vw - 578px)) 22px;
+  color: var(--text-muted);
+}
+
+.connection-stage svg {
+  width: min(300px, 70vw);
+  height: auto;
+  margin: auto 0 auto calc(min(300px, 70vw) * -0.115);
+}
+
+.connection-copy {
+  width: 100%;
+  max-width: var(--page-max-width);
+  margin: 0 auto;
+  padding: 33px var(--gutter) 66px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 15px;
+}
+
+.connection-copy h1 {
+  font-size: 40px;
+  line-height: 1.11;
+}
+
+.connection-copy p {
+  max-width: 56ch;
+  color: var(--text-secondary);
+}
+
+.pin-input {
+  width: 64px;
+  flex: none;
 }
 
 .quiet-note {
@@ -1342,6 +1406,7 @@ summary:focus-visible,
 }
 
 .modal-footer .mono {
+  margin-left: auto;
   flex-shrink: 0;
 }
 
@@ -1945,7 +2010,8 @@ summary:focus-visible,
     gap: 0;
   }
 
-  .section-header h1 {
+  .section-header h1,
+  .connection-copy h1 {
     font-size: 26px;
   }
 

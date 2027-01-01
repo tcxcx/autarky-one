@@ -1,14 +1,16 @@
-import type { SecretPlaneStatus, ThemePreset } from "../generated";
+import type { DeviceCardView, SecretPlaneStatus, ThemePreset } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
 import { CONNECTION_META, THEME_META, THEME_ORDER } from "../lib/catalog";
 import { Encoder } from "./Encoder";
-import { IconClose, IconShield } from "./Icons";
+import { IconClose } from "./Icons";
 import { SecretBindings } from "./SecretBindings";
 
 interface SettingsDrawerProps {
   theme: ThemePreset;
   onSelectTheme: (theme: ThemePreset) => void;
   mode: ConnectionMode;
+  brainHost: string;
+  library: readonly DeviceCardView[];
   secretPlane: SecretPlaneStatus;
   redactionRules: readonly string[];
   retentionPolicySummary: string;
@@ -19,6 +21,8 @@ export function SettingsDrawer({
   theme,
   onSelectTheme,
   mode,
+  brainHost,
+  library,
   secretPlane,
   redactionRules,
   retentionPolicySummary,
@@ -110,15 +114,11 @@ export function SettingsDrawer({
           </section>
 
           <section>
-            <h3 className="section-label">Cloudflare One Zero Trust</h3>
+            <h3 className="section-label">Connection</h3>
             <div>
               <div className="kv-row">
-                <span>Network</span>
-                <span>Zero Trust Mesh</span>
-              </div>
-              <div className="kv-row">
-                <span>Mesh CIDR</span>
-                <span className="mono">100.96.0.0/12</span>
+                <span>Brain</span>
+                <span className="mono">{brainHost}</span>
               </div>
               <div className="kv-row">
                 <span>Viewer link</span>
@@ -127,14 +127,22 @@ export function SettingsDrawer({
                 </span>
               </div>
               <div className="kv-row">
-                <span>Transport auth</span>
-                <span>WARP + Ed25519</span>
+                <span>Devices online</span>
+                <span className="mono">
+                  {library.filter((card) => card.online).length} of {library.length}
+                </span>
+              </div>
+              <div className="kv-row">
+                <span>Devices with a mesh address</span>
+                <span className="mono">
+                  {library.filter((card) => card.meshIp !== null).length} of {library.length}
+                </span>
               </div>
             </div>
           </section>
 
           <section>
-            <h3 className="section-label">1Password Service Account</h3>
+            <h3 className="section-label">Secrets</h3>
             <div>
               <div className="kv-row">
                 <span>Backend</span>
@@ -158,29 +166,26 @@ export function SettingsDrawer({
                 <span className="mono">
                   {secretPlane.rateLimitRemaining !== null
                     ? `${secretPlane.rateLimitRemaining} req remaining`
-                    : "n/a"}
+                    : "not reported"}
                 </span>
               </div>
             </div>
             {secretPlane.bindings.length > 0 ? (
               <SecretBindings bindings={secretPlane.bindings} />
             ) : (
-              <div className="quiet-note">No op:// references bound.</div>
+              <div className="quiet-note">The Brain has no secrets bound.</div>
             )}
           </section>
 
           <section aria-label="Retention policy">
-            <h3 className="section-label">RAM-only retention</h3>
+            <h3 className="section-label">Retention</h3>
             <div>{retentionPolicySummary}</div>
-            <p className="row-sub">
-              Audio buffers and captured frames live in zeroized RAM and are never written raw to disk. Task checkpoints persist scrubbed text only.
-            </p>
           </section>
 
           <section aria-label="Synced redaction rules">
             {redactionRules.length === 0 ? (
               <div className="quiet-note">
-                No active redaction rules reported by Brain.
+                The Brain reported no redaction rules.
               </div>
             ) : (
               <details className="disclosure">
@@ -193,20 +198,10 @@ export function SettingsDrawer({
                       </span>
                     ))}
                   </div>
-                  <p className="row-sub">
-                    Synced from the Brain&apos;s live BlockedAppSet::security_defaults(). OS auth sheets block capture outright; third-party blocked windows are black-boxed in RAM.
-                  </p>
                 </div>
               </details>
             )}
           </section>
-        </div>
-
-        <div className="modal-footer">
-          <span className="security-footer-inline">
-            <IconShield />
-            <span>Zero plaintext secrets in viewer state</span>
-          </span>
         </div>
       </aside>
     </div>

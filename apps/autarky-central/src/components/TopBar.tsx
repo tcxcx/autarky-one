@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { DeviceCardView, KillSwitchState } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
 import { CONNECTION_META, HALT_SOURCE_LABELS } from "../lib/catalog";
-import { detectMentionedNodes } from "../lib/nodePreview";
+import { buildCommandExample, detectMentionedNodes } from "../lib/nodePreview";
 import {
   IconGrid,
   IconList,
@@ -17,6 +17,8 @@ interface TopBarProps {
   fleetId: string;
   library: readonly DeviceCardView[];
   mode: ConnectionMode;
+  brainHost: string;
+  onRetryConnection: () => void;
   viewMode: ViewMode;
   onViewModeChange: (next: ViewMode) => void;
   listening: boolean;
@@ -33,6 +35,8 @@ export function TopBar({
   fleetId,
   library,
   mode,
+  brainHost,
+  onRetryConnection,
   viewMode,
   onViewModeChange,
   listening,
@@ -55,7 +59,7 @@ export function TopBar({
   const voiceLabel = speaking
     ? "Speaking response"
     : listening
-      ? "Listening (EN / ES)"
+      ? "Listening"
       : "Evaristo standby";
 
   const handleBroadcastSubmit = (event: React.FormEvent<HTMLFormElement>) => {
@@ -71,12 +75,13 @@ export function TopBar({
 
   return (
     <div className="top-chrome">
-      {mode === "reconnecting" && (
+      {mode !== "live" && mode !== "connecting" && (
         <div className="connection-banner" data-banner="connection" role="alert">
-          <strong>Connection to the Brain lost</strong>
-          <span>
-            Commands, including Halt, are not being sent. What you see may be out of date.
-          </span>
+          <strong>{connection.title}</strong>
+          <span>{connection.detail}</span>
+          <button type="button" className="link-btn" onClick={onRetryConnection}>
+            Retry now
+          </button>
         </div>
       )}
       {killSwitch.halted && (
@@ -118,7 +123,7 @@ export function TopBar({
                 {connection.label}
               </span>
               <span className="hide-narrow">
-                Cloudflare One Mesh <span className="mono">100.96.0.0/12</span>
+                Brain <span className="mono">{brainHost}</span>
               </span>
             </div>
           </div>
@@ -183,7 +188,7 @@ export function TopBar({
               onClick={onToggleMic}
               aria-pressed={listening}
               aria-label={listening ? "Mute Evaristo mic" : "Listen with Evaristo mic"}
-              title={listening ? "Mute mic" : "Listen (EN / ES)"}
+              title={listening ? "Mute mic" : "Turn on mic"}
             >
               <IconMic />
               <span className="status-dot" data-live={listening || speaking} />
@@ -198,7 +203,7 @@ export function TopBar({
                 className="command-input"
                 value={broadcastText}
                 onChange={(event) => setBroadcastText(event.target.value)}
-                placeholder="node 1 check tests, node 2 inspect logs"
+                placeholder={buildCommandExample(library)}
                 aria-label="Broadcast command"
               />
               <button type="submit" className="command-key">
@@ -218,7 +223,7 @@ export function TopBar({
               title={
                 killSwitch.halted
                   ? "All spokes halted"
-                  : "Halt input, voice and watcher (<10ms)"
+                  : "Halt input, voice and watcher"
               }
             >
               <span>{killSwitch.halted ? "Reset" : "Halt"}</span>

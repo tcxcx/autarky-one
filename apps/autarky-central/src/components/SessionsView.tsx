@@ -6,10 +6,13 @@ import type {
   TurnSummary,
 } from "../generated";
 import { SESSION_STATUS_META } from "../lib/catalog";
+import { EmptyState } from "./EmptyState";
 import { ScreenVerdict } from "./ScreenVerdict";
 
 interface SessionsViewProps {
   sessions: readonly SessionSummaryView[];
+  onlineCount: number;
+  deviceCount: number;
   recentTurns: readonly TurnSummary[];
   screenWatcher: ScreenWatcherStatus;
   halted: boolean;
@@ -20,8 +23,7 @@ interface SessionsViewProps {
   onTriggerScreenTriage: () => void;
 }
 
-const STATUS_FILTERS: readonly (SessionStatus | "all")[] = [
-  "all",
+const STATUS_ORDER: readonly SessionStatus[] = [
   "running",
   "needs_attention",
   "blocked",
@@ -30,6 +32,8 @@ const STATUS_FILTERS: readonly (SessionStatus | "all")[] = [
 
 export function SessionsView({
   sessions,
+  onlineCount,
+  deviceCount,
   recentTurns,
   screenWatcher,
   halted,
@@ -45,10 +49,29 @@ export function SessionsView({
     ? sessions.filter((session) => session.spokeId === spokeFilter)
     : sessions;
 
+  const visibleStatuses = STATUS_ORDER.map((status) => ({
+    status,
+    label: SESSION_STATUS_META[status].label,
+    count: spokeSessions.filter((session) => session.status === status).length,
+  })).filter((item) => item.count > 0);
+
+  const activeStatus = visibleStatuses.some((item) => item.status === statusFilter)
+    ? statusFilter
+    : "all";
+
   const filteredSessions =
-    statusFilter === "all"
+    activeStatus === "all"
       ? spokeSessions
-      : spokeSessions.filter((session) => session.status === statusFilter);
+      : spokeSessions.filter((session) => session.status === activeStatus);
+
+  const filterTabs: readonly {
+    status: SessionStatus | "all";
+    label: string;
+    count: number;
+  }[] = [
+    { status: "all", label: "All", count: spokeSessions.length },
+    ...visibleStatuses,
+  ];
 
   const lastVerdict = screenWatcher.lastVerdict;
 
@@ -75,30 +98,24 @@ export function SessionsView({
               <span aria-hidden="true">×</span>
             </button>
           )}
-          <div className="filter-row" role="tablist" aria-label="Filter sessions by status">
-            {STATUS_FILTERS.map((status) => {
-              const count =
-                status === "all"
-                  ? spokeSessions.length
-                  : spokeSessions.filter((session) => session.status === status).length;
-              const label =
-                status === "all" ? "All" : SESSION_STATUS_META[status].label;
-              return (
+          {visibleStatuses.length > 1 && (
+            <div className="filter-row" role="tablist" aria-label="Filter sessions by status">
+              {filterTabs.map(({ status, label, count }) => (
                 <button
                   key={status}
                   type="button"
                   role="tab"
-                  aria-selected={statusFilter === status}
+                  aria-selected={activeStatus === status}
                   className="filter-tab"
-                  data-active={statusFilter === status}
+                  data-active={activeStatus === status}
                   onClick={() => setStatusFilter(status)}
                 >
                   <span>{label}</span>
                   <span className="count">{count}</span>
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -106,14 +123,34 @@ export function SessionsView({
         <section aria-label="Fleet agent sessions">
           <div className="block-head">
             <h2>Agent sessions</h2>
-            <span className="count">{filteredSessions.length} shown</span>
+            {filteredSessions.length > 0 && (
+              <span className="count">{filteredSessions.length} shown</span>
+            )}
           </div>
 
           {filteredSessions.length === 0 ? (
-            <div className="empty-state">
-              <strong>No matching sessions.</strong>
-              <span>Switch the status filter to see idle or blocked worktrees.</span>
-            </div>
+            spokeFilter ? (
+              <EmptyState
+                title={`No sessions on ${spokeFilter}`}
+                actions={
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={onClearSpokeFilter}
+                  >
+                    Show all devices
+                  </button>
+                }
+              >
+                This device is not reporting any agent sessions.
+              </EmptyState>
+            ) : (
+              <EmptyState title="No agent sessions">
+                {deviceCount === 0
+                  ? "Pair a device first. Its agent sessions appear here."
+                  : `Sessions appear here when an online device reports one. ${onlineCount} of ${deviceCount} devices online.`}
+              </EmptyState>
+            )
           ) : (
             filteredSessions.map((session) => {
               const statusMeta = SESSION_STATUS_META[session.status];
@@ -146,9 +183,9 @@ export function SessionsView({
         </section>
 
         <div className="sessions-side-stack">
-          <section aria-label="Clef-Flash Screen Triage">
+          <section aria-label="Screen watcher">
             <div className="block-head">
-              <h2>Clef-Flash screen watcher</h2>
+              <h2>Screen watcher</h2>
               <span
                 className="state"
                 data-tone={screenWatcher.enabled ? "ok" : "muted"}
@@ -197,7 +234,9 @@ export function SessionsView({
                 <ScreenVerdict verdict={lastVerdict} onOpenSpoke={onOpenSpoke} />
               ) : (
                 <div className="quiet-note">
-                  No verdict yet. Triage now checks the active screen.
+                  {screenWatcher.enabled
+                    ? "Watching. No verdict yet."
+                    : "No verdict yet. Turn the watcher on, or triage the screen once."}
                 </div>
               )}
             </div>
@@ -206,14 +245,13 @@ export function SessionsView({
           <section aria-label="Evaristo decision log">
             <div className="block-head">
               <h2>Evaristo log</h2>
-              <span className="quiet-note">Redacted</span>
             </div>
 
             {recentTurns.length === 0 ? (
-              <div className="empty-state">
-                <strong>No recent voice turns.</strong>
-                <span>Turn on the mic or send a command from the bar above.</span>
-              </div>
+              <EmptyState title="Nothing said yet">
+                Commands you speak or type are logged here after the Brain
+                redacts them.
+              </EmptyState>
             ) : (
               recentTurns.map((turn) => (
                 <div className="line-item" key={turn.turnId}>
