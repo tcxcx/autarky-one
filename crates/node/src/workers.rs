@@ -2316,9 +2316,9 @@ fn apply_loop_exit(
 }
 
 pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
-    let host_ram_gib = detect_host_ram_gib();
     #[cfg(target_os = "macos")]
     {
+        let host_ram_gib = detect_host_ram_gib();
         VlmHostResources {
             host_ram_gib,
             gpu_vram_gib: host_ram_gib * 0.78,
@@ -2329,8 +2329,40 @@ pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
             stack_reserve_gib: DEFAULT_STACK_RESERVE_GIB,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "windows", feature = "spoke"))]
     {
+        let (host_ram_gib, gpu_vram_gib) =
+            autarky_runtime::desktop::probe_windows_host_ram_and_vram_gib();
+        VlmHostResources::discrete_gpu(
+            host_ram_gib,
+            gpu_vram_gib,
+            clef_resident,
+            DEFAULT_VLM_PEAK_GIB_8B,
+        )
+    }
+    #[cfg(all(target_os = "windows", not(feature = "spoke")))]
+    {
+        VlmHostResources::discrete_gpu(0.0, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+    }
+    #[cfg(all(target_os = "linux", feature = "spoke"))]
+    {
+        let host_ram_gib = detect_host_ram_gib();
+        let gpu_vram_gib = autarky_runtime::desktop::probe_linux_vram_gib();
+        VlmHostResources::discrete_gpu(
+            host_ram_gib,
+            gpu_vram_gib,
+            clef_resident,
+            DEFAULT_VLM_PEAK_GIB_8B,
+        )
+    }
+    #[cfg(all(target_os = "linux", not(feature = "spoke")))]
+    {
+        let host_ram_gib = detect_host_ram_gib();
+        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let host_ram_gib = detect_host_ram_gib();
         VlmHostResources::discrete_gpu(host_ram_gib, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
     }
 }
@@ -2369,7 +2401,7 @@ fn detect_host_ram_gib() -> f32 {
         .unwrap_or(0.0)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn detect_host_ram_gib() -> f32 {
     0.0
 }

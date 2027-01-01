@@ -470,7 +470,9 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         vlm_api_key_ref,
         vlm_residency,
     } = args;
-    use autarky_core::{BlockedAppSet, PermissionState, SecretRedactor};
+    use autarky_core::{BlockedAppSet, SecretRedactor};
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    use autarky_core::PermissionState;
     use autarky_one::actors::{BrainConfig, BrainRuntime};
     use autarky_one::web;
     use autarky_one::workers::VlmRuntimeConfig;
@@ -728,6 +730,27 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     } else {
         None
     };
+    #[cfg(target_os = "windows")]
+    let local_takeover_monitor = if autarky_runtime::desktop::is_gui_session()
+        && local_desktop_session
+            .probe_capabilities()
+            .permissions
+            .listen_input
+            == PermissionState::Granted
+    {
+        match autarky_runtime::desktop::WindowsTakeoverMonitor::start(
+            local_desktop_session.takeover_counter(),
+            kill_switch.clone(),
+        ) {
+            Ok(mon) => Some(mon),
+            Err(err) => {
+                eprintln!("local takeover monitor disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let local_spoke_for_takeover = local_spoke_id.clone();
     let vlm_config = VlmRuntimeConfig {
@@ -852,7 +875,7 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     autarky_one::shutdown_signal().await;
     takeover_poll_task.abort();
     let _ = local_desktop_session.release_all_held_now();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     drop(local_takeover_monitor);
     runtime.shutdown().await;
     server.shutdown_graceful().await;

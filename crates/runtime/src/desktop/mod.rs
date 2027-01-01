@@ -24,9 +24,13 @@ pub mod windows;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeDesktopHost;
+#[cfg(target_os = "linux")]
+pub use linux::probe_linux_vram_gib;
 pub use session::{HeldInputGuard, LocalDesktopExecutor, SpokeDesktopSession};
 #[cfg(feature = "mesh")]
 pub use session::MeshDesktopExecutor;
+#[cfg(target_os = "windows")]
+pub use windows::{probe_windows_host_ram_and_vram_gib, WindowsTakeoverMonitor};
 
 pub type DesktopFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

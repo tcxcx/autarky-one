@@ -12,11 +12,15 @@ use autarky_runtime::mesh::{
     PeerIdentity, RemoteTaskOutcome, RemoteTaskProgress, RemoteTaskRequest,
 };
 #[cfg(feature = "spoke")]
-use autarky_core::{ActionError, BlockedAppSet, PermissionState, SecretRedactor};
+use autarky_core::{ActionError, BlockedAppSet, SecretRedactor};
+#[cfg(all(feature = "spoke", any(target_os = "macos", target_os = "windows")))]
+use autarky_core::PermissionState;
 #[cfg(feature = "spoke")]
 use autarky_runtime::desktop::{default_platform_stack, unix_time_ms, SpokeDesktopSession};
 #[cfg(all(feature = "spoke", target_os = "macos"))]
 use autarky_runtime::desktop::macos::MacOsTakeoverMonitor;
+#[cfg(all(feature = "spoke", target_os = "windows"))]
+use autarky_runtime::desktop::WindowsTakeoverMonitor;
 #[cfg(feature = "spoke")]
 use autarky_runtime::orca::{AgentProvider, OrcaProvider, OrcaProviderConfig};
 #[cfg(feature = "spoke")]
@@ -946,6 +950,8 @@ struct SpokeDesktopInit {
     session: Option<Arc<SpokeDesktopSession>>,
     #[cfg(target_os = "macos")]
     _takeover_monitor: Option<MacOsTakeoverMonitor>,
+    #[cfg(target_os = "windows")]
+    _takeover_monitor: Option<WindowsTakeoverMonitor>,
 }
 
 #[cfg(feature = "spoke")]
@@ -954,13 +960,13 @@ fn init_spoke_desktop_session(hooks: &SpokeRuntimeHooks) -> SpokeDesktopInit {
         return SpokeDesktopInit {
             kill_switch: injected.kill_switch().clone(),
             session: Some(injected),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             _takeover_monitor: None,
         };
     }
     let kill_switch = KillSwitchLatch::new();
     let (obs, act, ov) = default_platform_stack();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let can_listen_input = obs.probe_permissions().listen_input == PermissionState::Granted;
     let session = Arc::new(SpokeDesktopSession::new(
         obs,
@@ -982,10 +988,22 @@ fn init_spoke_desktop_session(hooks: &SpokeRuntimeHooks) -> SpokeDesktopInit {
     } else {
         None
     };
+    #[cfg(target_os = "windows")]
+    let takeover_monitor = if autarky_runtime::desktop::is_gui_session() && can_listen_input {
+        match WindowsTakeoverMonitor::start(session.takeover_counter(), kill_switch.clone()) {
+            Ok(mon) => Some(mon),
+            Err(err) => {
+                eprintln!("takeover monitor disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     SpokeDesktopInit {
         kill_switch,
         session: Some(session),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         _takeover_monitor: takeover_monitor,
     }
 }
@@ -1003,7 +1021,7 @@ where
     let SpokeDesktopInit {
         kill_switch,
         session: desktop_session,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         _takeover_monitor,
     } = {
         let hooks_clone = spec.hooks.clone();
