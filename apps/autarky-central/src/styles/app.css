@@ -458,6 +458,7 @@ textarea:focus-visible,
 
 .device-card {
   position: relative;
+  min-width: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
@@ -1943,7 +1944,7 @@ textarea:focus-visible,
 @media (max-width: 900px) {
   .device-grid,
   .sessions-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .device-row {

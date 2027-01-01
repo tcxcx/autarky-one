@@ -1,22 +1,22 @@
+use crate::workers::{default_remote_task_timeout, FleetDispatcher, NodeWorkerPool, WorkerExecutionDeps};
 use anyhow::{Context, Result};
 use autarky_core::{
     assign_fleet_ordinals, build_node_aliases, AutarkyManifest, BlockedAppSet, CapabilityAction,
-    DecisionOutcome, DeviceCardView, DeviceClass, DeviceDetailView, DeviceOs, DeviceTier,
-    DiscoverySource, FleetId, FleetIntent, FleetRoster, HaltSource, KillSwitchLatch, McuPortView,
-    McuStatusTone, MeshBindAddr, MeshIpAddr, NearbyCandidateView, NodeEvaristoSummary, OpSecretRef,
-    RoutePolicy, RoutePreference, ScreenTriageView, ScreenWatcherStatus, ScrubbedText,
-    SecretBindingHealthView, SecretPlaneStatus, SecretRedactor, SerialPortPath, SessionSummaryView,
-    SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary, UiCommand, UiEvent,
-    UiSnapshot,
+    DeviceCardView, DeviceClass, DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetId,
+    FleetRoster, HaltSource, KillSwitchLatch, McuPortView, McuStatusTone, MeshBindAddr, MeshIpAddr,
+    NearbyCandidateView, NodeEvaristoSummary, OpSecretRef, RedactedFrame, RoutePolicy,
+    RoutePreference, ScreenTriageView, ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView,
+    SecretPlaneStatus, SecretRedactor, SerialPortPath, SessionSummaryView, SpokeId, SpokenLang,
+    TaskOrigin, ThemePreset, TopologyNode, TurnId, TurnSummary, UiCommand, UiEvent, UiSnapshot,
 };
 use autarky_runtime::decisions::{resolve_clef_model_paths, ClefSystemOneClient, DecisionEngine};
 use autarky_runtime::fs_util::atomic_write_private;
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuDeviceDescriptor, McuError, McuTelemetry};
 use autarky_runtime::mesh::{MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist};
-use autarky_runtime::orca::{AgentFleet, AgentProvider, OrcaProvider, OrcaProviderConfig};
+use autarky_runtime::orca::{AgentFleet, OrcaProvider, OrcaProviderConfig};
 use autarky_runtime::screen::{
     FrameCapturer, MacOsScreenCapturer, MacOsWindowInspector, PrivacyGatedScreenPipeline,
-    ScreenCaptureError, ScreenTriageBackend, WindowInspector,
+    ScreenCaptureError, ScreenTriageBackend, TriageOutcome, TriageTrigger, WindowInspector,
 };
 use autarky_runtime::secrets::SecretVault;
 use autarky_runtime::voice::{
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex};
 
@@ -383,7 +383,7 @@ fn seed_from_manifest(
             route_policy,
             latency_ms: None,
             active_orca_sessions: 0,
-            evaristo_active: is_local,
+            evaristo_active: false,
             evaristo: NodeEvaristoSummary::default(),
         };
         card.active_transport = transport_label(&card);
@@ -405,7 +405,7 @@ pub(crate) struct RegistrySnapshot {
     theme: ThemePreset,
     library: Vec<DeviceCardView>,
     details: BTreeMap<String, DeviceDetailView>,
-    roster: FleetRoster,
+    pub(crate) roster: FleetRoster,
 }
 
 enum RegistryCmd {
@@ -453,6 +453,7 @@ struct RegistryOwner {
     snapshot: RegistrySnapshot,
     tx_watch: watch::Sender<Arc<RegistrySnapshot>>,
     ledger: PairTokenLedger,
+    fleet_id: FleetId,
     brain_mesh_addr: Option<MeshBindAddr>,
     brain_pubkey: [u8; 32],
     local_spoke_id: SpokeId,
@@ -538,13 +539,6 @@ impl RegistryOwner {
             RegistryCmd::FocusNode { spoke_id, reply } => {
                 let exists = self.snapshot.library.iter().any(|c| c.id == spoke_id);
                 if exists {
-                    for card in &mut self.snapshot.library {
-                        card.evaristo_active = card.id == spoke_id;
-                        if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
-                            detail.card = card.clone();
-                        }
-                    }
-                    self.bump_and_publish();
                     let _ = reply.send(Some(self.snapshot.library.clone()));
                 } else {
                     let _ = reply.send(None);
@@ -693,12 +687,13 @@ impl RegistryOwner {
                     return;
                 };
                 let tier = tier_for_class(class);
-                let invite = self.ledger.mint(
+                let invite = self.ledger.mint_for_fleet(
                     mesh_addr,
                     self.brain_pubkey,
                     tier,
                     Duration::from_secs(DEFAULT_PAIR_TTL_SECS),
                     now_epoch_ms(),
+                    Some(self.fleet_id.clone()),
                 );
                 let uri = invite.format();
                 let shell = build_pair_shell_command(class, &uri, self.local_spoke_id.as_str());
@@ -733,6 +728,26 @@ pub struct FleetRegistryActor {
 
 impl FleetRegistryActor {
     pub fn spawn(
+        manifest: Option<&AutarkyManifest>,
+        brain_mesh_addr: Option<MeshBindAddr>,
+        brain_pubkey: [u8; 32],
+        local_spoke_id: &SpokeId,
+        state_dir: Option<&Path>,
+        ledger_override: Option<PairTokenLedger>,
+    ) -> (Self, Vec<OpSecretRef>) {
+        Self::spawn_for_fleet(
+            FleetId::default_fleet(),
+            manifest,
+            brain_mesh_addr,
+            brain_pubkey,
+            local_spoke_id,
+            state_dir,
+            ledger_override,
+        )
+    }
+
+    pub fn spawn_for_fleet(
+        fleet_id: FleetId,
         manifest: Option<&AutarkyManifest>,
         brain_mesh_addr: Option<MeshBindAddr>,
         brain_pubkey: [u8; 32],
@@ -848,6 +863,7 @@ impl FleetRegistryActor {
             snapshot: (*initial).clone(),
             tx_watch,
             ledger: ledger.clone(),
+            fleet_id,
             brain_mesh_addr,
             brain_pubkey,
             local_spoke_id: local_spoke_id.clone(),
@@ -877,6 +893,10 @@ impl FleetRegistryActor {
 
     pub(crate) fn snapshot(&self) -> Arc<RegistrySnapshot> {
         self.watch_rx.borrow().clone()
+    }
+
+    pub(crate) fn subscribe_snapshot(&self) -> watch::Receiver<Arc<RegistrySnapshot>> {
+        self.watch_rx.clone()
     }
 
     pub async fn set_route(
@@ -1016,15 +1036,27 @@ enum DiscoveryCmd {
     },
 }
 
+fn is_usb_candidate_paired(candidate: &NearbyCandidateView, library: &[DeviceCardView]) -> bool {
+    if candidate.source != DiscoverySource::UsbSerial {
+        return false;
+    }
+    library.iter().any(|card| {
+        card.id.as_str() == candidate.candidate_id
+            || card.local_host.as_deref() == Some(candidate.endpoint_hint.as_str())
+            || card.mesh_ip.as_deref() == Some(candidate.endpoint_hint.as_str())
+    })
+}
+
 #[derive(Clone)]
 pub struct DiscoveryActor {
     cmd_tx: mpsc::Sender<DiscoveryCmd>,
     watch_rx: watch::Receiver<Arc<Vec<NearbyCandidateView>>>,
+    registry_rx: Option<watch::Receiver<Arc<RegistrySnapshot>>>,
 }
 
 impl DiscoveryActor {
     pub fn spawn(initial: Vec<NearbyCandidateView>) -> Self {
-        Self::spawn_with_scanner(initial, None, None, None)
+        Self::spawn_with_registry(initial, None, None, None, None)
     }
 
     pub fn spawn_with_scanner(
@@ -1033,11 +1065,32 @@ impl DiscoveryActor {
         events_tx: Option<broadcast::Sender<UiEvent>>,
         scan_interval: Option<Duration>,
     ) -> Self {
-        let (tx_watch, watch_rx) = watch::channel(Arc::new(initial.clone()));
+        Self::spawn_with_registry(initial, local_spoke_id, events_tx, scan_interval, None)
+    }
+
+    pub(crate) fn spawn_with_registry(
+        initial: Vec<NearbyCandidateView>,
+        local_spoke_id: Option<SpokeId>,
+        events_tx: Option<broadcast::Sender<UiEvent>>,
+        scan_interval: Option<Duration>,
+        registry_rx: Option<watch::Receiver<Arc<RegistrySnapshot>>>,
+    ) -> Self {
+        let filtered_initial = match &registry_rx {
+            Some(rx) => {
+                let library = &rx.borrow().library;
+                initial
+                    .into_iter()
+                    .filter(|c| !is_usb_candidate_paired(c, library))
+                    .collect()
+            }
+            None => initial,
+        };
+        let (tx_watch, watch_rx) = watch::channel(Arc::new(filtered_initial.clone()));
         let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let registry_for_cmd = registry_rx.clone();
 
         tokio::spawn(async move {
-            let mut candidates = initial;
+            let mut candidates = filtered_initial;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     DiscoveryCmd::Add { candidate, reply } => {
@@ -1056,12 +1109,22 @@ impl DiscoveryActor {
                         usb_candidates,
                         reply,
                     } => {
+                        let filtered_usb: Vec<NearbyCandidateView> = match &registry_for_cmd {
+                            Some(rx) => {
+                                let library = &rx.borrow().library;
+                                usb_candidates
+                                    .into_iter()
+                                    .filter(|c| !is_usb_candidate_paired(c, library))
+                                    .collect()
+                            }
+                            None => usb_candidates,
+                        };
                         let mut next: Vec<NearbyCandidateView> = candidates
                             .iter()
                             .filter(|c| c.source != DiscoverySource::UsbSerial)
                             .cloned()
                             .collect();
-                        next.extend(usb_candidates);
+                        next.extend(filtered_usb);
                         if next != candidates {
                             candidates = next;
                             let _ = tx_watch.send(Arc::new(candidates.clone()));
@@ -1087,7 +1150,11 @@ impl DiscoveryActor {
             }
         });
 
-        let actor = Self { cmd_tx, watch_rx };
+        let actor = Self {
+            cmd_tx,
+            watch_rx,
+            registry_rx,
+        };
 
         if let (Some(spoke_id), Some(interval)) = (local_spoke_id, scan_interval) {
             let scanner_actor = actor.clone();
@@ -1127,7 +1194,22 @@ impl DiscoveryActor {
     }
 
     pub fn snapshot(&self) -> Arc<Vec<NearbyCandidateView>> {
-        self.watch_rx.borrow().clone()
+        let current = self.watch_rx.borrow().clone();
+        let Some(reg_rx) = &self.registry_rx else {
+            return current;
+        };
+        let library = &reg_rx.borrow().library;
+        if current.iter().any(|c| is_usb_candidate_paired(c, library)) {
+            Arc::new(
+                current
+                    .iter()
+                    .filter(|c| !is_usb_candidate_paired(c, library))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            current
+        }
     }
 
     pub async fn add_candidate(&self, candidate: NearbyCandidateView) -> Vec<NearbyCandidateView> {
@@ -1229,117 +1311,11 @@ impl SessionHubActor {
 }
 
 #[derive(Clone)]
-struct TurnExecutorContext {
+struct VoiceTurnCtx {
     kill_switch: KillSwitchLatch,
-    registry: FleetRegistryActor,
-    screen_watcher: Arc<ScreenWatcherActor>,
-    decisions: Option<Arc<DecisionEngine>>,
-    orca_provider: Option<Arc<OrcaProvider>>,
-    mesh_handle: Option<Weak<MeshServerHandle>>,
+    dispatcher: FleetDispatcher,
     redactor: SecretRedactor,
     events_tx: broadcast::Sender<UiEvent>,
-}
-
-impl TurnExecutorContext {
-    async fn decide_and_execute(
-        &self,
-        scrubbed: &ScrubbedText,
-        emitted: &mut Vec<UiEvent>,
-    ) -> String {
-        let roster = self.registry.snapshot().roster.clone();
-        match &self.decisions {
-            Some(engine) => match engine.decide(scrubbed, &roster).await {
-                Ok(DecisionOutcome::Execute { intent, target, .. }) => {
-                    self.execute_decision_intent(intent, target, scrubbed, emitted)
-                        .await
-                }
-                Ok(DecisionOutcome::Clarify { candidates, .. }) => {
-                    format!("clarify:{candidates:?}")
-                }
-                Ok(DecisionOutcome::Abstain { .. }) => "abstain".to_string(),
-                Err(_) => "decision_unavailable".to_string(),
-            },
-            None => "broadcast_queued".to_string(),
-        }
-    }
-
-    async fn execute_decision_intent(
-        &self,
-        intent: FleetIntent,
-        target: Option<SpokeId>,
-        instruction: &ScrubbedText,
-        emitted: &mut Vec<UiEvent>,
-    ) -> String {
-        match intent {
-            FleetIntent::HaltAutomation => {
-                let state = self.kill_switch.trip(HaltSource::VoiceCommand);
-                let paused_screen = self.screen_watcher.pause_on_halt().await;
-                if let Some(mesh) = self.mesh_handle.as_ref().and_then(Weak::upgrade) {
-                    mesh.broadcast_halt(HaltSource::VoiceCommand, state.epoch);
-                }
-                emitted.push(UiEvent::KillSwitchChanged { state });
-                emitted.push(UiEvent::VoiceStateChanged {
-                    listening: false,
-                    speaking: false,
-                });
-                if let Some(status) = paused_screen {
-                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
-                }
-                "halt_automation".to_string()
-            }
-            FleetIntent::FocusNode => match target {
-                Some(spoke_id) => {
-                    if let Some(devices) = self.registry.focus_node(spoke_id.clone()).await {
-                        emitted.push(UiEvent::LibraryUpdated { devices });
-                        format!("focus_node:{}", spoke_id.as_str())
-                    } else {
-                        format!("focus_node_missing:{}", spoke_id.as_str())
-                    }
-                }
-                None => "focus_node:unresolved".to_string(),
-            },
-            FleetIntent::CheckTests | FleetIntent::InspectLogs | FleetIntent::StatusSummary => {
-                match &self.orca_provider {
-                    Some(orca) => {
-                        match orca
-                            .execute_intent(intent, target.as_ref(), instruction)
-                            .await
-                        {
-                            Ok(summary) => summary.as_str().to_string(),
-                            Err(err) => {
-                                let scrubbed = self.redactor.scrub(&err.to_string());
-                                format!("{intent:?}:unavailable ({})", scrubbed.as_str())
-                            }
-                        }
-                    }
-                    None => format!("{intent:?}:orca_unconfigured"),
-                }
-            }
-            FleetIntent::SyncGit => "sync_git:not_implemented".to_string(),
-            FleetIntent::ScreenTriageActionable => {
-                let status = self.screen_watcher.triage_once().await;
-                let outcome = if let Some(err) = &status.last_error {
-                    format!("screen_triage:error ({})", err.as_str())
-                } else if let Some(verdict) = &status.last_verdict {
-                    if verdict.blocked_by_privacy {
-                        "screen_triage:blocked_by_privacy".to_string()
-                    } else if verdict.actionable {
-                        format!(
-                            "screen_triage:{}:{}",
-                            verdict.recommended_action.as_str(),
-                            verdict.urgency_score
-                        )
-                    } else {
-                        "screen_triage:clear".to_string()
-                    }
-                } else {
-                    "screen_triage:no_verdict".to_string()
-                };
-                emitted.push(UiEvent::ScreenWatcherUpdated { status });
-                outcome
-            }
-        }
-    }
 }
 
 pub fn detect_spoken_lang(text: &str) -> SpokenLang {
@@ -1503,7 +1479,7 @@ pub struct VoiceTurnActor {
     mic_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     mic_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     mic_forward_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    turn_ctx: Option<TurnExecutorContext>,
+    turn_ctx: Option<VoiceTurnCtx>,
 }
 
 fn process_mic_chunk(
@@ -1563,7 +1539,7 @@ impl VoiceTurnActor {
     fn spawn(
         voice_runtime: Option<VoiceRuntime>,
         cpal_output: Option<CpalOutputHandle>,
-        turn_ctx: Option<TurnExecutorContext>,
+        turn_ctx: Option<VoiceTurnCtx>,
     ) -> Self {
         let voice_handle = voice_runtime.as_ref().map(VoiceRuntime::handle);
         let initial = Arc::new(VoiceActorState {
@@ -1962,8 +1938,10 @@ impl VoiceTurnActor {
         }
 
         let reply_lang = detect_spoken_lang(transcript.as_str());
-        let mut emitted = Vec::new();
-        let outcome_label = ctx.decide_and_execute(&transcript, &mut emitted).await;
+        let (outcome_label, mut emitted) = ctx
+            .dispatcher
+            .submit_utterance(&transcript, None, TaskOrigin::Voice)
+            .await;
         let halted_now = ctx.kill_switch.is_halted() || outcome_label == "halt_automation";
         let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         let turn = self
@@ -2064,17 +2042,52 @@ impl SecretPlaneActor {
         enable_refresh: bool,
         refresh_interval: Duration,
     ) -> Self {
+        Self::spawn_with_lazy_vault(
+            vault_name,
+            bindings,
+            vault,
+            None,
+            events_tx,
+            enable_refresh,
+            refresh_interval,
+        )
+    }
+
+    pub(crate) fn spawn_with_lazy_vault(
+        vault_name: String,
+        bindings: Vec<OpSecretRef>,
+        vault: Option<Arc<SecretVault>>,
+        mut lazy_vault_rx: Option<oneshot::Receiver<Option<Arc<SecretVault>>>>,
+        events_tx: Option<broadcast::Sender<UiEvent>>,
+        enable_refresh: bool,
+        refresh_interval: Duration,
+    ) -> Self {
         let initial = build_secret_plane_status(&vault_name, &bindings, false);
         let (tx_watch, watch_rx) = watch::channel(Arc::new(initial.clone()));
 
         if enable_refresh {
             tokio::spawn(async move {
+                let mut current_vault = vault;
                 let mut last = initial;
                 let mut ticker = tokio::time::interval(refresh_interval);
                 loop {
                     ticker.tick().await;
+                    if current_vault.is_none() {
+                        if let Some(rx) = lazy_vault_rx.as_mut() {
+                            match rx.try_recv() {
+                                Ok(loaded) => {
+                                    current_vault = loaded;
+                                    lazy_vault_rx = None;
+                                }
+                                Err(oneshot::error::TryRecvError::Closed) => {
+                                    lazy_vault_rx = None;
+                                }
+                                Err(oneshot::error::TryRecvError::Empty) => {}
+                            }
+                        }
+                    }
                     let ssh = SecretVault::probe_ssh_agent();
-                    let healthy = match &vault {
+                    let healthy = match &current_vault {
                         Some(v) => v.health_check().await.unwrap_or(false),
                         None => false,
                     };
@@ -2136,6 +2149,7 @@ pub fn build_secret_plane_status(
 pub type McuPortScanner = Arc<dyn Fn() -> Vec<McuDeviceDescriptor> + Send + Sync>;
 
 struct ScreenWatcherInit {
+    local_spoke_id: Option<SpokeId>,
     inspector: Option<Arc<dyn WindowInspector>>,
     capturer: Option<Arc<dyn FrameCapturer>>,
     triage_backend: Option<Arc<dyn ScreenTriageBackend>>,
@@ -2153,7 +2167,9 @@ pub struct ScreenWatcherActor {
     status_tx: watch::Sender<Arc<ScreenWatcherStatus>>,
     status_rx: watch::Receiver<Arc<ScreenWatcherStatus>>,
     status_lock: Arc<AsyncMutex<()>>,
+    triage_backend_slot: Arc<AsyncMutex<Option<Arc<dyn ScreenTriageBackend>>>>,
     pipeline_slot: Arc<AsyncMutex<Option<Arc<PrivacyGatedScreenPipeline>>>>,
+    remote_blocked_count: Arc<AtomicU64>,
     poll_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -2168,7 +2184,9 @@ impl ScreenWatcherActor {
             status_tx,
             status_rx,
             status_lock: Arc::new(AsyncMutex::new(())),
+            triage_backend_slot: Arc::new(AsyncMutex::new(None)),
             pipeline_slot: Arc::new(AsyncMutex::new(None)),
+            remote_blocked_count: Arc::new(AtomicU64::new(0)),
             poll_task: Arc::new(Mutex::new(None)),
             shutdown_tx,
             shutdown_rx,
@@ -2218,13 +2236,13 @@ impl ScreenWatcherActor {
         next
     }
 
-    async fn ensure_pipeline(&self) -> Result<Arc<PrivacyGatedScreenPipeline>, String> {
+    async fn ensure_triage_backend(&self) -> Result<Arc<dyn ScreenTriageBackend>, String> {
         let mut shutdown_rx = self.shutdown_rx.clone();
         if *shutdown_rx.borrow() {
             return Err("Screen watcher shutting down".to_string());
         }
         let mut slot = tokio::select! {
-            guard = self.pipeline_slot.lock() => guard,
+            guard = self.triage_backend_slot.lock() => guard,
             _ = shutdown_rx.changed() => {
                 return Err("Screen watcher shutting down".to_string());
             }
@@ -2236,16 +2254,6 @@ impl ScreenWatcherActor {
             return Ok(Arc::clone(existing));
         }
 
-        let inspector = self
-            .init
-            .inspector
-            .clone()
-            .unwrap_or_else(|| Arc::new(MacOsWindowInspector));
-        let capturer = self
-            .init
-            .capturer
-            .clone()
-            .unwrap_or_else(|| Arc::new(MacOsScreenCapturer));
         let triage_backend: Arc<dyn ScreenTriageBackend> =
             if let Some(backend) = self.init.triage_backend.clone() {
                 backend
@@ -2284,6 +2292,40 @@ impl ScreenWatcherActor {
                 Arc::new(client)
             };
 
+        *slot = Some(Arc::clone(&triage_backend));
+        Ok(triage_backend)
+    }
+
+    async fn ensure_pipeline(&self) -> Result<Arc<PrivacyGatedScreenPipeline>, String> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return Err("Screen watcher shutting down".to_string());
+        }
+        let mut slot = tokio::select! {
+            guard = self.pipeline_slot.lock() => guard,
+            _ = shutdown_rx.changed() => {
+                return Err("Screen watcher shutting down".to_string());
+            }
+        };
+        if *shutdown_rx.borrow() {
+            return Err("Screen watcher shutting down".to_string());
+        }
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let inspector = self
+            .init
+            .inspector
+            .clone()
+            .unwrap_or_else(|| Arc::new(MacOsWindowInspector));
+        let capturer = self
+            .init
+            .capturer
+            .clone()
+            .unwrap_or_else(|| Arc::new(MacOsScreenCapturer));
+        let triage_backend = self.ensure_triage_backend().await?;
+
         let pipeline = Arc::new(PrivacyGatedScreenPipeline::new(
             inspector,
             capturer,
@@ -2294,6 +2336,20 @@ impl ScreenWatcherActor {
         ));
         *slot = Some(Arc::clone(&pipeline));
         Ok(pipeline)
+    }
+
+    async fn total_blocked_count(&self, local_blocked: Option<u64>) -> u64 {
+        let local = match local_blocked {
+            Some(count) => count,
+            None => self
+                .pipeline_slot
+                .lock()
+                .await
+                .as_ref()
+                .map(|p| p.blocked_count())
+                .unwrap_or(0),
+        };
+        local.saturating_add(self.remote_blocked_count.load(Ordering::Relaxed))
     }
 
     pub async fn set_enabled(&self, enabled: bool) -> ScreenWatcherStatus {
@@ -2330,12 +2386,19 @@ impl ScreenWatcherActor {
                         {
                             break;
                         }
-                        let next = actor.triage_once().await;
-                        if !*shutdown_rx.borrow() {
-                            let _ = actor
-                                .init
-                                .events_tx
-                                .send(UiEvent::ScreenWatcherUpdated { status: next });
+                        if let Some(next) = actor
+                            .triage_with_trigger(
+                                TriageTrigger::BackgroundTick,
+                                actor.init.local_spoke_id.as_ref(),
+                            )
+                            .await
+                        {
+                            if !*shutdown_rx.borrow() {
+                                let _ = actor
+                                    .init
+                                    .events_tx
+                                    .send(UiEvent::ScreenWatcherUpdated { status: next });
+                            }
                         }
                     }
                 });
@@ -2368,6 +2431,110 @@ impl ScreenWatcherActor {
     }
 
     pub async fn triage_once(&self) -> ScreenWatcherStatus {
+        let local_spoke = self.init.local_spoke_id.clone();
+        self.triage_once_for_spoke(local_spoke.as_ref()).await
+    }
+
+    pub async fn triage_once_for_spoke(&self, spoke_id: Option<&SpokeId>) -> ScreenWatcherStatus {
+        self.triage_with_trigger(TriageTrigger::ExplicitUserRequest, spoke_id)
+            .await
+            .unwrap_or_else(|| (*self.snapshot()).clone())
+    }
+
+    async fn triage_with_trigger(
+        &self,
+        trigger: TriageTrigger,
+        spoke_id: Option<&SpokeId>,
+    ) -> Option<ScreenWatcherStatus> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        if self.init.kill_switch.is_halted() {
+            let err = self
+                .init
+                .redactor
+                .scrub("Screen triage refused: halted by kill switch");
+            return Some(self.publish_status(None, None, None, Some(Some(err))).await);
+        }
+
+        let pipeline = match self.ensure_pipeline().await {
+            Ok(p) => p,
+            Err(err) => {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                let scrubbed = self
+                    .init
+                    .redactor
+                    .scrub(&format!("Clef-Flash unavailable: {err}"));
+                return Some(
+                    self.publish_status(None, None, None, Some(Some(scrubbed)))
+                        .await,
+                );
+            }
+        };
+
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        if self.init.kill_switch.is_halted() {
+            let err = self
+                .init
+                .redactor
+                .scrub("Screen triage refused: halted by kill switch");
+            return Some(self.publish_status(None, None, None, Some(Some(err))).await);
+        }
+
+        let capture_res = tokio::select! {
+            res = pipeline.capture_and_triage_with_trigger("autarky-one brain", trigger, spoke_id) => res,
+            _ = shutdown_rx.changed() => return None,
+        };
+
+        let blocked_count = self.total_blocked_count(Some(pipeline.blocked_count())).await;
+        match capture_res {
+            Ok(TriageOutcome::UnchangedSkipped { .. }) => None,
+            Ok(TriageOutcome::Evaluated(verdict)) => Some(
+                self.publish_status(None, Some(blocked_count), Some(verdict), Some(None))
+                    .await,
+            ),
+            Err(ScreenCaptureError::Halted) => {
+                let err = self
+                    .init
+                    .redactor
+                    .scrub("Screen triage refused: halted by kill switch");
+                Some(
+                    self.publish_status(None, Some(blocked_count), None, Some(Some(err)))
+                        .await,
+                )
+            }
+            Err(err) => {
+                let scrubbed = self
+                    .init
+                    .redactor
+                    .scrub(&format!("Screen triage error: {err}"));
+                Some(
+                    self.publish_status(None, Some(blocked_count), None, Some(Some(scrubbed)))
+                        .await,
+                )
+            }
+        }
+    }
+
+    pub async fn record_remote_privacy_block(&self, verdict: ScreenTriageView) -> ScreenWatcherStatus {
+        self.remote_blocked_count.fetch_add(1, Ordering::Relaxed);
+        let blocked_count = self.total_blocked_count(None).await;
+        self.publish_status(None, Some(blocked_count), Some(verdict), Some(None))
+            .await
+    }
+
+    pub async fn triage_remote_frame(
+        &self,
+        spoke_id: &SpokeId,
+        app_name: &str,
+        frame: RedactedFrame,
+        state_prefix: &str,
+    ) -> ScreenWatcherStatus {
         let mut shutdown_rx = self.shutdown_rx.clone();
         if *shutdown_rx.borrow() {
             return (*self.snapshot()).clone();
@@ -2379,13 +2546,9 @@ impl ScreenWatcherActor {
                 .scrub("Screen triage refused: halted by kill switch");
             return self.publish_status(None, None, None, Some(Some(err))).await;
         }
-
-        let pipeline = match self.ensure_pipeline().await {
-            Ok(p) => p,
+        let backend = match self.ensure_triage_backend().await {
+            Ok(b) => b,
             Err(err) => {
-                if *shutdown_rx.borrow() {
-                    return (*self.snapshot()).clone();
-                }
                 let scrubbed = self
                     .init
                     .redactor
@@ -2395,35 +2558,29 @@ impl ScreenWatcherActor {
                     .await;
             }
         };
-
-        if *shutdown_rx.borrow() {
-            return (*self.snapshot()).clone();
-        }
-        if self.init.kill_switch.is_halted() {
-            let err = self
-                .init
-                .redactor
-                .scrub("Screen triage refused: halted by kill switch");
-            return self.publish_status(None, None, None, Some(Some(err))).await;
-        }
-
-        let capture_res = tokio::select! {
-            res = pipeline.capture_and_triage_once("autarky-one brain") => res,
+        let scrubbed_prefix = self.init.redactor.scrub(state_prefix);
+        let scrubbed_app = self.init.redactor.scrub(app_name);
+        let state_summary = if scrubbed_app.as_str().trim().is_empty() {
+            scrubbed_prefix.as_str().to_string()
+        } else {
+            format!("{} | app={}", scrubbed_prefix.as_str(), scrubbed_app.as_str())
+        };
+        let captured_at_ms = frame.captured_at_ms();
+        let triage_res = tokio::select! {
+            res = backend.triage_screen(
+                &state_summary,
+                app_name,
+                &frame,
+                captured_at_ms,
+                &self.init.redactor,
+            ) => res,
             _ = shutdown_rx.changed() => return (*self.snapshot()).clone(),
         };
-
-        match capture_res {
+        let blocked_count = self.total_blocked_count(None).await;
+        match triage_res {
             Ok(verdict) => {
-                let blocked_count = pipeline.blocked_count();
-                self.publish_status(None, Some(blocked_count), Some(verdict), Some(None))
-                    .await
-            }
-            Err(ScreenCaptureError::Halted) => {
-                let err = self
-                    .init
-                    .redactor
-                    .scrub("Screen triage refused: halted by kill switch");
-                self.publish_status(None, Some(pipeline.blocked_count()), None, Some(Some(err)))
+                let tagged = verdict.with_spoke_id(Some(spoke_id.clone()));
+                self.publish_status(None, Some(blocked_count), Some(tagged), Some(None))
                     .await
             }
             Err(err) => {
@@ -2431,13 +2588,8 @@ impl ScreenWatcherActor {
                     .init
                     .redactor
                     .scrub(&format!("Screen triage error: {err}"));
-                self.publish_status(
-                    None,
-                    Some(pipeline.blocked_count()),
-                    None,
-                    Some(Some(scrubbed)),
-                )
-                .await
+                self.publish_status(None, Some(blocked_count), None, Some(Some(scrubbed)))
+                    .await
             }
         }
     }
@@ -2448,6 +2600,9 @@ impl ScreenWatcherActor {
         let _ = self.publish_status(Some(false), None, None, None).await;
         let mut slot = self.pipeline_slot.lock().await;
         slot.take();
+        drop(slot);
+        let mut backend_slot = self.triage_backend_slot.lock().await;
+        backend_slot.take();
     }
 }
 
@@ -2715,6 +2870,7 @@ impl McuActor {
 }
 
 pub struct BrainConfig {
+    pub fleet_id: FleetId,
     pub manifest: Option<AutarkyManifest>,
     pub state_dir: Option<PathBuf>,
     pub brain_mesh_addr: Option<MeshBindAddr>,
@@ -2735,6 +2891,7 @@ pub struct BrainConfig {
     pub voice_output: Option<CpalOutputHandle>,
     pub orca_provider: Option<Arc<OrcaProvider>>,
     pub secret_vault: Option<Arc<SecretVault>>,
+    pub lazy_secret_vault: Option<oneshot::Receiver<Option<Arc<SecretVault>>>>,
     pub screen_inspector: Option<Arc<dyn WindowInspector>>,
     pub screen_capturer: Option<Arc<dyn FrameCapturer>>,
     pub screen_triage_backend: Option<Arc<dyn ScreenTriageBackend>>,
@@ -2746,12 +2903,14 @@ pub struct BrainConfig {
     pub mcu_port_scanner: Option<McuPortScanner>,
     pub mcu_scan_interval: Duration,
     pub mcu_io_timeout: Duration,
+    pub remote_task_timeout: Duration,
     pub redactor: SecretRedactor,
 }
 
 impl Default for BrainConfig {
     fn default() -> Self {
         Self {
+            fleet_id: FleetId::default_fleet(),
             manifest: None,
             state_dir: None,
             brain_mesh_addr: None,
@@ -2772,6 +2931,7 @@ impl Default for BrainConfig {
             voice_output: None,
             orca_provider: None,
             secret_vault: None,
+            lazy_secret_vault: None,
             screen_inspector: None,
             screen_capturer: None,
             screen_triage_backend: None,
@@ -2783,6 +2943,7 @@ impl Default for BrainConfig {
             mcu_port_scanner: None,
             mcu_scan_interval: USB_SCAN_INTERVAL,
             mcu_io_timeout: DEFAULT_MCU_IO_TIMEOUT,
+            remote_task_timeout: default_remote_task_timeout(),
             redactor: SecretRedactor::with_default_blocklist(),
         }
     }
@@ -2790,6 +2951,7 @@ impl Default for BrainConfig {
 
 #[derive(Clone)]
 pub struct BrainRuntime {
+    fleet_id: FleetId,
     pub kill_switch: KillSwitchLatch,
     pub registry: FleetRegistryActor,
     pub discovery: DiscoveryActor,
@@ -2798,8 +2960,9 @@ pub struct BrainRuntime {
     pub secrets: SecretPlaneActor,
     pub screen_watcher: ScreenWatcherActor,
     pub mcu: McuActor,
-    turn_ctx: TurnExecutorContext,
-    mesh_handle: Option<Arc<MeshServerHandle>>,
+    pub workers: NodeWorkerPool,
+    dispatcher: FleetDispatcher,
+    _mesh_handle: Option<Arc<MeshServerHandle>>,
     mesh_bridge_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     redactor: SecretRedactor,
     events_tx: broadcast::Sender<UiEvent>,
@@ -2807,9 +2970,11 @@ pub struct BrainRuntime {
 
 impl BrainRuntime {
     pub fn spawn(config: BrainConfig) -> Self {
+        let fleet_id = config.fleet_id;
         let kill_switch = config.kill_switch.unwrap_or_default();
         let (events_tx, _) = broadcast::channel(128);
-        let (registry, binding_refs) = FleetRegistryActor::spawn(
+        let (registry, binding_refs) = FleetRegistryActor::spawn_for_fleet(
+            fleet_id.clone(),
             config.manifest.as_ref(),
             config.brain_mesh_addr,
             config.brain_pubkey,
@@ -2818,11 +2983,12 @@ impl BrainRuntime {
             config.pair_ledger,
         );
         let usb_interval = config.enable_background_probes.then_some(USB_SCAN_INTERVAL);
-        let discovery = DiscoveryActor::spawn_with_scanner(
+        let discovery = DiscoveryActor::spawn_with_registry(
             Vec::new(),
             Some(config.local_spoke_id.clone()),
             Some(events_tx.clone()),
             usb_interval,
+            Some(registry.subscribe_snapshot()),
         );
         let orca_provider = config.orca_provider.or_else(|| {
             config.enable_orca_polling.then(|| {
@@ -2849,6 +3015,7 @@ impl BrainRuntime {
         );
         let screen_watcher = ScreenWatcherActor::spawn(
             ScreenWatcherInit {
+                local_spoke_id: Some(config.local_spoke_id.clone()),
                 inspector: config.screen_inspector,
                 capturer: config.screen_capturer,
                 triage_backend: config.screen_triage_backend,
@@ -2862,25 +3029,36 @@ impl BrainRuntime {
             },
             config.screen_watcher_enabled,
         );
-        let turn_ctx = TurnExecutorContext {
+        let worker_deps = Arc::new(WorkerExecutionDeps {
+            fleet_id: fleet_id.clone(),
+            local_spoke_id: config.local_spoke_id.clone(),
             kill_switch: kill_switch.clone(),
             registry: registry.clone(),
-            screen_watcher: Arc::new(screen_watcher.clone()),
-            decisions: config.decisions,
+            screen_watcher: screen_watcher.clone(),
             orca_provider,
             mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
+            redactor: config.redactor.clone(),
+            events_tx: events_tx.clone(),
+            remote_task_timeout: config.remote_task_timeout,
+        });
+        let workers = NodeWorkerPool::new(Arc::clone(&worker_deps));
+        let dispatcher = FleetDispatcher::new(worker_deps, workers.clone(), config.decisions);
+        let voice_ctx = VoiceTurnCtx {
+            kill_switch: kill_switch.clone(),
+            dispatcher: dispatcher.clone(),
             redactor: config.redactor.clone(),
             events_tx: events_tx.clone(),
         };
         let voice = VoiceTurnActor::spawn(
             config.voice_runtime,
             config.voice_output,
-            Some(turn_ctx.clone()),
+            Some(voice_ctx),
         );
-        let secrets = SecretPlaneActor::spawn(
+        let secrets = SecretPlaneActor::spawn_with_lazy_vault(
             config.vault_name,
             binding_refs,
             config.secret_vault,
+            config.lazy_secret_vault,
             Some(events_tx.clone()),
             config.enable_background_probes,
             config.secret_refresh_interval,
@@ -2908,6 +3086,7 @@ impl BrainRuntime {
             let mesh_registry = registry.clone();
             let mesh_secrets = secrets.clone();
             let mesh_voice = voice.clone();
+            let mesh_workers = workers.clone();
             let mesh_screen = screen_watcher.clone();
             let mesh_kill_switch = kill_switch.clone();
             let mesh_events_tx = events_tx.clone();
@@ -2978,6 +3157,7 @@ impl BrainRuntime {
                         }
                         Ok(MeshEvent::HaltReceived { epoch, source }) => {
                             mesh_voice.force_stop_now();
+                            mesh_workers.halt_all(epoch);
                             let paused_screen = mesh_screen.pause_on_halt().await;
                             if let Some(mesh) = mesh_broadcast.upgrade() {
                                 mesh.broadcast_halt(source, epoch);
@@ -3003,6 +3183,7 @@ impl BrainRuntime {
         };
 
         Self {
+            fleet_id,
             kill_switch,
             registry,
             discovery,
@@ -3011,12 +3192,17 @@ impl BrainRuntime {
             secrets,
             screen_watcher,
             mcu,
-            turn_ctx,
-            mesh_handle: config.mesh_handle,
+            workers,
+            dispatcher,
+            _mesh_handle: config.mesh_handle,
             mesh_bridge_task: Arc::new(Mutex::new(mesh_bridge_task)),
             redactor: config.redactor,
             events_tx,
         }
+    }
+
+    pub fn fleet_id(&self) -> &FleetId {
+        &self.fleet_id
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
@@ -3033,9 +3219,16 @@ impl BrainRuntime {
                 task.abort();
             }
         }
+        self.workers.shutdown().await;
         self.mcu.shutdown();
         self.screen_watcher.shutdown().await;
         self.voice.shutdown().await;
+    }
+
+    fn merge_worker_summary(&self, card: &mut DeviceCardView) {
+        let summary = self.workers.summary_for(&card.id);
+        card.evaristo_active = summary.busy;
+        card.evaristo = summary;
     }
 
     pub fn ui_snapshot(&self) -> UiSnapshot {
@@ -3046,16 +3239,20 @@ impl BrainRuntime {
         let secret_plane = self.secrets.snapshot();
         let screen_watcher = self.screen_watcher.snapshot();
         let mcu_ports = self.mcu.snapshot();
+        let mut library = reg.library.clone();
+        for card in &mut library {
+            self.merge_worker_summary(card);
+        }
 
         UiSnapshot {
             version: reg.version,
-            fleet_id: FleetId::default_fleet(),
+            fleet_id: self.fleet_id.clone(),
             theme: reg.theme,
             kill_switch: self.kill_switch.snapshot(),
             secret_plane: (*secret_plane).clone(),
             screen_watcher: (*screen_watcher).clone(),
             mcu_ports: (*mcu_ports).clone(),
-            library: reg.library.clone(),
+            library,
             nearby: (*nearby).clone(),
             sessions: (*sessions).clone(),
             recent_turns: voice.turns.iter().cloned().collect(),
@@ -3065,6 +3262,8 @@ impl BrainRuntime {
 
     pub fn device_detail(&self, spoke_id: &str) -> Option<DeviceDetailView> {
         let mut detail = self.registry.snapshot().details.get(spoke_id).cloned()?;
+        self.merge_worker_summary(&mut detail.card);
+        detail.recent_tasks = self.workers.recent_tasks_for(&detail.card.id);
         detail.secret_health = self.secrets.snapshot().bindings.clone();
         Some(detail)
     }
@@ -3170,20 +3369,8 @@ impl BrainRuntime {
                 });
             }
             UiCommand::TriggerKillSwitch => {
-                let state = self.kill_switch.trip(HaltSource::UiButton);
                 self.voice.force_stop_now();
-                let paused_screen = self.screen_watcher.pause_on_halt().await;
-                if let Some(mesh) = &self.mesh_handle {
-                    mesh.broadcast_halt(HaltSource::UiButton, state.epoch);
-                }
-                emitted.push(UiEvent::KillSwitchChanged { state });
-                emitted.push(UiEvent::VoiceStateChanged {
-                    listening: false,
-                    speaking: false,
-                });
-                if let Some(status) = paused_screen {
-                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
-                }
+                emitted.extend(self.dispatcher.execute_halt(HaltSource::UiButton).await);
             }
             UiCommand::ResetKillSwitch => {
                 let state = self.kill_switch.reset();
@@ -3193,16 +3380,14 @@ impl BrainRuntime {
                 self.registry.set_theme(theme).await;
                 emitted.push(UiEvent::ThemeChanged { theme });
             }
-            UiCommand::BroadcastCommand {
-                text,
-                target_spoke: _,
-            } => {
+            UiCommand::BroadcastCommand { text, target_spoke } => {
                 let started = std::time::Instant::now();
                 let scrubbed = self.redactor.scrub(&text);
-                let outcome_label = self
-                    .turn_ctx
-                    .decide_and_execute(&scrubbed, &mut emitted)
+                let (outcome_label, dispatch_events) = self
+                    .dispatcher
+                    .submit_utterance(&scrubbed, target_spoke, TaskOrigin::QuickBar)
                     .await;
+                emitted.extend(dispatch_events);
                 if outcome_label == "halt_automation" {
                     self.voice.force_stop_now();
                 }
@@ -3216,19 +3401,19 @@ impl BrainRuntime {
                 }
             }
             UiCommand::DispatchNodeTask {
-                spoke_id: _,
+                spoke_id,
                 intent,
-                instruction: _,
+                instruction,
             } => {
-                if intent == FleetIntent::ScreenTriageActionable {
-                    let status = self.screen_watcher.triage_once().await;
-                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
-                }
+                let dispatch_events = self
+                    .dispatcher
+                    .dispatch_direct(spoke_id, intent, instruction, TaskOrigin::DeviceSheet)
+                    .await;
+                emitted.extend(dispatch_events);
             }
-            UiCommand::CancelNodeTask {
-                spoke_id: _,
-                task_id: _,
-            } => {}
+            UiCommand::CancelNodeTask { spoke_id, task_id } => {
+                let _ = self.workers.cancel(&spoke_id, task_id);
+            }
             UiCommand::ToggleScreenWatcher { enabled } => {
                 let status = self.screen_watcher.set_enabled(enabled).await;
                 emitted.push(UiEvent::ScreenWatcherUpdated { status });
@@ -3531,6 +3716,7 @@ mod tests {
         let (events_tx, _) = broadcast::channel(8);
         let watcher = ScreenWatcherActor::spawn(
             ScreenWatcherInit {
+                local_spoke_id: None,
                 inspector: Some(Arc::new(ToggleInspector {
                     fail: Arc::clone(&fail),
                 })),
@@ -3596,6 +3782,7 @@ mod tests {
         let (events_tx, _) = broadcast::channel(8);
         let watcher = ScreenWatcherActor::spawn(
             ScreenWatcherInit {
+                local_spoke_id: None,
                 inspector: Some(Arc::new(SlowInspector)),
                 capturer: Some(Arc::new(UnusedCapturer)),
                 triage_backend: None,

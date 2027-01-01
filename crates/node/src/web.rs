@@ -1,5 +1,5 @@
 use crate::actors::BrainRuntime;
-use autarky_core::UiCommand;
+use autarky_core::{FleetId, UiCommand};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -14,7 +14,6 @@ use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
-const SESSION_COOKIE_NAME: &str = "autarky_session";
 const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 const NO_REFERRER: HeaderValue = HeaderValue::from_static("no-referrer");
 
@@ -24,18 +23,24 @@ struct EmbeddedAssets;
 
 #[derive(Clone)]
 pub struct WebAuth {
+    cookie_name: String,
     launch_token: String,
     session_cookie: String,
     port: u16,
 }
 
 impl WebAuth {
-    pub fn generate(port: u16) -> Self {
+    pub fn generate(fleet_id: &FleetId, port: u16) -> Self {
         Self {
+            cookie_name: fleet_id.session_cookie_name(port),
             launch_token: random_hex_32(),
             session_cookie: random_hex_32(),
             port,
         }
+    }
+
+    pub fn cookie_name(&self) -> &str {
+        &self.cookie_name
     }
 
     pub fn launch_token(&self) -> &str {
@@ -48,8 +53,8 @@ impl WebAuth {
 
     fn set_cookie_header(&self) -> HeaderValue {
         HeaderValue::from_str(&format!(
-            "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
-            self.session_cookie
+            "{}={}; HttpOnly; SameSite=Strict; Path=/",
+            self.cookie_name, self.session_cookie
         ))
         .expect("session cookie header is valid ascii")
     }
@@ -83,7 +88,7 @@ impl WebAuth {
             .filter_map(|v| v.to_str().ok())
             .flat_map(|s| s.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .any(|(name, value)| name == SESSION_COOKIE_NAME && ct_eq(value, &self.session_cookie))
+            .any(|(name, value)| name == self.cookie_name && ct_eq(value, &self.session_cookie))
     }
 
     fn authorized(&self, headers: &HeaderMap, query_token: Option<&str>) -> AuthKind {
@@ -147,7 +152,8 @@ pub async fn start_server(
 ) -> std::io::Result<WebServerHandle> {
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
-    let auth = WebAuth::generate(addr.port());
+    let fleet_id = runtime.fleet_id().clone();
+    let auth = WebAuth::generate(&fleet_id, addr.port());
     let launch_token = auth.launch_token().to_string();
     let launch_url = auth.launch_url();
 

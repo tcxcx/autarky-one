@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use autarky_core::{AutarkyManifest, DeviceClass, KillSwitchLatch};
+use autarky_core::{AutarkyManifest, DeviceClass, FleetId, KillSwitchLatch};
 #[cfg(feature = "webui")]
 use autarky_core::{DeviceTier, MeshBindAddr};
 #[cfg(feature = "spoke")]
@@ -8,13 +8,14 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[cfg(feature = "webui")]
-const RUNTIME_DESCRIPTOR_FILE: &str = "brain-runtime.json";
-#[cfg(feature = "webui")]
-const BRAIN_IDENTITY_FILE: &str = "brain-identity.key";
-#[cfg(feature = "webui")]
-const BRAIN_ALLOWLIST_FILE: &str = "allowlist.json";
-#[cfg(feature = "webui")]
-const DEFAULT_MESH_PORT: u16 = 7421;
+use autarky_one::fleet_env::{
+    default_mesh_port_for, default_ui_port_for, list_running_fleets, resolve_fleet_environment,
+    RuntimeDescriptor, RUNTIME_DESCRIPTOR_FILE,
+};
+
+fn parse_fleet_id_arg(raw: &str) -> Result<FleetId, String> {
+    FleetId::parse(raw).map_err(|err| err.to_string())
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "autarky-one", version, about = "Autarky One fleet control plane")]
@@ -26,8 +27,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Brain {
-        #[arg(long, default_value_t = 7420)]
-        ui_port: u16,
+        #[arg(long, value_parser = parse_fleet_id_arg)]
+        fleet: Option<FleetId>,
+        #[arg(long)]
+        ui_port: Option<u16>,
         #[arg(long)]
         mesh_bind: Option<String>,
         #[arg(long)]
@@ -39,6 +42,8 @@ enum Command {
         #[arg(long)]
         no_llm: bool,
         #[arg(long)]
+        decisions_endpoint: Option<String>,
+        #[arg(long)]
         voice: bool,
         #[arg(long)]
         screen_watcher: bool,
@@ -49,6 +54,10 @@ enum Command {
         #[arg(long)]
         clef_endpoint: Option<String>,
     },
+    Fleet {
+        #[command(subcommand)]
+        action: FleetCommand,
+    },
     Mcu {
         #[command(subcommand)]
         action: McuCliCommand,
@@ -58,6 +67,8 @@ enum Command {
         action: SpokeCommand,
     },
     Pair {
+        #[arg(long, value_parser = parse_fleet_id_arg)]
+        fleet: Option<FleetId>,
         #[arg(long, default_value = "tier-a")]
         class: String,
         #[arg(long)]
@@ -68,10 +79,20 @@ enum Command {
         action: SecretsCommand,
     },
     Doctor {
+        #[arg(long, value_parser = parse_fleet_id_arg)]
+        fleet: Option<FleetId>,
         #[arg(long)]
         manifest: Option<PathBuf>,
         #[arg(long)]
         local_spoke: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FleetCommand {
+    List {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -96,6 +117,8 @@ enum McuCliCommand {
 enum SpokeCommand {
     Join {
         pair_uri: String,
+        #[arg(long, value_parser = parse_fleet_id_arg)]
+        fleet: Option<FleetId>,
         #[arg(long)]
         spoke_id: Option<String>,
         #[arg(long)]
@@ -104,6 +127,8 @@ enum SpokeCommand {
         heartbeat_secs: u64,
     },
     Connect {
+        #[arg(long, value_parser = parse_fleet_id_arg)]
+        fleet: Option<FleetId>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
@@ -120,16 +145,6 @@ enum SecretsCommand {
         service_account: String,
     },
     Status,
-}
-
-#[cfg(feature = "webui")]
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeDescriptor {
-    ui_port: u16,
-    launch_token: String,
-    mesh_bind: Option<String>,
-    pid: u32,
 }
 
 #[cfg(feature = "webui")]
@@ -344,12 +359,14 @@ fn derive_local_spoke_id(
 
 #[cfg(feature = "webui")]
 struct BrainRunArgs {
-    ui_port: u16,
+    fleet_id: FleetId,
+    ui_port: Option<u16>,
     mesh_bind: Option<String>,
     manifest_path: Option<PathBuf>,
     local_spoke_override: Option<String>,
     state_dir_override: Option<PathBuf>,
     no_llm: bool,
+    decisions_endpoint: Option<String>,
     enable_voice: bool,
     screen_watcher_enabled: bool,
     clef_model_path: Option<PathBuf>,
@@ -360,12 +377,14 @@ struct BrainRunArgs {
 #[cfg(feature = "webui")]
 async fn run_brain(args: BrainRunArgs) -> Result<()> {
     let BrainRunArgs {
+        fleet_id,
         ui_port,
         mesh_bind,
         manifest_path,
         local_spoke_override,
         state_dir_override,
         no_llm,
+        decisions_endpoint,
         enable_voice,
         screen_watcher_enabled,
         clef_model_path,
@@ -378,6 +397,7 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     use autarky_runtime::decisions::{
         default_qwen3_model_path, locate_llama_server, DecisionEngine, DecisionEngineConfig,
     };
+    use autarky_runtime::fleet_lock::FleetLockGuard;
     use autarky_runtime::mesh::{MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity};
     use autarky_runtime::secrets::SecretVault;
     use autarky_runtime::voice::{
@@ -386,12 +406,19 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
+    let paths = resolve_fleet_environment(&fleet_id, state_dir_override);
+    let _fleet_lock = FleetLockGuard::acquire(&paths.lock_file).with_context(|| {
+        format!(
+            "acquire fleet lock for fleet={}",
+            fleet_id.as_str()
+        )
+    })?;
     let manifest = manifest_path.as_ref().map(load_manifest).transpose()?;
     let local_spoke_id =
         derive_local_spoke_id(manifest.as_ref(), local_spoke_override.as_deref())?;
-    let state_dir = autarky_one::resolve_state_dir(state_dir_override);
-    let identity_path = state_dir.join(BRAIN_IDENTITY_FILE);
-    let allowlist_path = state_dir.join(BRAIN_ALLOWLIST_FILE);
+    let state_dir = paths.state_dir.clone();
+    let identity_path = paths.identity_file.clone();
+    let allowlist_path = paths.allowlist_file.clone();
     let identity = PeerIdentity::load_or_generate(&identity_path)
         .with_context(|| format!("load or generate {}", identity_path.display()))?;
     let allowlist = PeerAllowlist::load_or_empty(&allowlist_path)
@@ -401,9 +428,11 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     let redactor = SecretRedactor::with_default_blocklist();
     let vault_name = "Autarky".to_string();
 
+    let resolved_ui_port = ui_port.unwrap_or_else(|| default_ui_port_for(&fleet_id));
+    let resolved_mesh_port = default_mesh_port_for(&fleet_id);
     let resolved_mesh_bind = match mesh_bind.as_deref() {
         Some(raw) => Some(MeshBindAddr::parse(raw).context("parse --mesh-bind")?),
-        None => detect_local_mesh_ipv4().map(|ip| MeshBindAddr::new(ip, DEFAULT_MESH_PORT)),
+        None => detect_local_mesh_ipv4().map(|ip| MeshBindAddr::new(ip, resolved_mesh_port)),
     };
     let mesh_handle = match resolved_mesh_bind {
         Some(bind_addr) => {
@@ -446,6 +475,21 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     let decisions = if no_llm {
         println!("decisions disabled (--no-llm)");
         None
+    } else if let Some(endpoint) = decisions_endpoint.as_deref() {
+        let cfg = DecisionEngineConfig::phase1_qwen3_local();
+        match DecisionEngine::with_endpoint(endpoint, cfg, kill_switch.clone()) {
+            Ok(engine) => {
+                println!(
+                    "decisions engine=external endpoint={}",
+                    engine.endpoint_url().unwrap_or(endpoint)
+                );
+                Some(Arc::new(engine))
+            }
+            Err(err) => {
+                eprintln!("decisions endpoint invalid ({err}); continuing without llm");
+                None
+            }
+        }
     } else {
         let llama_bin = locate_llama_server(None);
         let model_path = default_qwen3_model_path();
@@ -542,16 +586,27 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         (None, None, None)
     };
 
-    let secret_vault = match SecretVault::open_from_keychain(&vault_name, redactor.clone()) {
-        Ok(vault) => Some(Arc::new(vault)),
-        Err(err) => {
-            let scrubbed = redactor.scrub(&err.to_string());
-            eprintln!("secret vault unavailable: {}", scrubbed.as_str());
-            None
-        }
-    };
+    let (lazy_vault_tx, lazy_vault_rx) = tokio::sync::oneshot::channel();
+    {
+        let bg_vault_name = vault_name.clone();
+        let bg_redactor = redactor.clone();
+        let _ = std::thread::Builder::new()
+            .name("autarky-keychain-open".to_string())
+            .spawn(move || {
+                let loaded = match SecretVault::open_from_keychain(&bg_vault_name, bg_redactor.clone()) {
+                    Ok(vault) => Some(Arc::new(vault)),
+                    Err(err) => {
+                        let scrubbed = bg_redactor.scrub(&err.to_string());
+                        eprintln!("secret vault unavailable: {}", scrubbed.as_str());
+                        None
+                    }
+                };
+                let _ = lazy_vault_tx.send(loaded);
+            });
+    }
 
     let runtime = BrainRuntime::spawn(BrainConfig {
+        fleet_id: fleet_id.clone(),
         manifest,
         state_dir: Some(state_dir.clone()),
         brain_mesh_addr: advertise_mesh_addr,
@@ -568,7 +623,8 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         decisions,
         voice_runtime,
         voice_output,
-        secret_vault,
+        secret_vault: None,
+        lazy_secret_vault: Some(lazy_vault_rx),
         clef_model_path,
         clef_mmproj_path,
         clef_endpoint,
@@ -577,14 +633,18 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         ..BrainConfig::default()
     });
 
-    let ui_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ui_port);
+    let ui_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), resolved_ui_port);
     let server = web::start_server(ui_addr, runtime.clone())
         .await
         .context("start localhost webui server")?;
 
+    let mesh_label = advertise_mesh_addr
+        .map(|addr| addr.socket_addr().to_string())
+        .unwrap_or_else(|| "disabled".to_string());
     let _runtime_guard = write_runtime_descriptor(
         &state_dir,
         &RuntimeDescriptor {
+            fleet_id: fleet_id.clone(),
             ui_port: server.addr.port(),
             launch_token: server.launch_token.clone(),
             mesh_bind: advertise_mesh_addr.map(|addr| addr.socket_addr().to_string()),
@@ -592,7 +652,12 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         },
     )?;
 
-    println!("autarky-one brain ui={}", server.launch_url);
+    println!(
+        "autarky-one brain fleet={} ui={} mesh={}",
+        fleet_id.as_str(),
+        server.launch_url,
+        mesh_label
+    );
 
     autarky_one::shutdown_signal().await;
     runtime.shutdown().await;
@@ -686,17 +751,25 @@ async fn run_mcu(_action: McuCliCommand) -> Result<()> {
 #[cfg(feature = "edge")]
 async fn run_spoke_join(
     pair_uri: String,
+    fleet: Option<FleetId>,
     spoke_id_override: Option<String>,
     state_dir_override: Option<PathBuf>,
     heartbeat_secs: u64,
 ) -> Result<()> {
-    autarky_one::spoke::run_spoke_join(&pair_uri, spoke_id_override, state_dir_override, heartbeat_secs)
-        .await
+    autarky_one::spoke::run_spoke_join(
+        &pair_uri,
+        spoke_id_override,
+        fleet,
+        state_dir_override,
+        heartbeat_secs,
+    )
+    .await
 }
 
 #[cfg(not(feature = "edge"))]
 async fn run_spoke_join(
     _pair_uri: String,
+    _fleet: Option<FleetId>,
     _spoke_id: Option<String>,
     _state_dir: Option<PathBuf>,
     _heartbeat_secs: u64,
@@ -705,17 +778,55 @@ async fn run_spoke_join(
 }
 
 #[cfg(feature = "edge")]
-async fn run_spoke_connect(state_dir_override: Option<PathBuf>, heartbeat_secs: u64) -> Result<()> {
-    autarky_one::spoke::run_spoke_connect(state_dir_override, heartbeat_secs).await
+async fn run_spoke_connect(
+    fleet: Option<FleetId>,
+    state_dir_override: Option<PathBuf>,
+    heartbeat_secs: u64,
+) -> Result<()> {
+    autarky_one::spoke::run_spoke_connect(fleet, state_dir_override, heartbeat_secs).await
 }
 
 #[cfg(not(feature = "edge"))]
-async fn run_spoke_connect(_state_dir: Option<PathBuf>, _heartbeat_secs: u64) -> Result<()> {
+async fn run_spoke_connect(
+    _fleet: Option<FleetId>,
+    _state_dir: Option<PathBuf>,
+    _heartbeat_secs: u64,
+) -> Result<()> {
     bail!("autarky-one spoke connect requires the edge, spoke, or brain-full profile");
 }
 
 #[cfg(feature = "webui")]
-async fn run_pair(class: &str, state_dir_override: Option<PathBuf>) -> Result<()> {
+async fn run_fleet_list(state_dir_override: Option<PathBuf>) -> Result<()> {
+    let base = state_dir_override.unwrap_or_else(autarky_one::resolve_base_state_dir);
+    let fleets = list_running_fleets(&base);
+    if fleets.is_empty() {
+        println!("No running fleets found.");
+    } else {
+        for info in fleets {
+            println!(
+                "fleet={} ui=http://127.0.0.1:{} mesh={} pid={} state={}",
+                info.fleet_id.as_str(),
+                info.ui_port,
+                info.mesh_bind.as_deref().unwrap_or("disabled"),
+                info.pid,
+                info.state_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "webui"))]
+async fn run_fleet_list(_state_dir_override: Option<PathBuf>) -> Result<()> {
+    bail!("autarky-one fleet list requires the brain-full/webui profile");
+}
+
+#[cfg(feature = "webui")]
+async fn run_pair(
+    fleet_id: FleetId,
+    class: &str,
+    state_dir_override: Option<PathBuf>,
+) -> Result<()> {
     use autarky_core::UiCommand;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -723,12 +834,13 @@ async fn run_pair(class: &str, state_dir_override: Option<PathBuf>) -> Result<()
     use tokio_tungstenite::tungstenite::Message;
 
     let device_class = parse_device_class(class)?;
-    let state_dir = autarky_one::resolve_state_dir(state_dir_override);
-    let desc_path = state_dir.join(RUNTIME_DESCRIPTOR_FILE);
+    let paths = resolve_fleet_environment(&fleet_id, state_dir_override);
+    let desc_path = paths.runtime_descriptor;
     let raw = std::fs::read_to_string(&desc_path).with_context(|| {
         format!(
-            "no running brain descriptor at {}; start `autarky-one brain` first",
-            desc_path.display()
+            "no running brain descriptor at {}; start `autarky-one brain --fleet {}` first",
+            desc_path.display(),
+            fleet_id.as_str()
         )
     })?;
     let desc: RuntimeDescriptor =
@@ -798,7 +910,7 @@ async fn run_pair(class: &str, state_dir_override: Option<PathBuf>) -> Result<()
 }
 
 #[cfg(not(feature = "webui"))]
-async fn run_pair(class: &str, _state_dir: Option<PathBuf>) -> Result<()> {
+async fn run_pair(_fleet_id: FleetId, class: &str, _state_dir: Option<PathBuf>) -> Result<()> {
     let _ = parse_device_class(class)?;
     bail!("autarky-one pair requires a running brain with the brain-full/webui profile");
 }
@@ -836,13 +948,19 @@ async fn run_secrets(_action: SecretsCommand) -> Result<()> {
 }
 
 async fn run_doctor(
+    fleet: Option<FleetId>,
     manifest_path: Option<PathBuf>,
     local_spoke_override: Option<String>,
 ) -> Result<()> {
+    let fleet_id = fleet.unwrap_or_else(FleetId::default_fleet);
     let manifest = manifest_path.as_ref().map(load_manifest).transpose()?;
     let latch = KillSwitchLatch::new();
     let profile = autarky_runtime::enabled_profile();
-    println!("profile={profile} halted={}", latch.is_halted());
+    println!(
+        "profile={profile} fleet={} halted={}",
+        fleet_id.as_str(),
+        latch.is_halted()
+    );
 
     #[cfg(feature = "edge")]
     {
@@ -913,27 +1031,32 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Brain {
+            fleet,
             ui_port,
             mesh_bind,
             manifest,
             local_spoke,
             state_dir,
             no_llm,
+            decisions_endpoint,
             voice,
             screen_watcher,
             clef_model,
             clef_mmproj,
             clef_endpoint,
         } => {
+            let fleet_id = fleet.unwrap_or_else(FleetId::default_fleet);
             #[cfg(feature = "webui")]
             {
                 run_brain(BrainRunArgs {
+                    fleet_id,
                     ui_port,
                     mesh_bind,
                     manifest_path: manifest,
                     local_spoke_override: local_spoke,
                     state_dir_override: state_dir,
                     no_llm,
+                    decisions_endpoint,
                     enable_voice: voice,
                     screen_watcher_enabled: screen_watcher,
                     clef_model_path: clef_model,
@@ -945,12 +1068,14 @@ async fn main() -> Result<()> {
             #[cfg(not(feature = "webui"))]
             {
                 let _ = (
+                    fleet_id,
                     ui_port,
                     mesh_bind,
                     manifest,
                     local_spoke,
                     state_dir,
                     no_llm,
+                    decisions_endpoint,
                     voice,
                     screen_watcher,
                     clef_model,
@@ -960,25 +1085,35 @@ async fn main() -> Result<()> {
                 run_brain().await
             }
         }
+        Command::Fleet { action } => match action {
+            FleetCommand::List { state_dir } => run_fleet_list(state_dir).await,
+        },
         Command::Mcu { action } => run_mcu(action).await,
         Command::Spoke { action } => match action {
             SpokeCommand::Join {
                 pair_uri,
+                fleet,
                 spoke_id,
                 state_dir,
                 heartbeat_secs,
-            } => run_spoke_join(pair_uri, spoke_id, state_dir, heartbeat_secs).await,
+            } => run_spoke_join(pair_uri, fleet, spoke_id, state_dir, heartbeat_secs).await,
             SpokeCommand::Connect {
+                fleet,
                 state_dir,
                 heartbeat_secs,
-            } => run_spoke_connect(state_dir, heartbeat_secs).await,
+            } => run_spoke_connect(fleet, state_dir, heartbeat_secs).await,
         },
-        Command::Pair { class, state_dir } => run_pair(&class, state_dir).await,
+        Command::Pair {
+            fleet,
+            class,
+            state_dir,
+        } => run_pair(fleet.unwrap_or_else(FleetId::default_fleet), &class, state_dir).await,
         Command::Secrets { action } => run_secrets(action).await,
         Command::Doctor {
+            fleet,
             manifest,
             local_spoke,
-        } => run_doctor(manifest, local_spoke).await,
+        } => run_doctor(fleet, manifest, local_spoke).await,
     }
 }
 
@@ -997,6 +1132,7 @@ mod tests {
         std::fs::write(&victim, b"untouched").expect("write victim");
 
         let desc = RuntimeDescriptor {
+            fleet_id: FleetId::default_fleet(),
             ui_port: 7420,
             launch_token: "tok".to_string(),
             mesh_bind: Some("100.96.0.2:7421".to_string()),
@@ -1021,6 +1157,7 @@ mod tests {
         assert!(!guard_path.exists());
 
         let other_desc = RuntimeDescriptor {
+            fleet_id: FleetId::default_fleet(),
             ui_port: 7420,
             launch_token: "tok".to_string(),
             mesh_bind: None,

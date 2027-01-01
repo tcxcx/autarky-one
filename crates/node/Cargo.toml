@@ -13,6 +13,7 @@ test-support = ["edge", "autarky-runtime/test-support"]
 webui = [
     "dep:axum",
     "dep:futures-util",
+    "dep:libc",
     "dep:mime_guess",
     "dep:rand_core",
     "dep:rust-embed",
@@ -39,6 +40,9 @@ serde_json = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["signal"] }
 tokio-tungstenite = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 autarky-one = { path = ".", default-features = false, features = ["test-support"] }

@@ -176,7 +176,7 @@ async fn brain_http_csrf_cookie_embed_and_ws_e2e() {
         .and_then(|v| v.to_str().ok())
         .expect("Set-Cookie header present")
         .to_string();
-    assert!(set_cookie.starts_with("autarky_session="));
+    assert!(set_cookie.starts_with(&format!("autarky_session_default_{}=", server.addr.port())));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(set_cookie.contains("Path=/"));
@@ -418,7 +418,12 @@ async fn brain_http_csrf_cookie_embed_and_ws_e2e() {
         ))
         .await
         .unwrap();
-    let turn_evt = recv_event(&mut read).await;
+    let turn_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "turn_recorded" {
+            break ev;
+        }
+    };
     assert_eq!(turn_evt["type"], "turn_recorded");
     let turn_transcript = turn_evt["turn"]["transcript"]
         .as_str()
@@ -818,6 +823,7 @@ async fn spoke_join_cli_path_pairs_persists_heartbeats_halts_and_shuts_down() {
                 connect_override: mesh_addr,
                 initial_backoff: Duration::from_secs(1),
                 max_backoff: Duration::from_secs(30),
+                hooks: Default::default(),
             },
             async {
                 let _ = shutdown_rx.await;
@@ -1244,11 +1250,18 @@ for line in sys.stdin:
     assert!(saw_second_turn, "voice runtime must stay usable after halt and reset");
 
     let lang_deadline = Instant::now() + Duration::from_secs(2);
-    while !lang_file.exists() && Instant::now() < lang_deadline {
+    let mut got_lang = String::new();
+    while Instant::now() < lang_deadline {
+        if let Ok(content) = std::fs::read_to_string(&lang_file) {
+            if !content.trim().is_empty() {
+                got_lang = content;
+                break;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
-        std::fs::read_to_string(&lang_file).expect("read tts lang"),
+        got_lang.trim(),
         "es",
         "Spanish transcript must synthesize with ES voice"
     );
@@ -1370,6 +1383,7 @@ async fn spoke_join_disconnect_marks_offline_then_auto_reconnects_enrolled() {
                 connect_override: proxy_addr,
                 initial_backoff: Duration::from_millis(25),
                 max_backoff: Duration::from_millis(100),
+                hooks: Default::default(),
             },
             async {
                 let _ = shutdown_rx.await;
@@ -1793,7 +1807,12 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
         ))
         .await
         .unwrap();
-    let blocked_evt = recv_event(&mut read).await;
+    let blocked_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "screen_watcher_updated" {
+            break ev;
+        }
+    };
     assert_eq!(blocked_evt["type"], "screen_watcher_updated");
     assert_eq!(blocked_evt["status"]["blockedCount"], 1);
     assert!(blocked_evt["status"]["lastError"].is_null());
@@ -1823,7 +1842,12 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
         ))
         .await
         .unwrap();
-    let triage_evt = recv_event(&mut read).await;
+    let triage_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "screen_watcher_updated" {
+            break ev;
+        }
+    };
     assert_eq!(triage_evt["type"], "screen_watcher_updated");
     assert_eq!(triage_evt["status"]["blockedCount"], 1);
     assert!(triage_evt["status"]["lastError"].is_null());
@@ -1875,13 +1899,18 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
         .await
         .unwrap();
     let halted_evt = recv_event(&mut read).await;
-    assert_eq!(halted_evt["type"], "screen_watcher_updated");
-    assert!(halted_evt["status"]["lastError"]
+    assert_eq!(halted_evt["type"], "error");
+    assert!(halted_evt["message"]
         .as_str()
-        .is_some_and(|msg| msg.contains("halted by kill switch")));
+        .is_some_and(|msg| msg.contains("halted")));
     assert_eq!(
-        halted_evt["status"]["lastVerdict"]["recommendedAction"],
-        "notify_warning"
+        runtime
+            .screen_watcher
+            .snapshot()
+            .last_verdict
+            .as_ref()
+            .map(|v| v.recommended_action),
+        Some(autarky_core::ScreenAction::NotifyWarning)
     );
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
     assert_eq!(request_count.load(Ordering::SeqCst), 1);
@@ -2339,33 +2368,840 @@ async fn broadcast_screen_triage_intent_runs_live_pipeline_and_clears_errors() {
         ..BrainConfig::default()
     });
 
+    let mut events_rx = runtime.subscribe_events();
     let events = runtime
         .handle_ui_command(UiCommand::BroadcastCommand {
             text: "check my screen".to_string(),
             target_spoke: None,
         })
         .await;
-    let saw_triage = events.iter().any(|ev| {
-        matches!(
-            ev,
-            autarky_core::UiEvent::ScreenWatcherUpdated { status }
-                if status.last_error.is_none()
-                    && status.last_verdict.as_ref().is_some_and(|v| {
-                        v.actionable && v.recommended_action == autarky_core::ScreenAction::NotifyError
-                    })
-        )
-    });
-    assert!(saw_triage, "expected ScreenWatcherUpdated with live verdict");
+    let saw_planned = events
+        .iter()
+        .any(|ev| matches!(ev, autarky_core::UiEvent::FleetDispatchPlanned { .. }));
+    assert!(saw_planned, "expected FleetDispatchPlanned event");
     let saw_turn = events.iter().any(|ev| {
         matches!(
             ev,
             autarky_core::UiEvent::TurnRecorded { turn }
-                if turn.outcome_label.starts_with("screen_triage:notify_error:")
+                if turn.outcome_label.starts_with("dispatched:")
         )
     });
-    assert!(saw_turn, "expected TurnRecorded with live screen_triage outcome");
+    assert!(saw_turn, "expected TurnRecorded with dispatched outcome");
+
+    let mut saw_triage = false;
+    let mut saw_task_succeeded = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_triage && saw_task_succeeded) && Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel open");
+        match ev {
+            autarky_core::UiEvent::ScreenWatcherUpdated { status }
+                if status.last_error.is_none()
+                    && status.last_verdict.as_ref().is_some_and(|v| {
+                        v.actionable
+                            && v.recommended_action == autarky_core::ScreenAction::NotifyError
+                    }) =>
+            {
+                saw_triage = true;
+            }
+            autarky_core::UiEvent::NodeTaskUpdated { task, .. }
+                if task.status == autarky_core::NodeTaskStatus::Succeeded
+                    && task
+                        .summary
+                        .as_ref()
+                        .is_some_and(|s| s.as_str().starts_with("screen_triage:notify_error:")) =>
+            {
+                saw_task_succeeded = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_triage, "expected ScreenWatcherUpdated with live verdict");
+    assert!(saw_task_succeeded, "expected NodeTaskUpdated succeeded for screen triage");
 
     runtime.shutdown().await;
     llm_task.abort();
     clef_task.abort();
+}
+
+async fn spawn_mesh_spoke_for_e2e(
+    ledger: &PairTokenLedger,
+    brain_pubkey: [u8; 32],
+    mesh_addr: SocketAddr,
+    spoke_id: &str,
+    tier: DeviceTier,
+    hooks: autarky_one::spoke::SpokeRuntimeHooks,
+) -> (
+    PathBuf,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let dir = temp_test_dir(&format!("spoke-{spoke_id}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let advertise = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh bind addr");
+    let invite = ledger.mint(
+        advertise,
+        brain_pubkey,
+        tier,
+        Duration::from_secs(60),
+        autarky_one::actors::now_epoch_ms(),
+    );
+    let uri = invite.format();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let spoke_id_owned = spoke_id.to_string();
+    let dir_clone = dir.clone();
+    let handle = tokio::spawn(async move {
+        autarky_one::spoke::run_spoke_join_with_options_for_tests(
+            &uri,
+            Some(spoke_id_owned),
+            dir_clone,
+            1,
+            autarky_one::spoke::TestReconnectOptions {
+                connect_override: mesh_addr,
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(100),
+                hooks,
+            },
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+    (dir, shutdown_tx, handle)
+}
+
+async fn wait_for_peers_connected(mesh: &autarky_runtime::mesh::MeshServerHandle, ids: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ids
+            .iter()
+            .all(|raw| mesh.is_peer_connected(&SpokeId::parse(raw).expect("valid spoke id")))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for peers {ids:?} to connect");
+}
+
+#[tokio::test]
+async fn parallel_four_node_compound_dispatch_runs_concurrently_across_local_and_mesh_spokes() {
+    let base = temp_test_dir("parallel-4node");
+    let _ = std::fs::remove_dir_all(&base);
+    let identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind loopback mesh");
+    let mesh_addr = server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        brain_pubkey: identity.public_key_bytes(),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(ledger.clone()),
+        mesh_handle: Some(mesh_handle.clone()),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(base.join("allowlist.json")),
+        ..BrainConfig::default()
+    });
+
+    let delay_hooks = autarky_one::spoke::SpokeRuntimeHooks {
+        intent_delay: Some(Duration::from_millis(180)),
+        ..Default::default()
+    };
+    let (d2, s2, h2) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node2-mac",
+        DeviceTier::TierACompute,
+        delay_hooks.clone(),
+    )
+    .await;
+    let (d3, s3, h3) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node3-omarchy",
+        DeviceTier::TierACompute,
+        delay_hooks.clone(),
+    )
+    .await;
+    let (d4, s4, h4) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node4-pi",
+        DeviceTier::TierBEdgeSbc,
+        delay_hooks,
+    )
+    .await;
+
+    wait_for_peers_connected(&mesh_handle, &["node2-mac", "node3-omarchy", "node4-pi"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut events_rx = runtime.subscribe_events();
+    let started = Instant::now();
+    let events = runtime
+        .handle_ui_command(UiCommand::BroadcastCommand {
+            text: "node 1 status, node 2 status, node 3 status, node 4 status".to_string(),
+            target_spoke: None,
+        })
+        .await;
+
+    let planned = events.iter().find_map(|ev| match ev {
+        autarky_core::UiEvent::FleetDispatchPlanned {
+            target_spokes,
+            focus_sheet,
+            source,
+            ..
+        } => Some((target_spokes.clone(), focus_sheet.clone(), *source)),
+        _ => None,
+    });
+    let (target_spokes, focus_sheet, source) = planned.expect("expected FleetDispatchPlanned");
+    assert_eq!(source, autarky_core::DecisionSource::QuickRuleFallback);
+    assert_eq!(target_spokes.len(), 4, "got targets {target_spokes:?}");
+    assert_eq!(focus_sheet.as_ref().map(SpokeId::as_str), Some("node1-mac"));
+
+    let mut succeeded = std::collections::BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while succeeded.len() < 4 && Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel open");
+        if let autarky_core::UiEvent::NodeTaskUpdated { spoke_id, task, .. } = ev {
+            if task.status == autarky_core::NodeTaskStatus::Succeeded {
+                succeeded.insert(spoke_id.as_str().to_string());
+            } else if task.status == autarky_core::NodeTaskStatus::Failed {
+                panic!("task on {} failed: {:?}", spoke_id.as_str(), task.summary);
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(
+        succeeded,
+        ["node1-mac", "node2-mac", "node3-omarchy", "node4-pi"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        "expected all 4 nodes to succeed"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "3 remote 180ms tasks should run in parallel (<500ms), took {elapsed:?}"
+    );
+
+    let _ = s2.send(());
+    let _ = s3.send(());
+    let _ = s4.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), h2).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), h3).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), h4).await;
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&d3);
+    let _ = std::fs::remove_dir_all(&d4);
+}
+
+#[tokio::test]
+async fn remote_spoke_screen_triage_enforces_source_privacy_and_routes_allowed_frame_to_brain_clef() {
+    use autarky_runtime::screen::{
+        CapturedFrame, FrameCapturer, ScreenCaptureError, ScreenFuture, WindowCaptureMetadata,
+        WindowInspector,
+    };
+
+    struct SwitchableInspector {
+        blocked: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl WindowInspector for SwitchableInspector {
+        fn active_window(
+            &self,
+        ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+            let is_blocked = self.blocked.load(std::sync::atomic::Ordering::Acquire);
+            Box::pin(async move {
+                if is_blocked {
+                    Ok(WindowCaptureMetadata {
+                        app_name: "1Password".to_string(),
+                        bundle_id: Some("com.1password.1password".to_string()),
+                        window_title: "Private Vault".to_string(),
+                        private_browsing: false,
+                    })
+                } else {
+                    Ok(WindowCaptureMetadata {
+                        app_name: "Terminal".to_string(),
+                        bundle_id: Some("com.apple.Terminal".to_string()),
+                        window_title: "tests".to_string(),
+                        private_browsing: false,
+                    })
+                }
+            })
+        }
+    }
+
+    struct HdCapturer {
+        captured_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl FrameCapturer for HdCapturer {
+        fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+            self.captured_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let jpeg = vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03, 0x01,
+                0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+            ];
+            Box::pin(async move {
+                Ok(CapturedFrame {
+                    jpeg_bytes: jpeg,
+                    width: 960,
+                    height: 540,
+                })
+            })
+        }
+    }
+
+    let clef_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clef_hits_route = Arc::clone(&clef_hits);
+    let clef_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock clef");
+    let clef_addr = clef_listener.local_addr().expect("mock clef addr");
+    let clef_app = Router::new().route(
+        "/v1/systemone",
+        post(move || {
+            let hits = Arc::clone(&clef_hits_route);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Json(serde_json::json!({
+                    "model": "clef-flash-mock",
+                    "answers": {
+                        "actionable": { "type": "noul", "noul": 0.91 },
+                        "recommended_action": {
+                            "type": "choice",
+                            "choice": "notify_warning",
+                            "probabilities": {
+                                "no_action": 0.05,
+                                "notify_warning": 0.85,
+                                "notify_error": 0.05,
+                                "prompt_user": 0.03,
+                                "alert_halted": 0.02
+                            },
+                            "confidence": 0.85
+                        },
+                        "urgency": {
+                            "type": "score",
+                            "score": 2.0,
+                            "legend": { "0": "calm", "1": "low", "2": "moderate", "3": "high", "4": "critical" },
+                            "probabilities": { "0": 0.05, "1": 0.15, "2": 0.65, "3": 0.10, "4": 0.05 },
+                            "confidence": 0.80
+                        }
+                    },
+                    "usage": { "input_tokens": 120, "output_tokens": 12 }
+                }))
+            }
+        }),
+    );
+    let clef_task = tokio::spawn(async move {
+        let _ = axum::serve(clef_listener, clef_app).await;
+    });
+
+    let base = temp_test_dir("remote-triage");
+    let _ = std::fs::remove_dir_all(&base);
+    let identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        brain_pubkey: identity.public_key_bytes(),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(ledger.clone()),
+        mesh_handle: Some(mesh_handle.clone()),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(base.join("allowlist.json")),
+        clef_endpoint: Some(format!("http://{clef_addr}")),
+        ..BrainConfig::default()
+    });
+
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let capture_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hooks = autarky_one::spoke::SpokeRuntimeHooks {
+        screen_inspector: Some(Arc::new(SwitchableInspector {
+            blocked: Arc::clone(&blocked),
+        })),
+        screen_capturer: Some(Arc::new(HdCapturer {
+            captured_calls: Arc::clone(&capture_calls),
+        })),
+        ..Default::default()
+    };
+    let (d2, s2, h2) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node2-mac",
+        DeviceTier::TierACompute,
+        hooks,
+    )
+    .await;
+    wait_for_peers_connected(&mesh_handle, &["node2-mac"]).await;
+
+    let mut events_rx = runtime.subscribe_events();
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: None,
+        })
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_blocked = false;
+    while !saw_blocked && Instant::now() < deadline {
+        if let Ok(Ok(autarky_core::UiEvent::NodeTaskUpdated { spoke_id, summary, task })) =
+            tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await
+        {
+            if spoke_id.as_str() == "node2-mac"
+                && task.status == autarky_core::NodeTaskStatus::Succeeded
+            {
+                let verdict = summary.last_screen_verdict.as_ref().expect("blocked verdict");
+                assert!(verdict.blocked_by_privacy);
+                assert_eq!(verdict.spoke_id.as_ref().map(SpokeId::as_str), Some("node2-mac"));
+                saw_blocked = true;
+            }
+        }
+    }
+    assert!(saw_blocked, "expected blocked remote screen verdict");
+    assert_eq!(capture_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(clef_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    blocked.store(false, std::sync::atomic::Ordering::Release);
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: None,
+        })
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_allowed = false;
+    while !saw_allowed && Instant::now() < deadline {
+        if let Ok(Ok(autarky_core::UiEvent::NodeTaskUpdated { spoke_id, summary, task })) =
+            tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await
+        {
+            if spoke_id.as_str() == "node2-mac"
+                && task.intent == FleetIntent::ScreenTriageActionable
+                && task.status == autarky_core::NodeTaskStatus::Succeeded
+                && summary
+                    .last_screen_verdict
+                    .as_ref()
+                    .is_some_and(|v| !v.blocked_by_privacy)
+            {
+                saw_allowed = true;
+            }
+        }
+    }
+    assert!(saw_allowed, "expected allowed remote screen verdict");
+    assert_eq!(capture_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(clef_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let detail = runtime.device_detail("node2-mac").expect("node2-mac detail");
+    let verdict = detail
+        .card
+        .evaristo
+        .last_screen_verdict
+        .expect("detail carries remote verdict");
+    assert_eq!(verdict.spoke_id.as_ref().map(SpokeId::as_str), Some("node2-mac"));
+    assert_eq!(verdict.recommended_action, autarky_core::ScreenAction::NotifyWarning);
+
+    let _ = s2.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), h2).await;
+    runtime.shutdown().await;
+    clef_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
+#[tokio::test]
+async fn cancel_node_task_cancels_one_spoke_without_affecting_sibling() {
+    let base = temp_test_dir("cancel-one");
+    let _ = std::fs::remove_dir_all(&base);
+    let identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        brain_pubkey: identity.public_key_bytes(),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(ledger.clone()),
+        mesh_handle: Some(mesh_handle.clone()),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(base.join("allowlist.json")),
+        ..BrainConfig::default()
+    });
+
+    let (d2, s2, h2) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node2-mac",
+        DeviceTier::TierACompute,
+        autarky_one::spoke::SpokeRuntimeHooks {
+            intent_delay: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (d3, s3, h3) = spawn_mesh_spoke_for_e2e(
+        &ledger,
+        identity.public_key_bytes(),
+        mesh_addr,
+        "node3-omarchy",
+        DeviceTier::TierACompute,
+        autarky_one::spoke::SpokeRuntimeHooks {
+            intent_delay: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_peers_connected(&mesh_handle, &["node2-mac", "node3-omarchy"]).await;
+
+    let mut events_rx = runtime.subscribe_events();
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::StatusSummary,
+            instruction: None,
+        })
+        .await;
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node3-omarchy").unwrap()),
+            intent: FleetIntent::StatusSummary,
+            instruction: None,
+        })
+        .await;
+
+    let mut node2_task_id = None;
+    let mut node2_cancelled = false;
+    let mut node3_succeeded = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(node2_cancelled && node3_succeeded) && Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel open");
+        if let autarky_core::UiEvent::NodeTaskUpdated { spoke_id, task, .. } = ev {
+            if spoke_id.as_str() == "node2-mac" {
+                if node2_task_id.is_none() {
+                    node2_task_id = Some(task.task_id);
+                    let _ = runtime
+                        .handle_ui_command(UiCommand::CancelNodeTask {
+                            spoke_id,
+                            task_id: task.task_id,
+                        })
+                        .await;
+                } else if task.status == autarky_core::NodeTaskStatus::Cancelled {
+                    node2_cancelled = true;
+                }
+            } else if spoke_id.as_str() == "node3-omarchy"
+                && task.status == autarky_core::NodeTaskStatus::Succeeded
+            {
+                node3_succeeded = true;
+            }
+        }
+    }
+    assert!(node2_cancelled, "expected node2-mac task to be cancelled");
+    assert!(node3_succeeded, "expected node3-omarchy sibling task to succeed");
+
+    let _ = s2.send(());
+    let _ = s3.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), h2).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), h3).await;
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&d3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn simultaneous_multi_fleet_brains_isolate_state_locks_ports_and_cookies() {
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_autarky-one");
+    let base = temp_test_dir("multi-fleet");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp base dir");
+
+    let mut studio_guard = ChildGuard(Some(
+        Command::new(bin)
+            .args(["brain", "--fleet", "studio", "--no-llm"])
+            .env("AUTARKY_STATE_DIR", &base)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn studio brain"),
+    ));
+    let mut lab_guard = ChildGuard(Some(
+        Command::new(bin)
+            .args(["brain", "--fleet", "lab", "--no-llm"])
+            .env("AUTARKY_STATE_DIR", &base)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lab brain"),
+    ));
+
+    let studio_desc_path = base.join("fleets/studio/brain-runtime.json");
+    let lab_desc_path = base.join("fleets/lab/brain-runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (!studio_desc_path.exists() || !lab_desc_path.exists()) && Instant::now() < deadline {
+        if let Some(status) = studio_guard.0.as_mut().unwrap().try_wait().expect("poll studio") {
+            let out = studio_guard.0.take().unwrap().wait_with_output().unwrap();
+            panic!(
+                "studio exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if let Some(status) = lab_guard.0.as_mut().unwrap().try_wait().expect("poll lab") {
+            let out = lab_guard.0.take().unwrap().wait_with_output().unwrap();
+            panic!(
+                "lab exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(studio_desc_path.exists(), "studio descriptor missing after wait");
+    assert!(lab_desc_path.exists(), "lab descriptor missing after wait");
+
+    let studio_desc: autarky_one::fleet_env::RuntimeDescriptor =
+        serde_json::from_slice(&std::fs::read(&studio_desc_path).expect("studio descriptor"))
+            .expect("parse studio descriptor");
+    let lab_desc: autarky_one::fleet_env::RuntimeDescriptor =
+        serde_json::from_slice(&std::fs::read(&lab_desc_path).expect("lab descriptor"))
+            .expect("parse lab descriptor");
+
+    assert_eq!(studio_desc.fleet_id.as_str(), "studio");
+    assert_eq!(lab_desc.fleet_id.as_str(), "lab");
+    assert_ne!(studio_desc.ui_port, lab_desc.ui_port);
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client");
+    let studio_login = client
+        .get(format!(
+            "http://127.0.0.1:{}/?token={}",
+            studio_desc.ui_port, studio_desc.launch_token
+        ))
+        .send()
+        .await
+        .expect("studio login");
+    let lab_login = client
+        .get(format!(
+            "http://127.0.0.1:{}/?token={}",
+            lab_desc.ui_port, lab_desc.launch_token
+        ))
+        .send()
+        .await
+        .expect("lab login");
+    let studio_cookie = studio_login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("studio cookie");
+    let lab_cookie = lab_login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("lab cookie");
+    assert!(studio_cookie.starts_with(&format!("autarky_session_studio_{}=", studio_desc.ui_port)));
+    assert!(lab_cookie.starts_with(&format!("autarky_session_lab_{}=", lab_desc.ui_port)));
+
+    let dup = Command::new(bin)
+        .args(["brain", "--fleet", "studio", "--no-llm"])
+        .env("AUTARKY_STATE_DIR", &base)
+        .output()
+        .expect("duplicate studio launch");
+    assert!(!dup.status.success(), "duplicate --fleet studio must fail flock");
+
+    let list_out = Command::new(bin)
+        .args(["fleet", "list"])
+        .env("AUTARKY_STATE_DIR", &base)
+        .output()
+        .expect("fleet list");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("fleet=studio"), "list output: {list_stdout}");
+    assert!(list_stdout.contains("fleet=lab"), "list output: {list_stdout}");
+
+    let mut studio = studio_guard.0.take().unwrap();
+    let mut lab = lab_guard.0.take().unwrap();
+    unsafe {
+        libc::kill(studio.id() as i32, libc::SIGTERM);
+        libc::kill(lab.id() as i32, libc::SIGTERM);
+    }
+    let studio_status = studio.wait().expect("wait studio");
+    let lab_status = lab.wait().expect("wait lab");
+    assert!(studio_status.success(), "studio exit: {studio_status}");
+    assert!(lab_status.success(), "lab exit: {lab_status}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn discovery_actor_filters_already_paired_usb_port_on_rescan() {
+    let runtime = BrainRuntime::spawn(BrainConfig::default());
+    let candidate = autarky_core::NearbyCandidateView {
+        candidate_id: "usb-esp32-lab".to_string(),
+        source: autarky_core::DiscoverySource::UsbSerial,
+        suggested_name: "ESP32 Lab".to_string(),
+        class: DeviceClass::Microcontroller,
+        endpoint_hint: "/dev/cu.usbserial-101".to_string(),
+        bridge_spoke: Some(SpokeId::parse("local").unwrap()),
+    };
+
+    let _ = runtime.discovery.add_candidate(candidate.clone()).await;
+    assert_eq!(runtime.ui_snapshot().nearby.len(), 1);
+
+    let _ = runtime
+        .handle_ui_command(UiCommand::PairNearby {
+            candidate_id: candidate.candidate_id.clone(),
+            name: "ESP32 Lab".to_string(),
+        })
+        .await;
+    assert!(runtime.ui_snapshot().nearby.is_empty());
+
+    let renamed_same_port = autarky_core::NearbyCandidateView {
+        candidate_id: "usb-esp32-rescan".to_string(),
+        source: autarky_core::DiscoverySource::UsbSerial,
+        suggested_name: "ESP32 Rescan".to_string(),
+        class: DeviceClass::Microcontroller,
+        endpoint_hint: "/dev/cu.usbserial-101".to_string(),
+        bridge_spoke: Some(SpokeId::parse("local").unwrap()),
+    };
+    let _ = runtime
+        .discovery
+        .replace_usb_candidates(vec![candidate, renamed_same_port])
+        .await;
+    assert!(
+        runtime.ui_snapshot().nearby.is_empty(),
+        "already-paired USB port must never reappear on rescan"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn persisted_dynamic_ordinal_survives_brain_restart() {
+    let state_dir = temp_test_dir("persist-ordinal");
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let rt1 = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(state_dir.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        ..BrainConfig::default()
+    });
+    let _ = rt1
+        .registry
+        .upsert_peer_online(
+            SpokeId::parse("rpi-lab").unwrap(),
+            DeviceTier::TierBEdgeSbc,
+            None,
+            Vec::new(),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let first_ordinal = rt1
+        .ui_snapshot()
+        .library
+        .into_iter()
+        .find(|c| c.id.as_str() == "rpi-lab")
+        .and_then(|c| c.ordinal)
+        .expect("dynamic spoke receives ordinal");
+    assert!(first_ordinal >= 4, "expected ordinal >= 4, got {first_ordinal}");
+    rt1.shutdown().await;
+
+    let state_json = std::fs::read_to_string(state_dir.join("fleet-state.json"))
+        .expect("read persisted fleet-state.json");
+    assert!(state_json.contains(&format!("\"ordinal\": {first_ordinal}")));
+
+    let rt2 = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(state_dir.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        ..BrainConfig::default()
+    });
+    let second_ordinal = rt2
+        .ui_snapshot()
+        .library
+        .into_iter()
+        .find(|c| c.id.as_str() == "rpi-lab")
+        .and_then(|c| c.ordinal)
+        .expect("restarted spoke retains ordinal");
+    assert_eq!(first_ordinal, second_ordinal);
+    rt2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

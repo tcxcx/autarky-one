@@ -6,8 +6,15 @@ Open-source (Apache-2.0) Rust control plane uniting fleet orchestration (`autark
 
 - `crates/core`: Pure domain model, secrecy boundary, fleet manifest parser, decision gating, clause splitting, screen triage contracts, and `ts-rs` UI contracts.
 - `crates/runtime`: Side-effect facades (`secrets`, `mesh`, `decisions`, `screen`, `voice`, `orca`, `mcu`) gated by `brain-full`, `spoke`, and `edge` Cargo features.
-- `crates/node`: `autarky-one` CLI binary (`brain`, `spoke`, `mcu`, `pair`, `secrets bootstrap`, `secrets status`, `doctor`).
+- `crates/node`: `autarky-one` CLI binary (`brain`, `fleet list`, `spoke`, `mcu`, `pair`, `secrets bootstrap`, `secrets status`, `doctor`).
 - `apps/autarky-central`: React, Vite, and strict TypeScript fleet viewer consuming generated bindings from `src/generated/`.
+
+## Phase 3 Capabilities
+
+- **Multi-node directed commands**: Single utterances address `node 1` through `node 4`, hostnames, aliases, and dynamically paired spokes (`autarky-one` persists assigned ordinals across restarts). Compound commands split into separate per-node tasks and dispatch in wall-clock parallel across local and remote workers.
+- **Interactive Skydive `DeviceSheet`**: Addressing one or more nodes emits `fleet_dispatch_planned`, opening or focusing `DeviceSheet` immediately with live `Active Batch Targets` switching, an inline **Node Evaristo** quick prompt, structured quick-task buttons, single-node task cancellation, per-node screen triage verdicts, and recent task history.
+- **Parallel remote mesh execution and privacy-gated screen triage**: Remote spokes split their authenticated Ed25519 WebSocket session into concurrent reader and writer paths so heartbeats, halt frames, and parallel tasks never block each other. Remote screen triage gates active windows against password managers, wallets, and private browsing on the source spoke before any `960x540` JPEG leaves the host; allowed frames are re-validated at Brain and triaged by Brain's single lazy `Clef-Flash 9B` client.
+- **Multi-fleet isolation**: Pass `--fleet <id>` to run simultaneous independent Brain instances with isolated state directories (`~/.local/state/autarky-one/fleets/<id>`), kernel `flock` locks, ephemeral free UI and mesh ports, and fleet-and-port-scoped session cookies (`autarky_session_<fleet>_<port>`). Run `autarky-one fleet list` to inspect live fleets and `autarky-one pair --fleet <id>` to mint fleet-scoped pairing invites that `spoke join` auto-enrolls. Pass `--decisions-endpoint <URL>` to point Brain at a shared Qwen3 endpoint.
 
 ## Phase 2 Capabilities
 

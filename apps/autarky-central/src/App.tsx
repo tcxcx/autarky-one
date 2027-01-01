@@ -83,6 +83,7 @@ export function App() {
   const connectionRef = useRef<BrainConnectionHandle | null>(null);
   const pendingPairClassRef = useRef<DeviceClass>("linux_omarchy");
   const selectedDeviceIdRef = useRef<string | null>(null);
+  const detailRequestSeqRef = useRef(0);
   const libraryRef = useRef<readonly DeviceCardView[]>(client.snapshot.library);
   const fleetIdRef = useRef<string>(client.snapshot.fleetId);
   const modeRef = useRef(client.mode);
@@ -111,15 +112,39 @@ export function App() {
   const openDevice = useCallback(
     (card: DeviceCardView) => {
       setOpenCardMenuId(null);
+      const reqSeq = detailRequestSeqRef.current + 1;
+      detailRequestSeqRef.current = reqSeq;
       selectedDeviceIdRef.current = card.id;
       setSelectedDeviceId(card.id);
-      setSelectedDetail(null);
+      setSelectedDetail((prev) =>
+        prev && prev.card.id === card.id
+          ? { ...prev, card }
+          : {
+              card,
+              osSummary: "Loading device details…",
+              chipSummary: null,
+              loadPct: null,
+              batteryPct: null,
+              capabilities: [],
+              secretHealth: [],
+              dualBootPair: null,
+              recentTasks: card.evaristo.activeTask
+                ? [card.evaristo.activeTask]
+                : card.evaristo.lastCompletedTask
+                  ? [card.evaristo.lastCompletedTask]
+                  : [],
+              securityFooter: "Loading security posture…",
+            },
+      );
       void fetchDeviceDetail(
         modeRef.current,
         card,
         secretPlaneRef.current,
       ).then((detail) => {
-        if (selectedDeviceIdRef.current === detail.card.id) {
+        if (
+          detailRequestSeqRef.current === reqSeq &&
+          selectedDeviceIdRef.current === detail.card.id
+        ) {
           setSelectedDetail(detail);
         }
       });
@@ -168,6 +193,8 @@ export function App() {
                 (card) => card.id === event.focusSheet,
               );
               if (targetCard) {
+                setSettingsOpen(false);
+                setAddDeviceOpen(false);
                 setActiveTab("library");
                 openDevice(targetCard);
               }
@@ -285,6 +312,7 @@ export function App() {
   );
 
   const closeDevice = useCallback(() => {
+    detailRequestSeqRef.current += 1;
     selectedDeviceIdRef.current = null;
     setSelectedDeviceId(null);
     setSelectedDetail(null);
