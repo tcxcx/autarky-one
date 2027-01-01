@@ -11,6 +11,7 @@ import type {
   UiEvent,
 } from "../generated";
 import {
+  applyLocalCommand,
   applyUiEvent,
   buildPreviewInvite,
   connectBrainClient,
@@ -417,24 +418,60 @@ describe("buildPreviewInvite", () => {
       expect(invite.uri).toContain(`&tier=${expectedTier}&pk=`);
       expect(invite.uri).toContain(`&exp=${fixedNow + 10 * 60 * 1000}&`);
 
-      const expectedSpokeIds: Partial<Record<DeviceClass, string>> = {
-        mac_studio_or_book: "mac-node",
-        linux_omarchy: "linux-node",
-        windows_pc: "win-node",
-        server: "server-node",
-        raspberry_pi: "pi-node",
-      };
-
       if (deviceClass === "microcontroller") {
         expect(invite.shellCommand).toBe(
           "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby",
         );
       } else {
         expect(invite.shellCommand).toBe(
-          `autarky-one spoke join "${invite.uri}" --spoke-id ${expectedSpokeIds[deviceClass]}`,
+          `autarky-one spoke join "${invite.uri}"`,
         );
       }
     }
+  });
+});
+
+describe("applyLocalCommand", () => {
+  test("toggles screen watcher enabled state without altering other fields", () => {
+    const initial = makeState();
+    const enabledState = applyLocalCommand(initial, {
+      type: "toggle_screen_watcher",
+      enabled: true,
+    });
+    expect(enabledState.snapshot.screenWatcher).toEqual({
+      ...initial.snapshot.screenWatcher,
+      enabled: true,
+    });
+
+    const disabledState = applyLocalCommand(enabledState, {
+      type: "toggle_screen_watcher",
+      enabled: false,
+    });
+    expect(disabledState.snapshot.screenWatcher).toEqual({
+      ...initial.snapshot.screenWatcher,
+      enabled: false,
+    });
+  });
+
+  test("leaves local snapshot intact for live-only screen triage and MCU commands", () => {
+    const initial = makeState();
+    expect(
+      applyLocalCommand(initial, { type: "trigger_screen_triage" }),
+    ).toBe(initial);
+    expect(
+      applyLocalCommand(initial, {
+        type: "ping_mcu",
+        port: "/dev/cu.usbserial-2140",
+      }),
+    ).toBe(initial);
+    expect(
+      applyLocalCommand(initial, {
+        type: "set_mcu_pin",
+        port: "/dev/cu.usbserial-2140",
+        pin: 13,
+        high: true,
+      }),
+    ).toBe(initial);
   });
 });
 

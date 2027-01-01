@@ -496,14 +496,6 @@ function transportForPolicy(card: DeviceCardView, policy: RoutePolicy): string {
   return policy.prefer === "local_first" ? "Local mDNS" : "Cloudflare One";
 }
 
-const SUGGESTED_SPOKE_ID: Record<Exclude<DeviceClass, "microcontroller">, string> = {
-  mac_studio_or_book: "mac-node",
-  linux_omarchy: "linux-node",
-  windows_pc: "win-node",
-  server: "server-node",
-  raspberry_pi: "pi-node",
-};
-
 export function buildPreviewInvite(
   deviceClass: DeviceClass,
   nowMs: number = Date.now(),
@@ -523,7 +515,7 @@ export function buildPreviewInvite(
   return {
     uri,
     deviceClass,
-    shellCommand: `autarky-one spoke join "${uri}" --spoke-id ${SUGGESTED_SPOKE_ID[deviceClass]}`,
+    shellCommand: `autarky-one spoke join "${uri}"`,
   };
 }
 

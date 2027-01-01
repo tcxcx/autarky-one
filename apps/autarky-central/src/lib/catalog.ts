@@ -5,6 +5,7 @@ import type {
   DiscoverySource,
   HaltSource,
   RoutePolicy,
+  ScreenAction,
   SessionStatus,
   ThemePreset,
 } from "../generated";
@@ -82,9 +83,9 @@ export const CLASS_META: Record<
     tier: "tier_a_compute",
     subtitle: "macOS Apple Silicon compute spoke",
     onboardingSteps: [
-      "Run the one-line bootstrap command on the target Mac.",
-      "Confirm Cloudflare WARP enrolled on 100.96.0.0/12.",
-      "Approve Screen Recording and Accessibility permissions for background Evaristo control.",
+      'Run autarky-one spoke join "<uri>" on the target Mac.',
+      "Confirm Cloudflare One WARP is enrolled on 100.96.0.0/12.",
+      "Start autarky-one spoke connect and approve Screen Recording and Accessibility permissions.",
     ],
   },
   linux_omarchy: {
@@ -93,9 +94,9 @@ export const CLASS_META: Record<
     tier: "tier_a_compute",
     subtitle: "Hyprland / Wayland compute spoke",
     onboardingSteps: [
-      "Run the one-line shell command inside an Omarchy terminal.",
-      "Verify WARP mesh IP is reachable via Cloudflare One.",
-      "Daemon binds hyprctl + PipeWire capture without touching Deskflow focus.",
+      'Run autarky-one spoke join "<uri>" inside an Omarchy terminal.',
+      "Verify Cloudflare One WARP mesh IP is reachable on 100.96.0.0/12.",
+      "Start autarky-one spoke connect to sync sessions and telemetry with Brain.",
     ],
   },
   windows_pc: {
@@ -104,9 +105,9 @@ export const CLASS_META: Record<
     tier: "tier_a_compute",
     subtitle: "Windows DXGI + UIA compute spoke",
     onboardingSteps: [
-      "Run the PowerShell bootstrap command in an elevated terminal.",
-      "Confirm WARP tunnel is active and OpenSSH key matches Brain Ed25519.",
-      "Optional RTX offload activates automatically for Clef-Flash 9B vision triage.",
+      'Run autarky-one spoke join "<uri>" in a Windows terminal.',
+      "Confirm Cloudflare One WARP is active on 100.96.0.0/12.",
+      "Start autarky-one spoke connect; optional RTX Clef-Flash 9B endpoint pairs automatically.",
     ],
   },
   raspberry_pi: {
@@ -115,9 +116,9 @@ export const CLASS_META: Record<
     tier: "tier_b_edge_sbc",
     subtitle: "Static ARM64 edge spoke (<20 MB RAM)",
     onboardingSteps: [
-      "Run the static aarch64 install script on the Pi over SSH.",
-      "Join the Pi to Cloudflare One WARP with the edge policy profile.",
-      "GPIO, I2C, SPI, and USB serial bridge appear immediately in this viewer.",
+      'Run autarky-one spoke join "<uri>" on the Pi over SSH.',
+      "Confirm Cloudflare One WARP is active on 100.96.0.0/12.",
+      "Start autarky-one spoke connect to expose edge status and USB serial bridges.",
     ],
   },
   microcontroller: {
@@ -126,9 +127,9 @@ export const CLASS_META: Record<
     tier: "tier_c_microcontroller",
     subtitle: "Zero-network USB Serial / BLE bridged board",
     onboardingSteps: [
-      "Plug the board into any paired Mac, Windows, Omarchy, or Raspberry Pi spoke.",
-      "The bridge spoke detects USB VID/PID and surfaces it in Nearby within seconds.",
-      "Pick a label and optionally flash autarky-mcu firmware straight over serial.",
+      "Plug the board into any paired Mac, Windows, Omarchy, or Raspberry Pi spoke via USB.",
+      "Run autarky-one mcu scan on the host spoke or wait for USB auto-detection in Nearby.",
+      "Use Ping and GPIO 13 controls in Nearby once the serial port appears.",
     ],
   },
   server: {
@@ -137,9 +138,9 @@ export const CLASS_META: Record<
     tier: "tier_a_compute",
     subtitle: "Headless Linux / bare Git hub",
     onboardingSteps: [
-      "Run the bootstrap script as a dedicated service user.",
-      "Confirm mesh-only bind on 100.96.0.x with Gateway L4 allow rules.",
-      "Health telemetry and service logs stream back to Library.",
+      'Run autarky-one spoke join "<uri>" as the dedicated service user.',
+      "Confirm Cloudflare One WARP mesh-only bind on 100.96.0.0/12.",
+      "Start autarky-one spoke connect to stream health telemetry and service logs.",
     ],
   },
 };
@@ -253,6 +254,17 @@ export const SESSION_STATUS_META: Record<
   blocked: { label: "Blocked", tone: "bad" },
 };
 
+export const SCREEN_ACTION_META: Record<
+  ScreenAction,
+  { label: string; tone: "ok" | "muted" | "warn" | "bad" }
+> = {
+  no_action: { label: "No Action", tone: "ok" },
+  notify_warning: { label: "Warning", tone: "warn" },
+  notify_error: { label: "Error", tone: "bad" },
+  prompt_user: { label: "Prompt User", tone: "warn" },
+  alert_halted: { label: "Alert Halted", tone: "bad" },
+};
+
 export const HALT_SOURCE_LABELS: Record<HaltSource, string> = {
   local_hotkey: "Hardware hotkey",
   ui_button: "Viewer kill-switch",
@@ -355,8 +367,11 @@ export const ONBOARDING_CLASSES: readonly DeviceClass[] = [
   "microcontroller",
 ];
 
-export const CAPABILITY_SUPPORT: Record<CapabilityAction, "sessions" | "phase_2"> = {
-  screen_share: "phase_2",
+export const CAPABILITY_SUPPORT: Record<
+  CapabilityAction,
+  "sessions" | "screen_triage" | "phase_2"
+> = {
+  screen_share: "screen_triage",
   ssh_terminal: "phase_2",
   orca_sessions: "sessions",
   deskflow_input: "phase_2",
