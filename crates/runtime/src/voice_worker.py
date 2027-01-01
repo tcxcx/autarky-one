@@ -60,7 +60,10 @@ def main() -> int:
     silero_session = None
     silero_path = os.environ.get("AUTARKY_SILERO_VAD_PATH")
     if silero_path and Path(silero_path).is_file():
-        silero_session = ort.InferenceSession(silero_path, providers=["CPUExecutionProvider"])
+        try:
+            silero_session = ort.InferenceSession(silero_path, providers=["CPUExecutionProvider"])
+        except Exception:
+            silero_session = None
 
     emit(
         proto_out,
@@ -82,13 +85,15 @@ def main() -> int:
         try:
             req = json.loads(line)
             req_id = req.get("id")
-            op = req.get("op") or req.get("cmd")
+            op = req.get("op") if req.get("op") is not None else req.get("cmd")
             if op == "shutdown":
                 emit(proto_out, {"id": req_id, "ok": True})
                 return 0
             if op in ("stt", "stt_partial"):
                 sr = int(req.get("sample_rate", 16000))
-                b64 = req.get("pcm_f32_b64") or req.get("audio_f32_b64")
+                b64 = req.get("pcm_f32_b64")
+                if b64 is None:
+                    b64 = req.get("audio_f32_b64")
                 if b64 is None:
                     raise ValueError("missing pcm_f32_b64/audio_f32_b64")
                 pcm = decode_pcm_f32(b64)
@@ -100,7 +105,9 @@ def main() -> int:
                     payload["partial"] = True
                 emit(proto_out, payload)
             elif op == "vad":
-                b64 = req.get("pcm_f32_b64") or req.get("audio_f32_b64")
+                b64 = req.get("pcm_f32_b64")
+                if b64 is None:
+                    b64 = req.get("audio_f32_b64")
                 if b64 is None:
                     raise ValueError("missing pcm_f32_b64/audio_f32_b64")
                 pcm = decode_pcm_f32(b64)

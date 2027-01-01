@@ -21,6 +21,8 @@ pub const DEFAULT_VLM_MMPROJ_RELATIVE_PATH: &str =
 pub const DEFAULT_VLM_PEAK_GIB_8B: f32 = 7.74;
 pub const DEFAULT_CLEF_PEAK_GIB_9B: f32 = 7.22;
 pub const DEFAULT_STACK_RESERVE_GIB: f32 = 3.16;
+pub const MAX_OVERLAY_STROKE_POINTS: usize = 256;
+pub const MAX_OVERLAY_TEXT_LEN: usize = 240;
 
 const STATIC_VLM_SYSTEM_PROMPT: &str = "\
 You are a cautious desktop control assistant. Inspect the attached display image and emit exactly one tool call per turn. \
@@ -201,9 +203,10 @@ const STATIC_VLM_TOOLS_JSON: &str = r#"[
             "minItems": 4,
             "maxItems": 4
           },
-          "text": { "type": "string" },
+          "text": { "type": "string", "maxLength": 240 },
           "points": {
             "type": "array",
+            "maxItems": 256,
             "items": {
               "type": "array",
               "items": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -599,6 +602,14 @@ pub fn decode_named_tool_call(name: &str, args_json: &str) -> Result<VlmToolCall
         }
         "overlay_annotate" => {
             let args: OverlayAnnotateArgs = parse_args(name, args_json)?;
+            if let Some(t) = &args.text {
+                if t.len() > MAX_OVERLAY_TEXT_LEN || t.chars().count() > MAX_OVERLAY_TEXT_LEN {
+                    return Err(VisionAgentError::InvalidArguments {
+                        tool: name.to_string(),
+                        reason: format!("text exceeds max length {MAX_OVERLAY_TEXT_LEN}"),
+                    });
+                }
+            }
             let anchor = match args.anchor {
                 Some(a) => Some(parse_norm_point(name, a)?),
                 None => None,
@@ -609,6 +620,15 @@ pub fn decode_named_tool_call(name: &str, args_json: &str) -> Result<VlmToolCall
             };
             let points = match args.points {
                 Some(list) => {
+                    if list.len() > MAX_OVERLAY_STROKE_POINTS {
+                        return Err(VisionAgentError::InvalidArguments {
+                            tool: name.to_string(),
+                            reason: format!(
+                                "points count {} exceeds max {MAX_OVERLAY_STROKE_POINTS}",
+                                list.len()
+                            ),
+                        });
+                    }
                     let mut out = Vec::with_capacity(list.len());
                     for p in list {
                         out.push(parse_norm_point(name, p)?);

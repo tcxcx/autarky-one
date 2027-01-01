@@ -2,6 +2,7 @@ use crate::desktop::{DesktopExecutor, ObservedFramePayload};
 use crate::fs_util::{atomic_write_private, ensure_private_dir};
 use crate::vision_agent::{
     CompiledVlmPrefix, OverlayAnnotateKind, VisionStepRequest, VisionToolModel, VlmToolCall,
+    MAX_OVERLAY_STROKE_POINTS, MAX_OVERLAY_TEXT_LEN,
 };
 use autarky_core::desktop::{
     ActionError, ActionPolicyEngine, ConsentDecision, DesktopAction, DesktopTarget,
@@ -453,8 +454,26 @@ pub struct ComputerUseLoop {
 
 enum DrainOutcome {
     Continue,
+    Reobserve,
     Halt,
     Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FocusIdentity {
+    app_name: String,
+    bundle_id: Option<String>,
+    window_title: String,
+}
+
+impl FocusIdentity {
+    fn from_focus(info: &FocusedElementInfo) -> Self {
+        Self {
+            app_name: info.app_name.clone(),
+            bundle_id: info.bundle_id.clone(),
+            window_title: info.window_title.clone(),
+        }
+    }
 }
 
 enum ConsentOutcome {
@@ -546,6 +565,9 @@ impl ComputerUseLoop {
                         steps: self.completed_steps.clone(),
                     };
                 }
+                DrainOutcome::Reobserve => {
+                    self.cached_obs = None;
+                }
                 DrainOutcome::Continue => {}
             }
 
@@ -557,6 +579,30 @@ impl ComputerUseLoop {
 
             let mut obs = match self.acquire_fresh_observation().await {
                 Ok(obs) => obs,
+                Err(ActionError::Halted) => {
+                    return LoopExit::Halted {
+                        steps: self.completed_steps.clone(),
+                    };
+                }
+                Err(ActionError::UserTakeover) => {
+                    match self.wait_while_paused(true).await {
+                        DrainOutcome::Halt => {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
+                        DrainOutcome::Cancel => {
+                            return LoopExit::Cancelled {
+                                reason: ScrubbedText::from_static("cancelled after user takeover"),
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
+                        DrainOutcome::Reobserve | DrainOutcome::Continue => {
+                            self.cached_obs = None;
+                            continue;
+                        }
+                    }
+                }
                 Err(error) => {
                     return LoopExit::Failed {
                         error,
@@ -571,12 +617,25 @@ impl ComputerUseLoop {
                 };
             }
 
-            let focus_for_env = self.executor.inspect_focus(&self.target).await.ok();
+            let focus_for_env = match self.executor.inspect_focus(&self.target).await {
+                Ok(f) => Some(f),
+                Err(ActionError::Halted) => {
+                    return LoopExit::Halted {
+                        steps: self.completed_steps.clone(),
+                    };
+                }
+                Err(_) => None,
+            };
             let req = self.build_vlm_request(&obs, focus_for_env.as_ref());
 
             let step_resp = match self.vlm.next_action(&req).await {
                 Ok(resp) => resp,
                 Err(err) => {
+                    if self.kill_switch.is_halted() || self.control.is_halted() {
+                        return LoopExit::Halted {
+                            steps: self.completed_steps.clone(),
+                        };
+                    }
                     return LoopExit::Failed {
                         error: ActionError::Platform {
                             message: err.to_string(),
@@ -597,6 +656,10 @@ impl ComputerUseLoop {
                         reason: ScrubbedText::from_static("cancelled while awaiting model"),
                         steps: self.completed_steps.clone(),
                     };
+                }
+                DrainOutcome::Reobserve => {
+                    self.cached_obs = None;
+                    continue;
                 }
                 DrainOutcome::Continue => {}
             }
@@ -696,6 +759,11 @@ impl ComputerUseLoop {
                             let fresh = match self.reobserve_after_consent(obs.meta.frame_seq).await
                             {
                                 Ok(frame) => frame,
+                                Err(ActionError::Halted) => {
+                                    return LoopExit::Halted {
+                                        steps: self.completed_steps.clone(),
+                                    };
+                                }
                                 Err(error) => {
                                     return LoopExit::Failed {
                                         error,
@@ -744,6 +812,11 @@ impl ComputerUseLoop {
                     };
                     let mut focused = match self.executor.inspect_focus(&self.target).await {
                         Ok(f) => Some(f),
+                        Err(ActionError::Halted) => {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
                         Err(err) if matches!(action, DesktopAction::TypeText { .. }) => {
                             return LoopExit::Failed {
                                 error: err,
@@ -769,6 +842,7 @@ impl ComputerUseLoop {
                             };
                         }
                         PolicyVerdict::RequireConsent { risk_reason } => {
+                            let pre_consent_focus = focused.as_ref().map(FocusIdentity::from_focus);
                             let summary = summarize_action(&action);
                             match self
                                 .wait_for_consent(&obs.meta, &summary, risk_reason)
@@ -780,6 +854,11 @@ impl ComputerUseLoop {
                                         .await
                                     {
                                         Ok(frame) => frame,
+                                        Err(ActionError::Halted) => {
+                                            return LoopExit::Halted {
+                                                steps: self.completed_steps.clone(),
+                                            };
+                                        }
                                         Err(error) => {
                                             return LoopExit::Failed {
                                                 error,
@@ -788,21 +867,57 @@ impl ComputerUseLoop {
                                         }
                                     };
                                     let fresh_focus =
-                                        self.executor.inspect_focus(&self.target).await.ok();
-                                    if let PolicyVerdict::Deny { error } =
-                                        ActionPolicyEngine::evaluate(
-                                            &action,
-                                            &fresh.meta,
-                                            (self.clock)(),
-                                            fresh_focus.as_ref(),
-                                            &self.blocked_apps,
-                                            &self.policy_config,
-                                        )
-                                    {
-                                        return LoopExit::Failed {
-                                            error,
-                                            steps: self.completed_steps.clone(),
+                                        match self.executor.inspect_focus(&self.target).await {
+                                            Ok(f) => Some(f),
+                                            Err(ActionError::Halted) => {
+                                                return LoopExit::Halted {
+                                                    steps: self.completed_steps.clone(),
+                                                };
+                                            }
+                                            Err(_) => None,
                                         };
+                                    if let Some(expected_focus) = &pre_consent_focus {
+                                        let current_focus =
+                                            fresh_focus.as_ref().map(FocusIdentity::from_focus);
+                                        if current_focus.as_ref() != Some(expected_focus) {
+                                            return LoopExit::Failed {
+                                                error: ActionError::Platform {
+                                                    message:
+                                                        "post-consent focus drifted to a different window"
+                                                            .to_string(),
+                                                },
+                                                steps: self.completed_steps.clone(),
+                                            };
+                                        }
+                                    }
+                                    match ActionPolicyEngine::evaluate(
+                                        &action,
+                                        &fresh.meta,
+                                        (self.clock)(),
+                                        fresh_focus.as_ref(),
+                                        &self.blocked_apps,
+                                        &self.policy_config,
+                                    ) {
+                                        PolicyVerdict::Deny { error } => {
+                                            return LoopExit::Failed {
+                                                error,
+                                                steps: self.completed_steps.clone(),
+                                            };
+                                        }
+                                        PolicyVerdict::RequireConsent {
+                                            risk_reason: fresh_reason,
+                                        } if fresh_reason != risk_reason => {
+                                            return LoopExit::Failed {
+                                                error: ActionError::Platform {
+                                                    message: format!(
+                                                        "post-consent policy escalated from {risk_reason} to {fresh_reason}"
+                                                    ),
+                                                },
+                                                steps: self.completed_steps.clone(),
+                                            };
+                                        }
+                                        PolicyVerdict::Allow
+                                        | PolicyVerdict::RequireConsent { .. } => {}
                                     }
                                     obs = fresh;
                                     focused = fresh_focus;
@@ -851,7 +966,7 @@ impl ComputerUseLoop {
                         .copied()
                         .unwrap_or(0)
                         .saturating_add(1);
-                    if next_count >= self.config.max_unchanged_repeats.max(1) {
+                    if next_count > self.config.max_unchanged_repeats.max(1) {
                         return LoopExit::Failed {
                             error: ActionError::Platform {
                                 message: "blind replay detected on unchanged frame".to_string(),
@@ -876,6 +991,9 @@ impl ComputerUseLoop {
                         DesktopAction::TypeText { text } => Some(text.clone()),
                         _ => None,
                     };
+                    let type_contains_submit = typed_text
+                        .as_deref()
+                        .is_some_and(|t| t.contains('\n') || t.contains('\r'));
                     let is_enter_submit = is_enter_key_action(&action);
 
                     let exec_result = match self
@@ -884,6 +1002,32 @@ impl ComputerUseLoop {
                         .await
                     {
                         Ok(res) => res,
+                        Err(ActionError::Halted) => {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
+                        Err(ActionError::UserTakeover) => {
+                            match self.wait_while_paused(true).await {
+                                DrainOutcome::Halt => {
+                                    return LoopExit::Halted {
+                                        steps: self.completed_steps.clone(),
+                                    };
+                                }
+                                DrainOutcome::Cancel => {
+                                    return LoopExit::Cancelled {
+                                        reason: ScrubbedText::from_static(
+                                            "cancelled after user takeover",
+                                        ),
+                                        steps: self.completed_steps.clone(),
+                                    };
+                                }
+                                DrainOutcome::Reobserve | DrainOutcome::Continue => {
+                                    self.cached_obs = None;
+                                    continue;
+                                }
+                            }
+                        }
                         Err(error) => {
                             return LoopExit::Failed {
                                 error,
@@ -895,6 +1039,32 @@ impl ComputerUseLoop {
                         let error = exec_result.error.unwrap_or(ActionError::Platform {
                             message: "action execution returned ok=false".to_string(),
                         });
+                        if matches!(error, ActionError::Halted) {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
+                        if matches!(error, ActionError::UserTakeover) {
+                            match self.wait_while_paused(true).await {
+                                DrainOutcome::Halt => {
+                                    return LoopExit::Halted {
+                                        steps: self.completed_steps.clone(),
+                                    };
+                                }
+                                DrainOutcome::Cancel => {
+                                    return LoopExit::Cancelled {
+                                        reason: ScrubbedText::from_static(
+                                            "cancelled after user takeover",
+                                        ),
+                                        steps: self.completed_steps.clone(),
+                                    };
+                                }
+                                DrainOutcome::Reobserve | DrainOutcome::Continue => {
+                                    self.cached_obs = None;
+                                    continue;
+                                }
+                            }
+                        }
                         return LoopExit::Failed {
                             error,
                             steps: self.completed_steps.clone(),
@@ -902,10 +1072,10 @@ impl ComputerUseLoop {
                     }
 
                     self.repeat_counts.insert(fingerprint, next_count);
-                    if let Some(text) = typed_text {
-                        self.last_typed_text = Some(text);
-                    } else if is_enter_submit {
+                    if type_contains_submit || is_enter_submit {
                         self.last_typed_text = None;
+                    } else if let Some(text) = typed_text {
+                        self.last_typed_text = Some(text);
                     }
 
                     if !self.config.settle_delay.is_zero() {
@@ -915,6 +1085,11 @@ impl ComputerUseLoop {
                     let pre_seq = obs.meta.frame_seq;
                     let post = match self.observe_strictly_newer(None, pre_seq).await {
                         Ok(frame) => frame,
+                        Err(ActionError::Halted) => {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
                         Err(error) => {
                             return LoopExit::Failed {
                                 error,
@@ -1010,7 +1185,7 @@ impl ComputerUseLoop {
         focused: Option<&FocusedElementInfo>,
     ) -> Result<(), ActionError> {
         match action {
-            DesktopAction::TypeText { .. } => {
+            DesktopAction::TypeText { text } => {
                 let focus = match focused {
                     Some(f) => f.clone(),
                     None => self.executor.inspect_focus(&self.target).await?,
@@ -1032,6 +1207,15 @@ impl ComputerUseLoop {
                 }
                 if focus.editability != FocusEditability::Editable {
                     return Err(ActionError::FocusNotEditable);
+                }
+                if text.contains('\n') || text.contains('\r') {
+                    if let Some(expected) = self.last_typed_text.as_deref() {
+                        if let Some(val) = focus.value_preview.as_deref() {
+                            if !val.contains(expected) {
+                                return Err(ActionError::PreSubmitMismatch);
+                            }
+                        }
+                    }
                 }
             }
             action if is_enter_key_action(action) => {
@@ -1061,6 +1245,13 @@ impl ComputerUseLoop {
         text: Option<String>,
         points: Option<Vec<Norm1000Point>>,
     ) -> Result<(), ActionError> {
+        if let Some(t) = text.as_deref() {
+            if t.len() > MAX_OVERLAY_TEXT_LEN || t.chars().count() > MAX_OVERLAY_TEXT_LEN {
+                return Err(ActionError::Platform {
+                    message: format!("overlay text exceeds max length {MAX_OVERLAY_TEXT_LEN}"),
+                });
+            }
+        }
         let item = match kind {
             OverlayAnnotateKind::Callout => {
                 let norm = anchor.ok_or(ActionError::OutOfBounds)?;
@@ -1079,10 +1270,30 @@ impl ComputerUseLoop {
             }
             OverlayAnnotateKind::HighlightBox => {
                 let bbox = rect.ok_or(ActionError::OutOfBounds)?;
-                let cg_rect = meta
+                let [x1, y1, x2, y2] = bbox.coords();
+                let p1 = meta
                     .transform
-                    .norm1000_bbox_to_crop_rect(bbox, 0.10)
+                    .norm1000_to_global_cg(
+                        Norm1000Point::try_new(x1, y1).map_err(|_| ActionError::OutOfBounds)?,
+                    )
                     .map_err(|_| ActionError::OutOfBounds)?;
+                let p2 = meta
+                    .transform
+                    .norm1000_to_global_cg(
+                        Norm1000Point::try_new(x2, y2).map_err(|_| ActionError::OutOfBounds)?,
+                    )
+                    .map_err(|_| ActionError::OutOfBounds)?;
+                let width = p2.x - p1.x;
+                let height = p2.y - p1.y;
+                if width <= 0.0 || height <= 0.0 {
+                    return Err(ActionError::OutOfBounds);
+                }
+                let cg_rect = GlobalCgRect {
+                    x: p1.x,
+                    y: p1.y,
+                    width,
+                    height,
+                };
                 OverlayItem::HighlightBox {
                     rect: cg_rect,
                     label: text.map(|t| self.redactor.scrub(&t).as_str().to_string()),
@@ -1090,6 +1301,14 @@ impl ComputerUseLoop {
             }
             OverlayAnnotateKind::FreehandStroke => {
                 let raw_pts = points.ok_or(ActionError::OutOfBounds)?;
+                if raw_pts.len() > MAX_OVERLAY_STROKE_POINTS {
+                    return Err(ActionError::Platform {
+                        message: format!(
+                            "overlay stroke points {} exceeds max {MAX_OVERLAY_STROKE_POINTS}",
+                            raw_pts.len()
+                        ),
+                    });
+                }
                 let mut cg_pts = Vec::with_capacity(raw_pts.len());
                 for norm in raw_pts {
                     cg_pts.push(
@@ -1173,6 +1392,7 @@ impl ComputerUseLoop {
         if self.control.is_cancelled() {
             return DrainOutcome::Cancel;
         }
+        let mut saw_steer = false;
         while let Some(cmd) = self.control.try_poll_biased() {
             match cmd {
                 TaskControlCmd::Halt => return DrainOutcome::Halt,
@@ -1183,6 +1403,7 @@ impl ComputerUseLoop {
                         at_ms: (self.clock)(),
                     });
                     self.persist_checkpoint(NodeTaskStatus::Running);
+                    saw_steer = true;
                 }
                 TaskControlCmd::Pause => {
                     return self.wait_while_paused(false).await;
@@ -1193,7 +1414,11 @@ impl ComputerUseLoop {
                 TaskControlCmd::Resume | TaskControlCmd::ResolveConsent { .. } => {}
             }
         }
-        DrainOutcome::Continue
+        if saw_steer {
+            DrainOutcome::Reobserve
+        } else {
+            DrainOutcome::Continue
+        }
     }
 
     async fn wait_while_paused(&mut self, user_takeover: bool) -> DrainOutcome {
@@ -1224,17 +1449,20 @@ impl ComputerUseLoop {
             if self.kill_switch.is_halted() {
                 return DrainOutcome::Halt;
             }
-            match self.control.recv_biased().await {
-                Some(TaskControlCmd::Halt) => return DrainOutcome::Halt,
-                Some(TaskControlCmd::Cancel) | None => return DrainOutcome::Cancel,
-                Some(TaskControlCmd::Steer { correction }) => {
+            let recv =
+                tokio::time::timeout(Duration::from_millis(250), self.control.recv_biased()).await;
+            match recv {
+                Err(_) => continue,
+                Ok(Some(TaskControlCmd::Halt)) => return DrainOutcome::Halt,
+                Ok(Some(TaskControlCmd::Cancel)) | Ok(None) => return DrainOutcome::Cancel,
+                Ok(Some(TaskControlCmd::Steer { correction })) => {
                     self.corrections.push(TaskCorrection {
                         text: self.redactor.scrub(&correction),
                         at_ms: (self.clock)(),
                     });
                     self.persist_checkpoint(status);
                 }
-                Some(TaskControlCmd::Resume) => {
+                Ok(Some(TaskControlCmd::Resume)) => {
                     if self.kill_switch.is_halted() {
                         return DrainOutcome::Halt;
                     }
@@ -1245,11 +1473,11 @@ impl ComputerUseLoop {
                         task_id: self.task_id,
                     })
                     .await;
-                    return DrainOutcome::Continue;
+                    return DrainOutcome::Reobserve;
                 }
-                Some(TaskControlCmd::Pause)
-                | Some(TaskControlCmd::UserTakeover)
-                | Some(TaskControlCmd::ResolveConsent { .. }) => {}
+                Ok(Some(TaskControlCmd::Pause))
+                | Ok(Some(TaskControlCmd::UserTakeover))
+                | Ok(Some(TaskControlCmd::ResolveConsent { .. })) => {}
             }
         }
     }
@@ -1376,6 +1604,19 @@ impl ComputerUseLoop {
                 .executor
                 .execute_action(&self.target, DesktopAction::ReleaseAllHeld)
                 .await;
+            let clear_ann = OverlayCommand::Clear {
+                display_id: self.target.display_id,
+                id: OverlayId(ANNOTATION_OVERLAY_ID.to_string()),
+            };
+            let _ = self
+                .executor
+                .update_overlay(&self.target, clear_ann.clone())
+                .await;
+            self.emit(LoopProgressEvent::OverlayUpdated {
+                task_id: self.task_id,
+                command: clear_ann,
+            })
+            .await;
         }
         let clear = OverlayCommand::Clear {
             display_id: self.target.display_id,

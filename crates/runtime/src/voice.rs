@@ -1026,12 +1026,12 @@ enum WorkerRequest<'a> {
     Stt {
         id: u64,
         sample_rate: u32,
-        pcm_f32_b64: String,
+        pcm_f32_b64: &'a str,
     },
     SttPartial {
         id: u64,
         sample_rate: u32,
-        audio_f32_b64: String,
+        audio_f32_b64: &'a str,
     },
     Tts {
         id: u64,
@@ -1152,12 +1152,17 @@ impl PersistentOnnxVoiceWorker {
     }
 
     fn call(&mut self, req: &WorkerRequest<'_>, expected_id: u64) -> Result<WorkerResponse, VoiceRuntimeError> {
-        let encoded = serde_json::to_string(req)
-            .map_err(|e| VoiceRuntimeError::WorkerProtocol(e.to_string()))?;
+        let encoded = Zeroizing::new(
+            serde_json::to_string(req)
+                .map_err(|e| VoiceRuntimeError::WorkerProtocol(e.to_string()))?,
+        );
         let write_ok = match self.stdin.as_mut() {
-            Some(stdin) => writeln!(stdin, "{encoded}").and_then(|_| stdin.flush()).is_ok(),
+            Some(stdin) => writeln!(stdin, "{}", encoded.as_str())
+                .and_then(|_| stdin.flush())
+                .is_ok(),
             None => false,
         };
+        drop(encoded);
         if !write_ok {
             return Err(VoiceRuntimeError::WorkerExited(self.stderr_snapshot()));
         }
@@ -1238,7 +1243,7 @@ impl VoiceBackend for PersistentOnnxVoiceWorker {
             &WorkerRequest::Stt {
                 id,
                 sample_rate: PARAKEET_SAMPLE_RATE_HZ,
-                pcm_f32_b64: pcm_f32_b64.as_str().to_owned(),
+                pcm_f32_b64: pcm_f32_b64.as_str(),
             },
             id,
         )?;
@@ -1258,7 +1263,7 @@ impl VoiceBackend for PersistentOnnxVoiceWorker {
             &WorkerRequest::SttPartial {
                 id,
                 sample_rate: PARAKEET_SAMPLE_RATE_HZ,
-                audio_f32_b64: audio_f32_b64.as_str().to_owned(),
+                audio_f32_b64: audio_f32_b64.as_str(),
             },
             id,
         )?;

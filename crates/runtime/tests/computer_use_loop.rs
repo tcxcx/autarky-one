@@ -22,10 +22,11 @@ use autarky_runtime::desktop::{
 };
 use autarky_runtime::secrets::EndpointAuth;
 use autarky_runtime::vision_agent::{
-    decode_single_tool_call, CompiledVlmPrefix, OpenAiVisionToolClient, RawToolCall,
-    RawToolFunction, VisionAgentError, VisionFuture, VisionStepRequest, VisionStepResponse,
-    VisionToolModel, VlmHostResources, VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode,
-    VlmToolCall, DEFAULT_VLM_PEAK_GIB_8B,
+    decode_single_tool_call, CompiledVlmPrefix, OpenAiVisionToolClient, OverlayAnnotateKind,
+    RawToolCall, RawToolFunction, VisionAgentError, VisionFuture, VisionStepRequest,
+    VisionStepResponse, VisionToolModel, VlmHostResources, VlmPlacementDecision,
+    VlmPlacementPolicy, VlmResidencyMode, VlmToolCall, DEFAULT_VLM_PEAK_GIB_8B,
+    MAX_OVERLAY_STROKE_POINTS, MAX_OVERLAY_TEXT_LEN,
 };
 use rand_core::{OsRng, RngCore};
 use std::collections::VecDeque;
@@ -818,19 +819,21 @@ async fn stale_frame_and_blind_replay_guards_reject() {
         button: autarky_core::desktop::MouseButton::Left,
         clicks: 1,
     };
+    let mut rep_deps = make_deps(
+        Arc::new(exec_rep),
+        Arc::new(MockVlm::new(vec![click.clone(), click])),
+        ks,
+        clock_rep,
+        None,
+        rx3,
+        None,
+    );
+    rep_deps.config.max_unchanged_repeats = 1;
     let exit_rep = ComputerUseLoop::new(
         TaskId(7),
         target,
         ScrubbedText::from_static("repeat"),
-        make_deps(
-            Arc::new(exec_rep),
-            Arc::new(MockVlm::new(vec![click.clone(), click])),
-            ks,
-            clock_rep,
-            None,
-            rx3,
-            None,
-        ),
+        rep_deps,
     )
     .run()
     .await;
@@ -1197,6 +1200,694 @@ async fn user_takeover_steer_resume_and_checkpoint_store_roundtrip() {
         .iter()
         .any(|e| matches!(e, FakeInputEvent::MouseButton { .. })));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn newline_type_text_checks_pre_submit_mismatch_and_clears_last_typed_text() {
+    let target = test_target();
+    let host_bad = FakeDesktopHost::new();
+    host_bad.with_state(|s| s.focused.value_preview = Some("drifted-text".to_string()));
+    let ks = KillSwitchLatch::new();
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let exec_bad = Arc::new(ClockedExecutor::new(
+        host_bad,
+        ks.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (tx, rx) = TaskControlChannel::pair(8);
+    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx.recv().await {
+            if let LoopProgressEvent::AwaitingConsent(ref view) = ev {
+                let _ = tx
+                    .send(TaskControlCmd::ResolveConsent {
+                        consent_id: view.consent_id,
+                        decision: ConsentDecision::Approve,
+                    })
+                    .await;
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_bad = ComputerUseLoop::new(
+        TaskId(201),
+        target.clone(),
+        ScrubbedText::from_static("newline mismatch"),
+        make_deps(
+            exec_bad,
+            Arc::new(MockVlm::new(vec![
+                VlmToolCall::TypeText {
+                    text: "expected-body".into(),
+                },
+                VlmToolCall::TypeText {
+                    text: "\n".into(),
+                },
+            ])),
+            ks.clone(),
+            Arc::clone(&clock),
+            None,
+            rx,
+            Some(prog_tx),
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(
+        exit_bad,
+        LoopExit::Failed {
+            error: ActionError::PreSubmitMismatch,
+            ..
+        }
+    ));
+
+    let host_ok = FakeDesktopHost::new();
+    host_ok.with_state(|s| s.focused.value_preview = Some("first-body".to_string()));
+    let exec_ok = Arc::new(ClockedExecutor::new(
+        host_ok.clone(),
+        ks.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (tx2, rx2) = TaskControlChannel::pair(8);
+    let (prog_tx2, mut prog_rx2) = mpsc::channel(32);
+    let host_swap = host_ok.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx2.recv().await {
+            if let LoopProgressEvent::AwaitingConsent(ref view) = ev {
+                host_swap.with_state(|s| {
+                    s.focused.value_preview = Some("first-body".to_string());
+                });
+                let _ = tx2
+                    .send(TaskControlCmd::ResolveConsent {
+                        consent_id: view.consent_id,
+                        decision: ConsentDecision::Approve,
+                    })
+                    .await;
+            }
+            if let LoopProgressEvent::StepCompleted(ref rec) = ev {
+                if rec.step_idx == 1 {
+                    host_swap.with_state(|s| {
+                        s.focused.value_preview = Some("unrelated-next-field".to_string());
+                    });
+                }
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_ok = ComputerUseLoop::new(
+        TaskId(202),
+        target,
+        ScrubbedText::from_static("newline clears"),
+        make_deps(
+            exec_ok,
+            Arc::new(MockVlm::new(vec![
+                VlmToolCall::TypeText {
+                    text: "first-body".into(),
+                },
+                VlmToolCall::TypeText {
+                    text: "\r\n".into(),
+                },
+                VlmToolCall::PressKey {
+                    key: NamedKey::Enter,
+                    modifiers: Default::default(),
+                },
+                VlmToolCall::Done {
+                    summary: "ok".into(),
+                },
+            ])),
+            ks,
+            clock,
+            None,
+            rx2,
+            Some(prog_tx2),
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit_ok, LoopExit::Succeeded { .. }));
+}
+
+#[tokio::test]
+async fn overlay_annotate_enforces_bounds_exact_highlight_corners_and_rejects_letterbox() {
+    let over_points: Vec<[u16; 2]> = (0..=MAX_OVERLAY_STROKE_POINTS as u16)
+        .map(|i| [i % 1000, 100])
+        .collect();
+    let too_many = RawToolCall {
+        function: RawToolFunction {
+            name: "overlay_annotate".to_string(),
+            arguments: serde_json::json!({
+                "kind": "freehand_stroke",
+                "points": over_points
+            }),
+        },
+    };
+    assert!(decode_single_tool_call(&[too_many]).is_err());
+
+    let too_long = "x".repeat(MAX_OVERLAY_TEXT_LEN + 1);
+    let too_long_call = RawToolCall {
+        function: RawToolFunction {
+            name: "overlay_annotate".to_string(),
+            arguments: serde_json::json!({
+                "kind": "callout",
+                "anchor": [500, 500],
+                "text": too_long
+            }),
+        },
+    };
+    assert!(decode_single_tool_call(&[too_long_call]).is_err());
+
+    let prefix = CompiledVlmPrefix::phase4_default();
+    assert!(!prefix.tools_json_string().to_ascii_lowercase().contains("pixel"));
+    let tools = prefix.tools_value().expect("tools json");
+    let ov_tool = tools
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|t| t["function"]["name"] == "overlay_annotate")
+        .expect("overlay_annotate tool");
+    assert_eq!(ov_tool["function"]["parameters"]["properties"]["text"]["maxLength"], 240);
+    assert_eq!(ov_tool["function"]["parameters"]["properties"]["points"]["maxItems"], 256);
+
+    let target = DesktopTarget::new(
+        SpokeId::parse("node1-mac").expect("spoke"),
+        DisplayId(3),
+        SessionBootId::parse("boot-ov-01").expect("boot"),
+    );
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let exec = Arc::new(ClockedExecutor::new(host.clone(), ks.clone(), &target, Arc::clone(&clock)));
+    let (_tx, rx) = TaskControlChannel::pair(8);
+    let vlm = Arc::new(MockVlm::new(vec![
+        VlmToolCall::OverlayAnnotate {
+            kind: OverlayAnnotateKind::HighlightBox,
+            anchor: None,
+            rect: Some([400, 200, 600, 500].try_into().unwrap()),
+            text: Some("target".to_string()),
+            points: None,
+        },
+        VlmToolCall::Done {
+            summary: "highlighted".to_string(),
+        },
+    ]));
+    let exit = ComputerUseLoop::new(
+        TaskId(203),
+        target.clone(),
+        ScrubbedText::from_static("highlight"),
+        make_deps(exec, vlm, ks.clone(), Arc::clone(&clock), None, rx, None),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit, LoopExit::Succeeded { .. }));
+
+    let hl = host
+        .overlays()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            OverlayCommand::Upsert {
+                item: OverlayItem::HighlightBox { rect, .. },
+                ..
+            } => Some(rect),
+            _ => None,
+        })
+        .expect("highlight box emitted");
+    assert!((hl.height - (1680.0 * 0.3)).abs() < 2.0);
+    assert!((hl.y - (-1050.0 + 1680.0 * 0.2)).abs() < 2.0);
+
+    let host_lb = FakeDesktopHost::new();
+    let exec_lb = Arc::new(LetterboxExecutor {
+        inner: ClockedExecutor::new(host_lb.clone(), ks.clone(), &target, Arc::clone(&clock)),
+    });
+    let (_tx2, rx2) = TaskControlChannel::pair(8);
+    let vlm_lb = Arc::new(MockVlm::new(vec![VlmToolCall::OverlayAnnotate {
+        kind: OverlayAnnotateKind::HighlightBox,
+        anchor: None,
+        rect: Some([10, 100, 50, 400].try_into().unwrap()),
+        text: None,
+        points: None,
+    }]));
+    let exit_lb = ComputerUseLoop::new(
+        TaskId(204),
+        target,
+        ScrubbedText::from_static("letterbox"),
+        make_deps(exec_lb, vlm_lb, ks, clock, None, rx2, None),
+    )
+    .run()
+    .await;
+    assert!(matches!(
+        exit_lb,
+        LoopExit::Failed {
+            error: ActionError::OutOfBounds,
+            ..
+        }
+    ));
+    assert!(host_lb.overlays().iter().any(|cmd| matches!(
+        cmd,
+        OverlayCommand::Clear { id, .. } if id == &OverlayId("autarky-annotation".to_string())
+    )));
+}
+
+struct LetterboxExecutor {
+    inner: ClockedExecutor,
+}
+
+impl DesktopExecutor for LetterboxExecutor {
+    fn probe_capabilities(
+        &self,
+    ) -> DesktopFuture<'_, Result<DesktopCapabilitiesSnapshot, ActionError>> {
+        self.inner.probe_capabilities()
+    }
+
+    fn observe_display<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        crop: Option<GlobalCgRect>,
+        max_width: u32,
+        max_height: u32,
+    ) -> DesktopFuture<'a, Result<ObservedFramePayload, ActionError>> {
+        Box::pin(async move {
+            let mut obs = self
+                .inner
+                .observe_display(target, crop, max_width, max_height)
+                .await?;
+            let display_bounds = obs.meta.transform.display_bounds;
+            let tf = autarky_core::desktop::FrameTransform::for_letterboxed_overview(
+                display_bounds,
+                960,
+                540,
+                obs.meta.transform.scale_factor,
+            )
+            .expect("letterbox transform");
+            assert!(tf.content_rect_in_encoded.x > 100.0);
+            obs.meta.transform = tf;
+            obs.frame = make_redacted_frame(960, 540, obs.meta.captured_at_ms, 7);
+            Ok(obs)
+        })
+    }
+
+    fn inspect_focus<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+    ) -> DesktopFuture<'a, Result<FocusedElementInfo, ActionError>> {
+        self.inner.inspect_focus(target)
+    }
+
+    fn execute_action<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        action: DesktopAction,
+    ) -> DesktopFuture<'a, Result<DesktopActionResult, ActionError>> {
+        self.inner.execute_action(target, action)
+    }
+
+    fn update_overlay<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        command: OverlayCommand,
+    ) -> DesktopFuture<'a, Result<(), ActionError>> {
+        self.inner.update_overlay(target, command)
+    }
+}
+
+#[tokio::test]
+async fn steer_and_pause_during_vlm_call_discard_stale_action_and_reobserve() {
+    let target = test_target();
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let exec = Arc::new(ClockedExecutor::new(host.clone(), ks.clone(), &target, Arc::clone(&clock)));
+    let (tx, rx) = TaskControlChannel::pair(16);
+    let tx_hook = tx.clone();
+    let vlm = Arc::new(MockVlm::with_hook(
+        vec![
+            VlmToolCall::Click {
+                point: [500, 500].try_into().unwrap(),
+                button: autarky_core::desktop::MouseButton::Left,
+                clicks: 1,
+            },
+            VlmToolCall::Done {
+                summary: "steered".to_string(),
+            },
+        ],
+        move |idx| {
+            if idx == 0 {
+                let _ = tx_hook.try_send(TaskControlCmd::Steer {
+                    correction: "do not click yet".to_string(),
+                });
+            }
+        },
+    ));
+    let exit = ComputerUseLoop::new(
+        TaskId(205),
+        target.clone(),
+        ScrubbedText::from_static("steer inflight"),
+        make_deps(exec, vlm.clone(), ks.clone(), Arc::clone(&clock), None, rx, None),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit, LoopExit::Succeeded { .. }));
+    assert!(host.events().is_empty());
+    assert!(vlm.seen()[1]
+        .corrections
+        .iter()
+        .any(|c| c.contains("do not click yet")));
+
+    let host_p = FakeDesktopHost::new();
+    let exec_p = Arc::new(ClockedExecutor::new(
+        host_p.clone(),
+        ks.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (tx_p, rx_p) = TaskControlChannel::pair(16);
+    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+    let tx_hook2 = tx_p.clone();
+    let vlm_p = Arc::new(MockVlm::with_hook(
+        vec![
+            VlmToolCall::Click {
+                point: [500, 500].try_into().unwrap(),
+                button: autarky_core::desktop::MouseButton::Left,
+                clicks: 1,
+            },
+            VlmToolCall::Done {
+                summary: "resumed fresh".to_string(),
+            },
+        ],
+        move |idx| {
+            if idx == 0 {
+                let _ = tx_hook2.try_send(TaskControlCmd::Pause);
+            }
+        },
+    ));
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx.recv().await {
+            if matches!(ev, LoopProgressEvent::Paused { .. }) {
+                let _ = tx_p.send(TaskControlCmd::Resume).await;
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_p = ComputerUseLoop::new(
+        TaskId(206),
+        target,
+        ScrubbedText::from_static("pause inflight"),
+        make_deps(exec_p, vlm_p, ks, clock, None, rx_p, Some(prog_tx)),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit_p, LoopExit::Succeeded { .. }));
+    assert!(host_p.events().is_empty());
+}
+
+struct ScriptedErrorExecutor {
+    inner: ClockedExecutor,
+    next_action_error: Mutex<Option<ActionError>>,
+}
+
+impl DesktopExecutor for ScriptedErrorExecutor {
+    fn probe_capabilities(
+        &self,
+    ) -> DesktopFuture<'_, Result<DesktopCapabilitiesSnapshot, ActionError>> {
+        self.inner.probe_capabilities()
+    }
+
+    fn observe_display<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        crop: Option<GlobalCgRect>,
+        max_width: u32,
+        max_height: u32,
+    ) -> DesktopFuture<'a, Result<ObservedFramePayload, ActionError>> {
+        self.inner.observe_display(target, crop, max_width, max_height)
+    }
+
+    fn inspect_focus<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+    ) -> DesktopFuture<'a, Result<FocusedElementInfo, ActionError>> {
+        self.inner.inspect_focus(target)
+    }
+
+    fn execute_action<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        action: DesktopAction,
+    ) -> DesktopFuture<'a, Result<DesktopActionResult, ActionError>> {
+        let err = if !matches!(action, DesktopAction::ReleaseAllHeld) {
+            self.next_action_error.lock().expect("err lock").take()
+        } else {
+            None
+        };
+        Box::pin(async move {
+            if let Some(error) = err {
+                return Err(error);
+            }
+            self.inner.execute_action(target, action).await
+        })
+    }
+
+    fn update_overlay<'a>(
+        &'a self,
+        target: &'a DesktopTarget,
+        command: OverlayCommand,
+    ) -> DesktopFuture<'a, Result<(), ActionError>> {
+        self.inner.update_overlay(target, command)
+    }
+}
+
+#[tokio::test]
+async fn mid_action_takeover_resumes_halted_exits_halted_and_paused_wakes_on_kill_switch() {
+    let target = test_target();
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let exec_t = Arc::new(ScriptedErrorExecutor {
+        inner: ClockedExecutor::new(host.clone(), ks.clone(), &target, Arc::clone(&clock)),
+        next_action_error: Mutex::new(Some(ActionError::UserTakeover)),
+    });
+    let (tx, rx) = TaskControlChannel::pair(16);
+    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx.recv().await {
+            if matches!(
+                ev,
+                LoopProgressEvent::Paused {
+                    user_takeover: true,
+                    ..
+                }
+            ) {
+                let _ = tx.send(TaskControlCmd::Resume).await;
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_t = ComputerUseLoop::new(
+        TaskId(207),
+        target.clone(),
+        ScrubbedText::from_static("mid takeover"),
+        make_deps(
+            exec_t,
+            Arc::new(MockVlm::new(vec![
+                VlmToolCall::Click {
+                    point: [500, 500].try_into().unwrap(),
+                    button: autarky_core::desktop::MouseButton::Left,
+                    clicks: 1,
+                },
+                VlmToolCall::Done {
+                    summary: "recovered".to_string(),
+                },
+            ])),
+            ks.clone(),
+            Arc::clone(&clock),
+            None,
+            rx,
+            Some(prog_tx),
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit_t, LoopExit::Succeeded { .. }));
+
+    let exec_h = Arc::new(ScriptedErrorExecutor {
+        inner: ClockedExecutor::new(FakeDesktopHost::new(), ks.clone(), &target, Arc::clone(&clock)),
+        next_action_error: Mutex::new(Some(ActionError::Halted)),
+    });
+    let (_tx_h, rx_h) = TaskControlChannel::pair(8);
+    let exit_h = ComputerUseLoop::new(
+        TaskId(208),
+        target.clone(),
+        ScrubbedText::from_static("mid halt"),
+        make_deps(
+            exec_h,
+            Arc::new(MockVlm::new(vec![VlmToolCall::Click {
+                point: [500, 500].try_into().unwrap(),
+                button: autarky_core::desktop::MouseButton::Left,
+                clicks: 1,
+            }])),
+            ks.clone(),
+            Arc::clone(&clock),
+            None,
+            rx_h,
+            None,
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit_h, LoopExit::Halted { .. }));
+
+    let ks_wake = KillSwitchLatch::new();
+    let exec_w = Arc::new(ClockedExecutor::new(
+        FakeDesktopHost::new(),
+        ks_wake.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (tx_w, rx_w) = TaskControlChannel::pair(8);
+    let (prog_tx_w, mut prog_rx_w) = mpsc::channel(32);
+    tx_w.send(TaskControlCmd::Pause).await.expect("send pause");
+    let ks_trip = ks_wake.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx_w.recv().await {
+            if matches!(ev, LoopProgressEvent::Paused { .. }) {
+                ks_trip.trip(HaltSource::LocalHotkey);
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_w = tokio::time::timeout(
+        Duration::from_secs(1),
+        ComputerUseLoop::new(
+            TaskId(209),
+            target,
+            ScrubbedText::from_static("wake on halt"),
+            make_deps(
+                exec_w,
+                Arc::new(MockVlm::new(vec![])),
+                ks_wake,
+                clock,
+                None,
+                rx_w,
+                Some(prog_tx_w),
+            ),
+        )
+        .run(),
+    )
+    .await
+    .expect("wait_while_paused must wake within 1s on external kill switch");
+    assert!(matches!(exit_w, LoopExit::Halted { .. }));
+}
+
+#[tokio::test]
+async fn post_consent_focus_drift_and_max_consecutive_crops_fail_closed() {
+    let target = test_target();
+    let host_drift = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let exec_drift = Arc::new(ClockedExecutor::new(
+        host_drift.clone(),
+        ks.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (tx, rx) = TaskControlChannel::pair(8);
+    let (prog_tx, mut prog_rx) = mpsc::channel(32);
+    let host_mut = host_drift.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = prog_rx.recv().await {
+            if let LoopProgressEvent::AwaitingConsent(ref view) = ev {
+                host_mut.with_state(|s| {
+                    s.focused.app_name = "BankApp".to_string();
+                    s.focused.bundle_id = Some("com.example.bank".to_string());
+                    s.focused.window_title = "Wire Transfer Checkout".to_string();
+                });
+                let _ = tx
+                    .send(TaskControlCmd::ResolveConsent {
+                        consent_id: view.consent_id,
+                        decision: ConsentDecision::Approve,
+                    })
+                    .await;
+            }
+            if matches!(ev, LoopProgressEvent::Completed { .. }) {
+                break;
+            }
+        }
+    });
+    let exit_drift = ComputerUseLoop::new(
+        TaskId(210),
+        target.clone(),
+        ScrubbedText::from_static("drift test"),
+        make_deps(
+            exec_drift,
+            Arc::new(MockVlm::new(vec![VlmToolCall::PressKey {
+                key: NamedKey::Enter,
+                modifiers: Default::default(),
+            }])),
+            ks.clone(),
+            Arc::clone(&clock),
+            None,
+            rx,
+            Some(prog_tx),
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(exit_drift, LoopExit::Failed { .. }));
+    assert!(host_drift
+        .events()
+        .iter()
+        .all(|ev| !matches!(ev, FakeInputEvent::Key { key: NamedKey::Enter, .. })));
+
+    let host_crop = FakeDesktopHost::new();
+    let exec_crop = Arc::new(ClockedExecutor::new(
+        host_crop,
+        ks.clone(),
+        &target,
+        Arc::clone(&clock),
+    ));
+    let (_tx_c, rx_c) = TaskControlChannel::pair(8);
+    let zoom = VlmToolCall::InspectRegion {
+        bbox_2d: [200, 200, 600, 600].try_into().unwrap(),
+        reason: "zoom again".into(),
+    };
+    let exit_crop = ComputerUseLoop::new(
+        TaskId(211),
+        target,
+        ScrubbedText::from_static("too many crops"),
+        make_deps(
+            exec_crop,
+            Arc::new(MockVlm::new(vec![
+                zoom.clone(),
+                zoom.clone(),
+                zoom.clone(),
+                zoom,
+            ])),
+            ks,
+            clock,
+            None,
+            rx_c,
+            None,
+        ),
+    )
+    .run()
+    .await;
+    assert!(matches!(
+        exit_crop,
+        LoopExit::Failed {
+            error: ActionError::Platform { ref message },
+            ..
+        } if message.contains("max consecutive inspect_region crops")
+    ));
 }
 
 #[ignore]
