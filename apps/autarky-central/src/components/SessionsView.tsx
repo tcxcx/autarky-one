@@ -5,7 +5,8 @@ import type {
   SessionSummaryView,
   TurnSummary,
 } from "../generated";
-import { SCREEN_ACTION_META, SESSION_STATUS_META } from "../lib/catalog";
+import { SESSION_STATUS_META } from "../lib/catalog";
+import { ScreenVerdict } from "./ScreenVerdict";
 
 interface SessionsViewProps {
   sessions: readonly SessionSummaryView[];
@@ -54,10 +55,10 @@ export function SessionsView({
   return (
     <section aria-label="Active sessions and Evaristo log">
       <div className="section-header">
-        <div className="section-title-block">
+        <div>
           <h1>Sessions</h1>
           <p className="section-subtitle">
-            Live Orca chats, terminals, and worktrees alongside Evaristo&apos;s scrubbed voice log.
+            Orca chats, terminals and worktrees, with Evaristo&apos;s scrubbed voice log.
           </p>
         </div>
 
@@ -65,7 +66,7 @@ export function SessionsView({
           {spokeFilter && (
             <button
               type="button"
-              className="filter-pill spoke-filter-chip"
+              className="filter-tab mono"
               data-active="true"
               onClick={onClearSpokeFilter}
               aria-label={`Clear spoke filter ${spokeFilter}`}
@@ -88,12 +89,12 @@ export function SessionsView({
                   type="button"
                   role="tab"
                   aria-selected={statusFilter === status}
-                  className="filter-pill"
+                  className="filter-tab"
                   data-active={statusFilter === status}
                   onClick={() => setStatusFilter(status)}
                 >
                   <span>{label}</span>
-                  <span className="pill-count">{count}</span>
+                  <span className="count">{count}</span>
                 </button>
               );
             })}
@@ -102,73 +103,72 @@ export function SessionsView({
       </div>
 
       <div className="sessions-layout">
-        <div className="panel">
-          <div className="panel-header">
-            <h2 className="panel-title">Fleet Agent Sessions</h2>
-            <span className="mono-tag">{filteredSessions.length} shown</span>
+        <section aria-label="Fleet agent sessions">
+          <div className="block-head">
+            <h2>Agent sessions</h2>
+            <span className="count">{filteredSessions.length} shown</span>
           </div>
 
           {filteredSessions.length === 0 ? (
             <div className="empty-state">
               <strong>No matching sessions.</strong>
-              <span>Switch status filter to inspect idle or blocked worktrees.</span>
+              <span>Switch the status filter to see idle or blocked worktrees.</span>
             </div>
           ) : (
             filteredSessions.map((session) => {
               const statusMeta = SESSION_STATUS_META[session.status];
               return (
-                <div className="session-item" key={session.sessionId}>
-                  <div className="session-item-top">
-                    <span className="session-title">{session.title}</span>
-                    <span className="badge" data-tone={statusMeta.tone}>
+                <div className="line-item" key={session.sessionId}>
+                  <div className="line-item-top">
+                    <span className="line-item-title">{session.title}</span>
+                    <span className="state" data-tone={statusMeta.tone}>
                       {statusMeta.label}
                     </span>
                   </div>
-                  <div className="session-meta">
-                    <span className="mono-tag">{session.provider}</span>
+                  <div className="meta-row">
                     <button
                       type="button"
-                      className="mono-tag"
-                      style={{ cursor: "pointer" }}
+                      className="link-btn mono"
                       onClick={() => onOpenSpoke(session.spokeId)}
                     >
                       {session.spokeId}
                     </button>
+                    <span>{session.provider}</span>
                     {session.worktree && (
-                      <span className="mono-tag">{session.worktree}</span>
+                      <span className="mono">{session.worktree}</span>
                     )}
-                    <span className="mono-tag">{session.sessionId}</span>
+                    <span className="mono">{session.sessionId}</span>
                   </div>
                 </div>
               );
             })
           )}
-        </div>
+        </section>
 
         <div className="sessions-side-stack">
-          <section className="panel" aria-label="Clef-Flash Screen Triage">
-            <div className="panel-header">
-              <h2 className="panel-title">Clef-Flash Screen Triage</h2>
+          <section aria-label="Clef-Flash Screen Triage">
+            <div className="block-head">
+              <h2>Clef-Flash screen watcher</h2>
               <span
-                className="badge"
+                className="state"
                 data-tone={screenWatcher.enabled ? "ok" : "muted"}
               >
                 {screenWatcher.enabled ? "Active" : "Paused"}
               </span>
             </div>
 
-            <div className="triage-panel-body">
-              <div className="endpoint-row">
-                <span className="mono-tag">{screenWatcher.backend}</span>
+            <div className="triage-body">
+              <div className="meta-row">
+                <span className="mono">{screenWatcher.backend}</span>
                 <span
-                  className="badge"
-                  data-tone={screenWatcher.blockedCount > 0 ? "warn" : "info"}
+                  className="state"
+                  data-tone={screenWatcher.blockedCount > 0 ? "warn" : "muted"}
                 >
                   Blocked by privacy: {screenWatcher.blockedCount}
                 </span>
               </div>
 
-              <div className="triage-actions">
+              <div className="button-row">
                 <button
                   type="button"
                   className="ghost-btn"
@@ -188,98 +188,45 @@ export function SessionsView({
               </div>
 
               {screenWatcher.lastError && screenWatcher.lastError.trim().length > 0 && (
-                <div className="triage-verdict" role="alert">
-                  <div className="badge-cluster">
-                    <span className="badge" data-tone="bad">
-                      Triage Error
-                    </span>
-                  </div>
-                  <div className="triage-summary">{screenWatcher.lastError}</div>
+                <div role="alert" className="state" data-tone="bad">
+                  Triage error: {screenWatcher.lastError}
                 </div>
               )}
 
-              {lastVerdict ? (() => {
-                const verdictSpokeId = lastVerdict.spokeId;
-                return (
-                <div className="triage-verdict">
-                  <div className="badge-cluster">
-                    {verdictSpokeId && (
-                      <button
-                        type="button"
-                        className="mono-tag"
-                        style={{ cursor: "pointer" }}
-                        onClick={() => onOpenSpoke(verdictSpokeId)}
-                      >
-                        {verdictSpokeId}
-                      </button>
-                    )}
-                    {lastVerdict.blockedByPrivacy ? (
-                      <span className="badge" data-tone="warn">
-                        Blocked by privacy boundary
-                      </span>
-                    ) : (
-                      <>
-                        <span
-                          className="badge"
-                          data-tone={
-                            SCREEN_ACTION_META[lastVerdict.recommendedAction].tone
-                          }
-                        >
-                          {SCREEN_ACTION_META[lastVerdict.recommendedAction].label}
-                        </span>
-                        <span className="mono-tag">
-                          {Math.round(lastVerdict.actionableProb * 100)}% actionable
-                        </span>
-                        <span className="mono-tag">
-                          {lastVerdict.urgencyScore.toFixed(1)} / 4.0
-                        </span>
-                        <span className="mono-tag">{lastVerdict.latencyMs} ms</span>
-                      </>
-                    )}
-                    {lastVerdict.appName.trim().length > 0 && (
-                      <span className="mono-tag">{lastVerdict.appName}</span>
-                    )}
-                  </div>
-                  {lastVerdict.summaryLabel.trim().length > 0 && (
-                    <div className="triage-summary">{lastVerdict.summaryLabel}</div>
-                  )}
-                </div>
-                );
-              })() : (
-                <div className="triage-empty">
-                  No verdict recorded yet. Run Triage now to inspect the active screen via Clef-Flash.
+              {lastVerdict ? (
+                <ScreenVerdict verdict={lastVerdict} onOpenSpoke={onOpenSpoke} />
+              ) : (
+                <div className="quiet-note">
+                  No verdict yet. Triage now checks the active screen.
                 </div>
               )}
             </div>
           </section>
 
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Evaristo Decision Log</h2>
-              <span className="badge" data-tone="ok">
-                Redacted
-              </span>
+          <section aria-label="Evaristo decision log">
+            <div className="block-head">
+              <h2>Evaristo log</h2>
+              <span className="quiet-note">Redacted</span>
             </div>
 
             {recentTurns.length === 0 ? (
               <div className="empty-state">
                 <strong>No recent voice turns.</strong>
-                <span>Trigger the mic or send a fleet broadcast from quick actions.</span>
+                <span>Turn on the mic or send a command from the bar above.</span>
               </div>
             ) : (
               recentTurns.map((turn) => (
-                <div className="turn-item" key={turn.turnId}>
-                  <div className="turn-transcript">{turn.transcript}</div>
-                  <div className="turn-meta">
-                    <span>
-                      #{turn.turnId} · {turn.outcomeLabel}
-                    </span>
-                    <span>{turn.latencyMs} ms</span>
+                <div className="line-item" key={turn.turnId}>
+                  <div className="line-item-title">{turn.transcript}</div>
+                  <div className="meta-row">
+                    <span className="mono">#{turn.turnId}</span>
+                    <span className="mono">{turn.outcomeLabel}</span>
+                    <span className="mono">{turn.latencyMs} ms</span>
                   </div>
                 </div>
               ))
             )}
-          </div>
+          </section>
         </div>
       </div>
     </section>

@@ -9,6 +9,7 @@ import { ConsentBanner, formatConsentExpiry } from "../components/ConsentBanner"
 import { DeviceCard } from "../components/DeviceCard";
 import { DeviceSheet, resolveSelectedDisplayAfterHotplug } from "../components/DeviceSheet";
 import { SettingsDrawer } from "../components/SettingsDrawer";
+import { TopBar } from "../components/TopBar";
 import { THEME_ORDER } from "./catalog";
 import { PREVIEW_DETAILS, PREVIEW_SNAPSHOT } from "./previewData";
 
@@ -368,6 +369,46 @@ describe("DeviceCard SSR", () => {
   });
 });
 
+describe("TopBar SSR", () => {
+  const renderTopBar = (halted: boolean, listening: boolean): string =>
+    renderToStaticMarkup(
+      <TopBar
+        fleetId="lab-fleet"
+        library={PREVIEW_SNAPSHOT.library}
+        mode="live"
+        viewMode="grid"
+        onViewModeChange={noop}
+        listening={listening}
+        speaking={false}
+        killSwitch={{ halted, epoch: 7, source: halted ? "ui_button" : null }}
+        onOpenSettings={noop}
+        onOpenAddDevice={noop}
+        onToggleMic={noop}
+        onToggleKillSwitch={noop}
+        onBroadcast={noop}
+      />,
+    );
+
+  test("keeps mic, broadcast and kill-switch visible without opening a popover", () => {
+    const html = renderTopBar(false, true);
+    expect(html).toContain("lab-fleet");
+    expect(html).toContain("Live WS");
+    expect(html).toContain("100.96.0.0/12");
+    expect(html).toContain('aria-label="Broadcast command"');
+    expect(html).toContain("Listening (EN / ES)");
+    expect(html).toContain('aria-label="Trigger kill-switch"');
+    expect(html).not.toContain("Global kill-switch active");
+  });
+
+  test("announces the halt with epoch and source, and offers a reset", () => {
+    const html = renderTopBar(true, false);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("epoch 7 · Viewer kill-switch");
+    expect(html).toContain("Reset fleet");
+    expect(html).toContain('aria-label="Reset kill-switch"');
+  });
+});
+
 describe("SettingsDrawer SSR", () => {
   test("renders live synced redactionRules and retentionPolicySummary", () => {
     const rules = [
@@ -394,6 +435,75 @@ describe("SettingsDrawer SSR", () => {
     expect(html).toContain(summary);
     expect(html).toContain("Synced Redaction Rules (4)");
     expect(html).not.toContain("Wallet Extensions");
+  });
+});
+
+function relativeLuminance(hex: string): number {
+  const channels = [1, 3, 5].map((start) => {
+    const value = Number.parseInt(hex.slice(start, start + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(a: string, b: string): number {
+  const [light, dark] = [relativeLuminance(a), relativeLuminance(b)].sort(
+    (x, y) => y - x,
+  );
+  return (light + 0.05) / (dark + 0.05);
+}
+
+describe("DESIGN.md rules", () => {
+  const readStyles = (name: string): Promise<string> =>
+    Bun.file(new URL(`../styles/${name}`, import.meta.url)).text();
+
+  test("text and status tokens reach 4.5:1 on every background in all 6 themes", async () => {
+    const themesCss = await readStyles("themes.css");
+    const failures: string[] = [];
+    for (const theme of THEME_ORDER) {
+      const block =
+        themesCss.match(new RegExp(`\\[data-theme="${theme}"\\]\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+      const tokens = new Map<string, string>();
+      for (const match of block.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/gi)) {
+        tokens.set(match[1], match[2]);
+      }
+      const pairs: [string, string][] = [["text-inverse", "status-bad"]];
+      for (const background of ["bg-canvas", "bg-surface", "bg-hover", "bg-recessed"]) {
+        for (const text of ["text-primary", "text-secondary", "text-muted", "status-bad"]) {
+          pairs.push([text, background]);
+        }
+      }
+      for (const [text, background] of pairs) {
+        const ratio = contrastRatio(
+          tokens.get(text) ?? "#000000",
+          tokens.get(background) ?? "#000000",
+        );
+        if (ratio < 4.5) {
+          failures.push(`${theme}: ${text} on ${background} is ${ratio.toFixed(2)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test("stays flat and square with no weight above 300 and no text below 13px", async () => {
+    const appCss = await readStyles("app.css");
+    const values = (property: string): string[] =>
+      [...appCss.matchAll(new RegExp(`[\\s;{]${property}:\\s*([^;]+);`, "g"))].map((match) => match[1]);
+    expect(values("border-radius").filter((value) => value !== "0")).toEqual([]);
+    expect(values("box-shadow")).toEqual([]);
+    expect(values("backdrop-filter")).toEqual([]);
+    expect(/gradient\(/.test(appCss)).toBe(false);
+    expect(values("font-weight").filter((value) => !/^(inherit|var\(--font-weight-(thin|light)\))$/.test(value))).toEqual([]);
+    expect(values("font-size").filter((value) => value.endsWith("px") && Number.parseFloat(value) < 13)).toEqual([]);
+    const themesCss = await readStyles("themes.css");
+    expect(themesCss).toContain("--font-weight-light: 300;");
+    expect(themesCss).toContain("--text-caption: 13px;");
+  });
+
+  test("orange never colors text", async () => {
+    const appCss = await readStyles("app.css");
+    expect(/(^|[\s;{])color:\s*var\(--te-accent\)/.test(appCss)).toBe(false);
   });
 });
 

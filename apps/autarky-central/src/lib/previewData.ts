@@ -9,7 +9,7 @@ import { DEFAULT_CAPABILITIES_BY_TIER } from "./catalog";
 export const PREVIEW_SNAPSHOT: UiSnapshot = {
   version: 1,
   fleetId: "default",
-  theme: "tokyo_night",
+  theme: "light",
   killSwitch: {
     halted: false,
     epoch: 1,

@@ -98,7 +98,7 @@ export function SearchModal({
       {
         id: "act-theme",
         category: "Action",
-        title: "Cycle Omarchy theme",
+        title: "Cycle theme",
         subtitle: "Tokyo Night, Catppuccin, Everforest, Gruvbox, Matte Black, Light (t)",
         run: onCycleTheme,
       },
@@ -174,7 +174,7 @@ export function SearchModal({
       <div
         className="modal-sheet"
         data-animated="false"
-        style={{ width: "min(560px, 100%)" }}
+        data-size="search"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="search-input-wrap">
@@ -197,7 +197,7 @@ export function SearchModal({
 
         <div className="search-results">
           {filtered.length === 0 ? (
-            <div className="empty-state" style={{ padding: "28px 16px" }}>
+            <div className="empty-state">
               <strong>No matches found.</strong>
               <span>Try searching 100.96, serial, orca, or kill-switch.</span>
             </div>
@@ -214,11 +214,11 @@ export function SearchModal({
                   item.run();
                 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div className="search-result-title">{item.title}</div>
-                  <div className="search-result-sub">{item.subtitle}</div>
+                <div className="choice-copy">
+                  <div className="row-title">{item.title}</div>
+                  <div className="row-sub">{item.subtitle}</div>
                 </div>
-                <span className="badge">{item.category}</span>
+                <span className="choice-aside">{item.category}</span>
               </button>
             ))
           )}

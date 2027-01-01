@@ -12,6 +12,34 @@ interface AddDeviceModalProps {
   onClose: () => void;
 }
 
+function CopyBlock({
+  label,
+  value,
+  onCopy,
+}: {
+  label: string;
+  value: string;
+  onCopy: () => void;
+}) {
+  return (
+    <div>
+      <div className="copy-header">
+        <span>{label}</span>
+        <button
+          type="button"
+          className="link-btn"
+          aria-label={`Copy ${label}`}
+          onClick={onCopy}
+        >
+          <IconCopy />
+          <span>Copy</span>
+        </button>
+      </div>
+      <div className="code-block">{value}</div>
+    </div>
+  );
+}
+
 export function AddDeviceModal({
   invite,
   onMintInvite,
@@ -43,7 +71,7 @@ export function AddDeviceModal({
           <div>
             <h2 className="sheet-title">Add Device</h2>
             <p className="sheet-sub">
-              Mint a single-use Ed25519 pairing invite over Cloudflare One Mesh.
+              Pair with a single-use Ed25519 invite over Cloudflare One Mesh.
             </p>
           </div>
           <button
@@ -58,23 +86,26 @@ export function AddDeviceModal({
 
         <div className="modal-body">
           <section>
-            <h3 className="section-label">1. Target Device Class</h3>
-            <div className="class-picker-grid">
+            <h3 className="section-label">1. Device class</h3>
+            <div className="choice-list" role="radiogroup" aria-label="Device class">
               {ONBOARDING_CLASSES.map((deviceClass) => {
                 const classMeta = CLASS_META[deviceClass];
                 return (
                   <button
                     key={deviceClass}
                     type="button"
-                    className="class-tile"
-                    data-active={selectedClass === deviceClass}
+                    role="radio"
+                    aria-checked={selectedClass === deviceClass}
+                    className="choice"
                     onClick={() => setSelectedClass(deviceClass)}
                   >
+                    <span className="radio-mark" />
                     <DeviceIllustration deviceClass={deviceClass} online compact />
-                    <div>
-                      <div className="capability-title">{classMeta.label}</div>
-                      <div className="capability-desc">{classMeta.subtitle}</div>
-                    </div>
+                    <span className="choice-copy">
+                      <span className="row-title">{classMeta.label}</span>
+                      <br />
+                      <span className="row-sub">{classMeta.subtitle}</span>
+                    </span>
                   </button>
                 );
               })}
@@ -82,8 +113,8 @@ export function AddDeviceModal({
           </section>
 
           <section>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }}>
-              <h3 className="section-label" style={{ margin: 0 }}>2. Pairing Invite</h3>
+            <div className="section-head">
+              <h3 className="section-label">2. Pairing invite</h3>
               <button
                 type="button"
                 className="primary-btn"
@@ -92,88 +123,38 @@ export function AddDeviceModal({
                 {activeInvite ? "Re-mint token" : "Generate invite"}
               </button>
             </div>
+
+            {activeInvite && !isMcu && (
+              <CopyBlock
+                label="Pairing URI (single-use)"
+                value={activeInvite.uri}
+                onCopy={() => onCopy(activeInvite.uri, "Pairing URI")}
+              />
+            )}
+            {activeInvite && (
+              <CopyBlock
+                label={isMcu ? "USB discovery" : "One-line bootstrap"}
+                value={activeInvite.shellCommand}
+                onCopy={() =>
+                  onCopy(
+                    activeInvite.shellCommand,
+                    isMcu ? "USB discovery" : "Shell command",
+                  )
+                }
+              />
+            )}
           </section>
 
-          {isMcu ? (
-            <section className="panel" style={{ padding: "14px" }}>
-              <div className="capability-title" style={{ marginBottom: "6px" }}>
-                Zero-network USB / BLE setup
-              </div>
-              <ol className="steps-list">
-                {meta.onboardingSteps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-              {activeInvite && (
-                <div className="copy-row" style={{ marginTop: "12px" }}>
-                  <div className="copy-header">
-                    <span>USB discovery</span>
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      style={{ height: "26px", fontSize: "11px" }}
-                      onClick={() => onCopy(activeInvite.shellCommand, "USB discovery")}
-                    >
-                      <IconCopy />
-                      <span>Copy</span>
-                    </button>
-                  </div>
-                  <div className="code-block">{activeInvite.shellCommand}</div>
-                </div>
-              )}
-            </section>
-          ) : activeInvite ? (
-            <section>
-              <h3 className="section-label">3. Run Bootstrap Command</h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: "10px", minWidth: 0 }}>
-                <div className="copy-row">
-                  <div className="copy-header">
-                    <span>Pairing URI (single-use)</span>
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      style={{ height: "24px", fontSize: "11px", padding: "0 8px" }}
-                      onClick={() => onCopy(activeInvite.uri, "Pairing URI")}
-                    >
-                      <IconCopy />
-                      <span>Copy</span>
-                    </button>
-                  </div>
-                  <div className="code-block">{activeInvite.uri}</div>
-                </div>
-
-                <div className="copy-row">
-                  <div className="copy-header">
-                    <span>One-line bootstrap</span>
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      style={{ height: "24px", fontSize: "11px", padding: "0 8px" }}
-                      onClick={() => onCopy(activeInvite.shellCommand, "Shell command")}
-                    >
-                      <IconCopy />
-                      <span>Copy</span>
-                    </button>
-                  </div>
-                  <div className="code-block">{activeInvite.shellCommand}</div>
-                </div>
-              </div>
-
-              <ol className="steps-list" style={{ marginTop: "12px" }}>
-                {meta.onboardingSteps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-            </section>
-          ) : (
-            <section className="panel" style={{ padding: "14px" }}>
-              <ol className="steps-list">
-                {meta.onboardingSteps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-            </section>
-          )}
+          <section>
+            <h3 className="section-label">
+              {isMcu ? "3. Zero-network USB / BLE setup" : "3. Run on the device"}
+            </h3>
+            <ol className="steps-list">
+              {meta.onboardingSteps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+          </section>
         </div>
 
         <div className="modal-footer">
@@ -181,7 +162,7 @@ export function AddDeviceModal({
             <IconShield />
             <span>Short-lived Ed25519 token · No plaintext secrets embedded</span>
           </span>
-          <span className="mono-tag">{meta.shortLabel}</span>
+          <span className="mono">{meta.shortLabel}</span>
         </div>
       </div>
     </div>

@@ -22,19 +22,21 @@ import {
   QUICK_NODE_TASKS,
   ROUTE_OPTIONS,
   routePolicyKey,
-  SCREEN_ACTION_META,
   TASK_LOCATION_LABELS,
   TASK_STATUS_META,
-  transportTone,
 } from "../lib/catalog";
 import { ConsentBanner, shortSessionBootId } from "./ConsentBanner";
 import { DeviceIllustration } from "./DeviceIllustration";
-import { IconChevronRight, IconClose, IconKey, IconShield } from "./Icons";
+import { Encoder } from "./Encoder";
+import { IconChevronRight, IconClose, IconShield } from "./Icons";
+import { ScreenVerdict } from "./ScreenVerdict";
+import { SecretBindings } from "./SecretBindings";
 
 interface DeviceSheetProps {
   detail: DeviceDetailView;
   batchTargets: readonly DeviceCardView[];
   halted: boolean;
+  instant?: boolean;
   nowMs?: number;
   onClose: () => void;
   onSwitchNode: (spokeId: string) => void;
@@ -104,7 +106,26 @@ function isSteerableStatus(status: NodeTaskView["status"]): boolean {
   );
 }
 
-function PermissionPill({
+function StateFact({
+  label,
+  tone,
+  children,
+}: {
+  label: string;
+  tone: "ok" | "bad" | "warn" | "muted";
+  children: string;
+}) {
+  return (
+    <div className="fact">
+      <span>{label}</span>
+      <span className="state" data-tone={tone}>
+        {children}
+      </span>
+    </div>
+  );
+}
+
+function PermissionFact({
   label,
   state,
 }: {
@@ -113,12 +134,63 @@ function PermissionPill({
 }) {
   const meta = PERMISSION_STATE_META[state];
   return (
-    <span className="permission-pill" data-tone={meta.tone}>
-      <span className="permission-pill-label">{label}</span>
-      <span className="badge" data-tone={meta.tone}>
-        {meta.label}
-      </span>
+    <StateFact label={label} tone={meta.tone}>
+      {meta.label}
+    </StateFact>
+  );
+}
+
+const DISPLAY_FIGURE_WIDTH = 40;
+const DISPLAY_FIGURE_HEIGHT = 32;
+
+function DisplayFigure({ display }: { display: DisplayDescriptor }) {
+  const { width, height } = display.bounds;
+  const scale = Math.min(
+    DISPLAY_FIGURE_WIDTH / Math.max(1, width),
+    DISPLAY_FIGURE_HEIGHT / Math.max(1, height),
+  );
+  return (
+    <span className="display-figure" aria-hidden="true">
+      <span style={{ width: width * scale, height: height * scale }} />
     </span>
+  );
+}
+
+function StepTimeline({ task, open }: { task: NodeTaskView; open: boolean }) {
+  const count = task.recentSteps.length;
+  return (
+    <details
+      className="disclosure"
+      open={open}
+      aria-label={`Step timeline for task #${task.taskId}`}
+    >
+      <summary>
+        <span>Step timeline</span>
+        <span className="mono">
+          task #{task.taskId} · {count} {count === 1 ? "step" : "steps"}
+        </span>
+      </summary>
+      <div className="disclosure-body">
+        <ol className="step-list">
+          {task.recentSteps.map((step) => (
+            <li key={step.stepIdx}>
+              <span className="mono">Step #{step.stepIdx}</span>
+              <span>{step.actionSummary}</span>
+              <span className="step-proof">
+                {step.postFrameSha256Hex && (
+                  <span className="mono">
+                    sha {step.postFrameSha256Hex.slice(0, 8)}
+                  </span>
+                )}
+                <span className="state" data-tone={step.verified ? "ok" : "warn"}>
+                  {step.verified ? "Verified" : "Unverified"}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </details>
   );
 }
 
@@ -126,6 +198,7 @@ export function DeviceSheet({
   detail,
   batchTargets,
   halted,
+  instant = false,
   nowMs,
   onClose,
   onSwitchNode,
@@ -176,7 +249,6 @@ export function DeviceSheet({
 
   const classMeta = CLASS_META[card.class];
   const currentRouteKey = routePolicyKey(card.routePolicy);
-  const tone = transportTone(card.activeTransport, card.online);
   const activeTask = card.evaristo.activeTask;
   const lastVerdict = card.evaristo.lastScreenVerdict;
 
@@ -221,23 +293,23 @@ export function DeviceSheet({
     selectedDisplay,
   ]);
 
-  const timelineTask = useMemo(() => {
-    if (inspectedTaskId !== null) {
-      if (activeTask && activeTask.taskId === inspectedTaskId) {
-        return activeTask;
-      }
-      const match = detail.recentTasks.find(
-        (item) => item.taskId === inspectedTaskId,
-      );
-      if (match) {
-        return match;
-      }
+  const recentTasks = useMemo(
+    () => detail.recentTasks.filter((item) => item.taskId !== activeTask?.taskId),
+    [activeTask?.taskId, detail.recentTasks],
+  );
+
+  const inspectedTask = useMemo(() => {
+    const inspected = recentTasks.find(
+      (item) => item.taskId === inspectedTaskId,
+    );
+    if (inspected) {
+      return inspected;
     }
-    if (activeTask && activeTask.recentSteps.length > 0) {
-      return activeTask;
+    if (activeTask) {
+      return null;
     }
-    return detail.recentTasks.find((item) => item.recentSteps.length > 0) ?? null;
-  }, [activeTask, detail.recentTasks, inspectedTaskId]);
+    return recentTasks.find((item) => item.recentSteps.length > 0) ?? null;
+  }, [activeTask, inspectedTaskId, recentTasks]);
 
   const handlePromptSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -283,52 +355,39 @@ export function DeviceSheet({
 
   return (
     <div
-      className="modal-backdrop"
-      data-instant="false"
+      className="drawer-backdrop"
+      data-instant={instant ? "true" : "false"}
       role="dialog"
       aria-modal="true"
       aria-label={`${card.name} details`}
       onClick={onClose}
     >
       <div
-        className="modal-sheet"
-        data-animated="true"
+        className="drawer-panel"
+        data-size="device"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="modal-header">
-          <div className="sheet-hw-header">
-            <div className="sheet-hw-frame">
-              <DeviceIllustration
-                deviceClass={card.class}
-                online={card.online}
-              />
+        <div className="modal-header carbon">
+          <div className="sheet-identity">
+            <div className="device-figure">
+              <DeviceIllustration deviceClass={card.class} online={card.online} />
             </div>
-            <div style={{ minWidth: 0 }}>
+            <div className="device-identity">
               <div className="device-name-row">
-                <span
-                  className="status-dot"
-                  data-online={card.online}
-                  data-pulse={card.evaristoActive && card.online}
-                />
+                <span className="status-dot" data-online={card.online} />
                 <h2 className="sheet-title">{card.name}</h2>
                 {card.ordinal !== null && (
-                  <span className="ordinal-tag">#{card.ordinal}</span>
+                  <span className="ordinal">#{card.ordinal}</span>
                 )}
               </div>
               <p className="sheet-sub">{detail.osSummary}</p>
-              <div className="endpoint-row" style={{ marginTop: "7px" }}>
-                <span className="mono-tag">{card.id}</span>
-                {card.meshIp && <span className="mono-tag">{card.meshIp}</span>}
-                {card.localHost && (
-                  <span className="mono-tag">{card.localHost}</span>
-                )}
-                <span className="badge" data-tone={tone}>
-                  {card.activeTransport}
-                </span>
+              <div className="meta-row">
+                <span className="mono">{card.id}</span>
+                {card.meshIp && <span className="mono">{card.meshIp}</span>}
+                {card.localHost && <span className="mono">{card.localHost}</span>}
+                <span>{card.activeTransport}</span>
                 {detail.dualBootPair && (
-                  <span className="badge" data-tone="accent">
-                    Dual-boot: {detail.dualBootPair}
-                  </span>
+                  <span>Dual-boot: {detail.dualBootPair}</span>
                 )}
               </div>
             </div>
@@ -346,26 +405,22 @@ export function DeviceSheet({
 
         <div className="modal-body">
           {batchTargets.length > 1 && (
-            <div
-              className="batch-switcher"
-              role="navigation"
-              aria-label="Active batch targets"
-            >
-              <span className="batch-switcher-label">Active batch:</span>
-              <div className="batch-pill-row">
+            <nav aria-label="Active batch targets">
+              <div className="batch-row">
+                <span className="section-label">Active batch:</span>
                 {batchTargets.map((target) => {
                   const isCurrent = target.id === card.id;
                   return (
                     <button
                       key={target.id}
                       type="button"
-                      className="batch-pill"
+                      className="filter-tab"
                       data-active={isCurrent}
                       aria-current={isCurrent ? "true" : undefined}
                       onClick={() => onSwitchNode(target.id)}
                     >
                       <span
-                        className="batch-dot"
+                        className="status-dot"
                         data-busy={target.evaristo.busy}
                         data-online={target.online}
                       />
@@ -377,19 +432,131 @@ export function DeviceSheet({
                   );
                 })}
               </div>
-            </div>
+            </nav>
+          )}
+
+          {activeTask && (
+            <section aria-label="Active task">
+              <div className="active-task" role="status" aria-live="polite">
+                <div className="section-head">
+                  <h3 className="section-label">
+                    {INTENT_META[activeTask.intent].label}
+                  </h3>
+                  <span
+                    className="state"
+                    data-tone={TASK_STATUS_META[activeTask.status].tone}
+                  >
+                    {TASK_STATUS_META[activeTask.status].label}
+                  </span>
+                </div>
+
+                <div>
+                  <div className="task-text">{activeTask.instruction}</div>
+                  {activeTask.summary && activeTask.summary.trim().length > 0 && (
+                    <div className="row-sub">{activeTask.summary}</div>
+                  )}
+                </div>
+
+                <div className="meta-row">
+                  <span className="mono">task #{activeTask.taskId}</span>
+                  <span>{TASK_LOCATION_LABELS[activeTask.location]}</span>
+                  {activeTask.targetDisplay !== null && (
+                    <span className="mono">
+                      Display #{activeTask.targetDisplay}
+                    </span>
+                  )}
+                  {activeTask.currentStep !== null && (
+                    <span className="mono">Step {activeTask.currentStep}</span>
+                  )}
+                  {card.evaristo.queuedCount > 0 && (
+                    <span className="mono">+{card.evaristo.queuedCount} queued</span>
+                  )}
+                </div>
+              </div>
+
+              {activeTask.status === "awaiting_consent" &&
+                activeTask.pendingConsent && (
+                  <ConsentBanner
+                    key={activeTask.pendingConsent.consentId}
+                    spokeId={card.id}
+                    spokeName={card.name}
+                    taskId={activeTask.taskId}
+                    consent={activeTask.pendingConsent}
+                    halted={halted}
+                    compact
+                    nowMs={nowMs}
+                    onResolve={onResolveConsent}
+                  />
+                )}
+
+              <div className="button-row">
+                {activeTask.status === "running" && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    aria-label={`Pause task #${activeTask.taskId} on ${card.name}`}
+                    onClick={() => onPauseTask(card.id, activeTask.taskId)}
+                  >
+                    Pause
+                  </button>
+                )}
+                {(activeTask.status === "paused" ||
+                  activeTask.status === "paused_by_user_takeover") && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={halted}
+                    aria-label={`Resume task #${activeTask.taskId} on ${card.name}`}
+                    onClick={() => onResumeTask(card.id, activeTask.taskId)}
+                  >
+                    Resume
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="danger-btn"
+                  aria-label={`Stop ${INTENT_META[activeTask.intent].label} on ${card.name}`}
+                  onClick={() => onCancelTask(card.id, activeTask.taskId)}
+                >
+                  Stop
+                </button>
+                {isSteerableStatus(activeTask.status) && (
+                  <form className="inline-form steer-form" onSubmit={handleSteerSubmit}>
+                    <input
+                      type="text"
+                      className="text-input"
+                      value={steerText}
+                      onChange={(event) => setSteerText(event.target.value)}
+                      placeholder="Correct the active task"
+                      aria-label={`Steer task #${activeTask.taskId} on ${card.name}`}
+                      disabled={halted}
+                    />
+                    <button
+                      type="submit"
+                      className="ghost-btn"
+                      disabled={halted || steerText.trim().length === 0}
+                    >
+                      Steer
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              {activeTask.recentSteps.length > 0 && (
+                <StepTimeline key={activeTask.taskId} task={activeTask} open />
+              )}
+            </section>
           )}
 
           {(detail.chipSummary ||
             detail.loadPct !== null ||
             detail.batteryPct !== null) && (
-            <section>
-              <h3 className="section-label">Hardware Telemetry</h3>
+            <section aria-label="Hardware telemetry">
               <div className="metric-strip">
-                <div className="metric-card">
+                <div>
                   <div className="metric-top">
-                    <span>CPU / Load</span>
-                    <span className="metric-val">
+                    <span>CPU load</span>
+                    <span className="mono">
                       {detail.loadPct !== null ? `${detail.loadPct}%` : "offline"}
                     </span>
                   </div>
@@ -399,66 +566,49 @@ export function DeviceSheet({
                       data-tone={
                         detail.loadPct !== null && detail.loadPct > 75
                           ? "warn"
-                          : "ok"
+                          : undefined
                       }
                       style={{ width: `${Math.min(100, detail.loadPct ?? 0)}%` }}
                     />
                   </div>
                 </div>
 
-                <div className="metric-card">
-                  <div className="metric-top">
-                    <span>
-                      {detail.batteryPct !== null ? "Battery" : "Platform"}
-                    </span>
-                    <span className="metric-val">
-                      {detail.batteryPct !== null
-                        ? `${detail.batteryPct}%`
-                        : classMeta.shortLabel}
-                    </span>
+                {detail.batteryPct !== null ? (
+                  <div>
+                    <div className="metric-top">
+                      <span>Battery</span>
+                      <span className="mono">{detail.batteryPct}%</span>
+                    </div>
+                    <div className="meter-track">
+                      <div
+                        className="meter-fill"
+                        style={{ width: `${Math.min(100, detail.batteryPct)}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="meter-track">
-                    <div
-                      className="meter-fill"
-                      style={{
-                        width: `${detail.batteryPct !== null ? detail.batteryPct : 100}%`,
-                      }}
-                    />
+                ) : (
+                  <div>
+                    <div className="field-label">Platform</div>
+                    <div className="row-title">{classMeta.shortLabel}</div>
                   </div>
-                </div>
+                )}
               </div>
               {detail.chipSummary && (
-                <div
-                  style={{
-                    marginTop: "8px",
-                    fontSize: "12px",
-                    color: "var(--text-muted)",
-                  }}
-                >
-                  {detail.chipSummary}
-                </div>
+                <div className="row-sub">{detail.chipSummary}</div>
               )}
             </section>
           )}
 
           {showComputerUse && (
-            <section
-              className="computer-use-section"
-              aria-label="Computer-use display and permissions"
-            >
-              <div className="node-section-head">
-                <h3 className="section-label" style={{ margin: 0 }}>
-                  Computer-Use Target &amp; Permissions
-                </h3>
+            <section aria-label="Computer-use display and permissions">
+              <div className="section-head">
+                <h3 className="section-label">Computer use</h3>
                 {detail.canRenderOverlay && (
                   <button
                     type="button"
-                    className="ghost-btn quick-task-btn"
+                    className="ghost-btn"
                     onClick={() =>
-                      onClearOverlays(
-                        card.id,
-                        selectedDisplay?.displayId ?? null,
-                      )
+                      onClearOverlays(card.id, selectedDisplay?.displayId ?? null)
                     }
                   >
                     {selectedDisplay
@@ -469,139 +619,65 @@ export function DeviceSheet({
               </div>
 
               {detail.displays.length === 0 ? (
-                <div className="triage-empty">
+                <div className="quiet-note">
                   No displays reported by this node yet.
                 </div>
               ) : (
                 <div
-                  className="display-grid"
+                  className="choice-list"
                   role="radiogroup"
                   aria-label="Target display"
                 >
-                  {detail.displays.map((display) => {
-                    const isSelected =
-                      selectedDisplay?.displayId === display.displayId;
-                    return (
-                      <button
-                        key={display.displayId}
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        className="display-card"
-                        data-selected={isSelected ? "true" : "false"}
-                        onClick={() => setSelectedDisplayId(display.displayId)}
-                      >
-                        <div className="display-card-top">
-                          <span className="display-card-title">
-                            Display #{display.displayId}
-                          </span>
-                          <div className="badge-cluster">
-                            <span className="badge" data-tone="info">
-                              {formatScaleFactor(display.scaleFactor)}
-                            </span>
-                            {display.isPrimary && (
-                              <span className="badge" data-tone="accent">
-                                Primary
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="display-card-name">{display.name}</div>
-                        <div className="display-card-meta">
-                          <span className="mono-tag">
+                  {detail.displays.map((display) => (
+                    <button
+                      key={display.displayId}
+                      type="button"
+                      role="radio"
+                      aria-checked={
+                        selectedDisplay?.displayId === display.displayId
+                      }
+                      className="choice"
+                      onClick={() => setSelectedDisplayId(display.displayId)}
+                    >
+                      <span className="radio-mark" />
+                      <DisplayFigure display={display} />
+                      <span className="choice-copy">
+                        <span className="row-title">
+                          Display #{display.displayId} · {display.name}
+                        </span>
+                        <span className="meta-row">
+                          <span className="mono">
                             {Math.round(display.bounds.width)}×
                             {Math.round(display.bounds.height)}
                           </span>
-                          <span className="mono-tag">
+                          <span className="mono">
                             {display.pixelWidth}×{display.pixelHeight} px
                           </span>
-                          <span className="mono-tag">
-                            ({Math.round(display.bounds.x)},
+                          <span className="mono">
+                            {formatScaleFactor(display.scaleFactor)}
+                          </span>
+                          <span className="mono">
+                            ({Math.round(display.bounds.x)},{" "}
                             {Math.round(display.bounds.y)})
                           </span>
                           {display.refreshHz !== null && (
-                            <span className="mono-tag">
+                            <span className="mono">
                               {Math.round(display.refreshHz)} Hz
                             </span>
                           )}
-                        </div>
-                      </button>
-                    );
-                  })}
+                        </span>
+                      </span>
+                      {display.isPrimary && (
+                        <span className="choice-aside">Primary</span>
+                      )}
+                    </button>
+                  ))}
                 </div>
               )}
 
-              <div
-                className="permission-strip"
-                aria-label="OS permission posture"
-              >
-                <PermissionPill
-                  label="Screen Recording"
-                  state={detail.permissions.screenRecording}
-                />
-                <PermissionPill
-                  label="Accessibility"
-                  state={detail.permissions.accessibility}
-                />
-                <PermissionPill
-                  label="Post Input"
-                  state={detail.permissions.postInput}
-                />
-                <PermissionPill
-                  label="Listen Input"
-                  state={detail.permissions.listenInput}
-                />
-                {detail.permissions.portalRemoteDesktop !== "not_applicable" && (
-                  <PermissionPill
-                    label="Portal"
-                    state={detail.permissions.portalRemoteDesktop}
-                  />
-                )}
-                {detail.permissions.elevatedUipiRestricted && (
-                  <span className="badge" data-tone="warn">
-                    UIPI Restricted
-                  </span>
-                )}
-                {detail.permissions.secureEventInputActive && (
-                  <span className="badge" data-tone="warn">
-                    Secure Input Active
-                  </span>
-                )}
-              </div>
-
-              <div className="capability-posture-row">
-                <span
-                  className="badge"
-                  data-tone={detail.canCaptureScreen ? "ok" : "muted"}
-                >
-                  Capture: {detail.canCaptureScreen ? "ready" : "off"}
-                </span>
-                <span
-                  className="badge"
-                  data-tone={detail.canInjectInput ? "ok" : "muted"}
-                >
-                  Input: {detail.canInjectInput ? "ready" : "off"}
-                </span>
-                <span
-                  className="badge"
-                  data-tone={detail.canRenderOverlay ? "ok" : "muted"}
-                >
-                  Overlay: {detail.canRenderOverlay ? "ready" : "off"}
-                </span>
-                {detail.keyboardLayout && (
-                  <span className="mono-tag">
-                    Layout: {detail.keyboardLayout}
-                  </span>
-                )}
-                {detail.sessionBootId && (
-                  <span className="mono-tag">
-                    boot {shortSessionBootId(detail.sessionBootId)}
-                  </span>
-                )}
-              </div>
-
               <form
-                className="desktop-start-form"
+                className="inline-form"
+                data-stack="true"
                 onSubmit={handleDesktopSubmit}
                 aria-label="Start explicit desktop task"
               >
@@ -609,13 +685,11 @@ export function DeviceSheet({
                   type="text"
                   className="text-input"
                   value={desktopInstruction}
-                  onChange={(event) =>
-                    setDesktopInstruction(event.target.value)
-                  }
+                  onChange={(event) => setDesktopInstruction(event.target.value)}
                   placeholder={
                     selectedDisplay
-                      ? `Desktop instruction for Display #${selectedDisplay.displayId}...`
-                      : "Select a display to run a desktop task..."
+                      ? `Instruction for Display #${selectedDisplay.displayId}`
+                      : "Select a display first"
                   }
                   aria-label="Desktop task instruction"
                   disabled={desktopDisabledReason !== null}
@@ -639,46 +713,100 @@ export function DeviceSheet({
               ) : (
                 selectedDisplay &&
                 detail.sessionBootId && (
-                  <div className="desktop-target-preview">
+                  <div className="quiet-note mono">
                     Explicit target: {card.id} · Display #
                     {selectedDisplay.displayId} · boot{" "}
                     {shortSessionBootId(detail.sessionBootId)}
                   </div>
                 )
               )}
+
+              <div className="fact-grid" aria-label="OS permission posture">
+                <PermissionFact
+                  label="Screen Recording"
+                  state={detail.permissions.screenRecording}
+                />
+                <StateFact
+                  label="Capture"
+                  tone={detail.canCaptureScreen ? "ok" : "muted"}
+                >
+                  {detail.canCaptureScreen ? "ready" : "off"}
+                </StateFact>
+                <PermissionFact
+                  label="Accessibility"
+                  state={detail.permissions.accessibility}
+                />
+                <StateFact
+                  label="Input"
+                  tone={detail.canInjectInput ? "ok" : "muted"}
+                >
+                  {detail.canInjectInput ? "ready" : "off"}
+                </StateFact>
+                <PermissionFact
+                  label="Post Input"
+                  state={detail.permissions.postInput}
+                />
+                <StateFact
+                  label="Overlay"
+                  tone={detail.canRenderOverlay ? "ok" : "muted"}
+                >
+                  {detail.canRenderOverlay ? "ready" : "off"}
+                </StateFact>
+                <PermissionFact
+                  label="Listen Input"
+                  state={detail.permissions.listenInput}
+                />
+                {detail.permissions.portalRemoteDesktop !== "not_applicable" && (
+                  <PermissionFact
+                    label="Portal"
+                    state={detail.permissions.portalRemoteDesktop}
+                  />
+                )}
+                {detail.keyboardLayout && (
+                  <div className="fact">
+                    <span>Keyboard layout</span>
+                    <span className="mono">{detail.keyboardLayout}</span>
+                  </div>
+                )}
+                {detail.sessionBootId && (
+                  <div className="fact">
+                    <span>Boot session</span>
+                    <span className="mono">
+                      {shortSessionBootId(detail.sessionBootId)}
+                    </span>
+                  </div>
+                )}
+                {detail.permissions.elevatedUipiRestricted && (
+                  <span className="state" data-tone="warn">
+                    UIPI Restricted
+                  </span>
+                )}
+                {detail.permissions.secureEventInputActive && (
+                  <span className="state" data-tone="warn">
+                    Secure Input Active
+                  </span>
+                )}
+              </div>
             </section>
           )}
 
-          <section className="evaristo-node-section" aria-label="Node Evaristo">
-            <div className="node-section-head">
-              <h3 className="section-label" style={{ margin: 0 }}>
-                Node Evaristo
-              </h3>
-              <span
-                className="badge"
-                data-tone={
-                  activeTask
-                    ? TASK_STATUS_META[activeTask.status].tone
-                    : "muted"
-                }
-              >
-                {activeTask
-                  ? `${TASK_STATUS_META[activeTask.status].label}${
-                      card.evaristo.queuedCount > 0
-                        ? ` +${card.evaristo.queuedCount} queued`
-                        : ""
-                    }`
-                  : "Idle"}
-              </span>
+          <section aria-label="Node Evaristo">
+            <div className="section-head">
+              <h3 className="section-label">Evaristo</h3>
+              {!activeTask && (
+                <span className="state" data-tone="muted">
+                  Idle
+                </span>
+              )}
             </div>
 
-            <form className="node-prompt-form" onSubmit={handlePromptSubmit}>
+            <form className="inline-form" onSubmit={handlePromptSubmit}>
               <input
                 type="text"
                 className="text-input"
                 value={promptText}
                 onChange={(event) => setPromptText(event.target.value)}
-                placeholder={`Direct task to ${card.name}...`}
+                placeholder={`Direct task to ${card.name}`}
                 aria-label={`Direct task to ${card.name}`}
                 disabled={halted}
               />
@@ -692,7 +820,7 @@ export function DeviceSheet({
             </form>
 
             <div
-              className="quick-task-row"
+              className="button-row"
               role="group"
               aria-label={`Quick tasks for ${card.name}`}
             >
@@ -700,7 +828,7 @@ export function DeviceSheet({
                 <button
                   key={item.intent}
                   type="button"
-                  className="ghost-btn quick-task-btn"
+                  className="ghost-btn"
                   disabled={halted}
                   aria-label={`${item.label} on ${card.name}`}
                   onClick={() => onDispatchTask(card.id, item.intent, null)}
@@ -710,276 +838,80 @@ export function DeviceSheet({
               ))}
             </div>
 
-            {activeTask && (
-              <div
-                className="active-task-banner"
-                data-status={activeTask.status}
-                role="status"
-                aria-live="polite"
-              >
-                <div className="active-task-head">
-                  <div className="badge-cluster">
-                    <span
-                      className="badge"
-                      data-tone={TASK_STATUS_META[activeTask.status].tone}
-                    >
-                      {TASK_STATUS_META[activeTask.status].label}
-                    </span>
-                    <span
-                      className="badge"
-                      data-tone={INTENT_META[activeTask.intent].tone}
-                    >
-                      {INTENT_META[activeTask.intent].label}
-                    </span>
-                    <span className="mono-tag">
-                      {TASK_LOCATION_LABELS[activeTask.location]}
-                    </span>
-                    {activeTask.targetDisplay !== null && (
-                      <span className="mono-tag">
-                        Display #{activeTask.targetDisplay}
-                      </span>
-                    )}
-                    {activeTask.currentStep !== null && (
-                      <span className="mono-tag">
-                        Step {activeTask.currentStep}
-                      </span>
-                    )}
-                    {card.evaristo.queuedCount > 0 && (
-                      <span className="mono-tag">
-                        +{card.evaristo.queuedCount} queued
-                      </span>
-                    )}
-                  </div>
-                  <div className="task-control-row">
-                    {activeTask.status === "running" && (
-                      <button
-                        type="button"
-                        className="ghost-btn quick-cancel-btn"
-                        aria-label={`Pause task #${activeTask.taskId} on ${card.name}`}
-                        onClick={() => onPauseTask(card.id, activeTask.taskId)}
-                      >
-                        Pause
-                      </button>
-                    )}
-                    {(activeTask.status === "paused" ||
-                      activeTask.status === "paused_by_user_takeover") && (
-                      <button
-                        type="button"
-                        className="primary-btn quick-cancel-btn"
-                        disabled={halted}
-                        aria-label={`Resume task #${activeTask.taskId} on ${card.name}`}
-                        onClick={() => onResumeTask(card.id, activeTask.taskId)}
-                      >
-                        Resume
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="danger-btn quick-cancel-btn"
-                      aria-label={`Stop ${INTENT_META[activeTask.intent].label} on ${card.name}`}
-                      onClick={() => onCancelTask(card.id, activeTask.taskId)}
-                    >
-                      Stop
-                    </button>
-                  </div>
-                </div>
-                <div className="active-task-text">{activeTask.instruction}</div>
-                {activeTask.summary && activeTask.summary.trim().length > 0 && (
-                  <div className="task-row-summary">{activeTask.summary}</div>
-                )}
-
-                {isSteerableStatus(activeTask.status) && (
-                  <form className="steer-form" onSubmit={handleSteerSubmit}>
-                    <input
-                      type="text"
-                      className="text-input"
-                      value={steerText}
-                      onChange={(event) => setSteerText(event.target.value)}
-                      placeholder="Send live correction to active task..."
-                      aria-label={`Steer task #${activeTask.taskId} on ${card.name}`}
-                      disabled={halted}
-                    />
-                    <button
-                      type="submit"
-                      className="ghost-btn quick-task-btn"
-                      disabled={halted || steerText.trim().length === 0}
-                    >
-                      Steer
-                    </button>
-                  </form>
-                )}
-
-                {activeTask.status === "awaiting_consent" &&
-                  activeTask.pendingConsent && (
-                    <ConsentBanner
-                      key={activeTask.pendingConsent.consentId}
-                      spokeId={card.id}
-                      spokeName={card.name}
-                      taskId={activeTask.taskId}
-                      consent={activeTask.pendingConsent}
-                      halted={halted}
-                      compact
-                      nowMs={nowMs}
-                      onResolve={onResolveConsent}
-                    />
-                  )}
-              </div>
-            )}
-
-            {timelineTask && timelineTask.recentSteps.length > 0 && (
-              <div
-                className="step-timeline"
-                aria-label={`Step timeline for task #${timelineTask.taskId}`}
-              >
-                <div className="node-verdict-label">
-                  Step Timeline (task #{timelineTask.taskId} ·{" "}
-                  {timelineTask.recentSteps.length}{" "}
-                  {timelineTask.recentSteps.length === 1 ? "step" : "steps"})
-                </div>
-                <div className="step-timeline-list">
-                  {timelineTask.recentSteps.map((step) => (
-                    <div
-                      className="step-row"
-                      key={`${timelineTask.taskId}-${step.stepIdx}`}
-                    >
-                      <div className="step-row-head">
-                        <span className="step-idx mono-tag">
-                          Step #{step.stepIdx}
-                        </span>
-                        <div className="badge-cluster">
-                          <span
-                            className="badge"
-                            data-tone={step.verified ? "ok" : "warn"}
-                          >
-                            {step.verified ? "Verified" : "Unverified"}
-                          </span>
-                          {step.postFrameSha256Hex && (
-                            <span className="mono-tag">
-                              sha {step.postFrameSha256Hex.slice(0, 8)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="step-summary">{step.actionSummary}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {lastVerdict && (
-              <div
-                className="node-verdict-box"
-                aria-label={`Last screen triage for ${card.name}`}
-              >
-                <div className="node-verdict-label">Last Screen Triage</div>
-                <div className="badge-cluster">
-                  {lastVerdict.blockedByPrivacy ? (
-                    <span className="badge" data-tone="warn">
-                      Blocked by privacy boundary
-                    </span>
-                  ) : (
-                    <>
-                      <span
-                        className="badge"
-                        data-tone={
-                          SCREEN_ACTION_META[lastVerdict.recommendedAction].tone
-                        }
-                      >
-                        {
-                          SCREEN_ACTION_META[lastVerdict.recommendedAction]
-                            .label
-                        }
-                      </span>
-                      <span className="mono-tag">
-                        {Math.round(lastVerdict.actionableProb * 100)}%
-                        actionable
-                      </span>
-                      <span className="mono-tag">
-                        {lastVerdict.urgencyScore.toFixed(1)} / 4.0
-                      </span>
-                      <span className="mono-tag">
-                        {lastVerdict.latencyMs} ms
-                      </span>
-                    </>
-                  )}
-                  {lastVerdict.appName.trim().length > 0 && (
-                    <span className="mono-tag">{lastVerdict.appName}</span>
-                  )}
-                </div>
-                {lastVerdict.summaryLabel.trim().length > 0 && (
-                  <div className="triage-summary">
-                    {lastVerdict.summaryLabel}
-                  </div>
-                )}
+              <div aria-label={`Last screen triage for ${card.name}`}>
+                <div className="field-label">Last screen triage</div>
+                <ScreenVerdict verdict={lastVerdict} />
               </div>
             )}
 
-            <div className="recent-tasks-block">
-              <div className="node-verdict-label">Recent Node Tasks</div>
-              {detail.recentTasks.length === 0 ? (
-                <div className="triage-empty">No recent node tasks yet.</div>
+            <div>
+              <div className="field-label">Recent tasks</div>
+              {recentTasks.length === 0 ? (
+                <div className="quiet-note">No recent node tasks yet.</div>
               ) : (
-                <div className="recent-tasks-list">
-                  {detail.recentTasks.map((task) => {
+                <div className="recent-tasks">
+                  {recentTasks.map((task) => {
                     const statusMeta = TASK_STATUS_META[task.status];
-                    const intentMeta = INTENT_META[task.intent];
-                    const hasSteps = task.recentSteps.length > 0;
-                    const isInspected = timelineTask?.taskId === task.taskId;
+                    const stepCount = task.recentSteps.length;
                     return (
-                      <div
-                        className="task-row"
-                        key={task.taskId}
-                        data-selected={isInspected && hasSteps ? "true" : undefined}
-                      >
-                        <div className="task-row-head">
-                          <div className="badge-cluster">
-                            <span className="badge" data-tone={intentMeta.tone}>
-                              {intentMeta.shortLabel}
-                            </span>
-                            <span className="badge" data-tone={statusMeta.tone}>
-                              {statusMeta.label}
-                            </span>
-                            <span className="mono-tag">
-                              {TASK_LOCATION_LABELS[task.location]}
-                            </span>
-                            {hasSteps && (
-                              <button
-                                type="button"
-                                className="mono-tag task-steps-btn"
-                                onClick={() => setInspectedTaskId(task.taskId)}
-                              >
-                                {task.recentSteps.length}{" "}
-                                {task.recentSteps.length === 1
-                                  ? "step"
-                                  : "steps"}
-                              </button>
-                            )}
-                          </div>
+                      <div className="line-item" key={task.taskId}>
+                        <div className="line-item-top">
+                          <span className="line-item-title">
+                            {task.instruction}
+                          </span>
+                          <span className="state" data-tone={statusMeta.tone}>
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                        {task.summary && task.summary.trim().length > 0 && (
+                          <div className="row-sub">{task.summary}</div>
+                        )}
+                        <div className="meta-row">
+                          <span>{INTENT_META[task.intent].label}</span>
+                          <span>{TASK_LOCATION_LABELS[task.location]}</span>
                           {task.latencyMs !== null && (
-                            <span className="latency-pill">
-                              {task.latencyMs} ms
-                            </span>
+                            <span className="mono">{task.latencyMs} ms</span>
+                          )}
+                          {stepCount > 0 && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              aria-pressed={inspectedTask?.taskId === task.taskId}
+                              onClick={() => setInspectedTaskId(task.taskId)}
+                            >
+                              {stepCount} {stepCount === 1 ? "step" : "steps"}
+                            </button>
                           )}
                         </div>
-                        <div className="task-row-text">{task.instruction}</div>
-                        {task.summary && task.summary.trim().length > 0 && (
-                          <div className="task-row-summary">{task.summary}</div>
-                        )}
                       </div>
                     );
                   })}
                 </div>
               )}
             </div>
+
+            {inspectedTask && inspectedTask.recentSteps.length > 0 && (
+              <StepTimeline
+                key={inspectedTask.taskId}
+                task={inspectedTask}
+                open={inspectedTaskId === inspectedTask.taskId}
+              />
+            )}
           </section>
 
           <section>
             <h3 className="section-label">Capabilities</h3>
-            <div className="capability-grid">
+            <div>
               {detail.capabilities.map((capability) => {
                 const meta = CAPABILITY_META[capability];
                 const support = CAPABILITY_SUPPORT[capability];
+                const copy = (
+                  <>
+                    <span className="row-title">{meta.label}</span>
+                    <span className="row-sub">{meta.description}</span>
+                  </>
+                );
                 if (capability === "deskflow_input") {
                   const inputBlocked =
                     detail.permissions.postInput === "denied" ||
@@ -991,12 +923,9 @@ export function DeviceSheet({
                       data-disabled={detail.canInjectInput ? "false" : "true"}
                       aria-disabled={!detail.canInjectInput}
                     >
-                      <div>
-                        <div className="capability-title">{meta.label}</div>
-                        <div className="capability-desc">{meta.description}</div>
-                      </div>
+                      {copy}
                       <span
-                        className="badge"
+                        className="state"
                         data-tone={
                           detail.canInjectInput
                             ? "ok"
@@ -1022,40 +951,31 @@ export function DeviceSheet({
                       data-disabled="true"
                       aria-disabled="true"
                     >
-                      <div>
-                        <div className="capability-title">{meta.label}</div>
-                        <div className="capability-desc">{meta.description}</div>
-                      </div>
-                      <span className="badge" data-tone="muted">
-                        Phase 2
-                      </span>
+                      {copy}
+                      <span className="quiet-note">Phase 2</span>
                     </div>
                   );
                 }
-                const isHaltedTriage = support === "screen_triage" && halted;
                 return (
                   <button
                     key={capability}
                     type="button"
                     className="capability-row"
-                    disabled={isHaltedTriage}
+                    disabled={support === "screen_triage" && halted}
                     onClick={() => onTriggerCapability(card.id, capability)}
                   >
-                    <div>
-                      <div className="capability-title">{meta.label}</div>
-                      <div className="capability-desc">{meta.description}</div>
-                    </div>
-                    <div className="badge-cluster">
+                    {copy}
+                    <span className="capability-action">
                       {capability === "screen_share" && (
                         <span
-                          className="badge"
+                          className="state"
                           data-tone={detail.canCaptureScreen ? "ok" : "muted"}
                         >
                           {detail.canCaptureScreen ? "Live capture" : "Triage"}
                         </span>
                       )}
                       <IconChevronRight />
-                    </div>
+                    </span>
                   </button>
                 );
               })}
@@ -1063,77 +983,48 @@ export function DeviceSheet({
           </section>
 
           <section>
-            <h3 className="section-label">
-              1Password Secrets Health (Non-Secret)
-            </h3>
+            <h3 className="section-label">1Password secrets</h3>
             {detail.secretHealth.length === 0 ? (
-              <div className="kv-list">
-                <div className="kv-row">
-                  <span className="kv-key">
-                    No op:// bindings registered for this spoke.
-                  </span>
-                </div>
+              <div className="quiet-note">
+                No op:// bindings registered for this spoke.
               </div>
             ) : (
-              <div className="secret-list">
-                {detail.secretHealth.map((binding) => (
-                  <div className="secret-row" key={binding.refUri}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "8px",
-                        minWidth: 0,
-                      }}
-                    >
-                      <IconKey />
-                      <span className="secret-uri">{binding.refUri}</span>
-                    </div>
-                    <div className="badge-cluster">
-                      <span
-                        className="badge"
-                        data-tone={binding.healthy ? "ok" : "bad"}
-                      >
-                        {binding.healthy ? "healthy" : "degraded"}
-                      </span>
-                      {binding.rateLimitRemaining !== null && (
-                        <span className="mono-tag">
-                          {binding.rateLimitRemaining} rem
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <SecretBindings bindings={detail.secretHealth} />
             )}
           </section>
 
           <section>
-            <h3 className="section-label">Smart Route Selector</h3>
-            <div
-              className="route-grid"
-              role="radiogroup"
-              aria-label="Route policy"
-            >
-              {ROUTE_OPTIONS.map((option) => {
-                const active = currentRouteKey === option.id;
-                return (
+            <h3 className="section-label">Route</h3>
+            <div className="encoder-row">
+              <Encoder
+                positions={ROUTE_OPTIONS.length}
+                index={ROUTE_OPTIONS.findIndex(
+                  (option) => option.id === currentRouteKey,
+                )}
+              />
+              <div
+                className="choice-list"
+                role="radiogroup"
+                aria-label="Route policy"
+              >
+                {ROUTE_OPTIONS.map((option) => (
                   <button
                     key={option.id}
                     type="button"
                     role="radio"
-                    aria-checked={active}
-                    className="route-option"
-                    data-active={active}
+                    aria-checked={currentRouteKey === option.id}
+                    className="choice"
                     onClick={() => onSetRoute(card.id, option.policy)}
                   >
-                    <span className="route-option-title">{option.label}</span>
-                    <span className="route-option-sub">
-                      {option.description}
+                    <span className="radio-mark" />
+                    <span className="choice-copy">
+                      <span className="row-title">{option.label}</span>
+                      <br />
+                      <span className="row-sub">{option.description}</span>
                     </span>
                   </button>
-                );
-              })}
+                ))}
+              </div>
             </div>
           </section>
         </div>
@@ -1143,7 +1034,7 @@ export function DeviceSheet({
             <IconShield />
             <span>{detail.securityFooter}</span>
           </span>
-          <span className="mono-tag">
+          <span className="mono">
             {card.latencyMs !== null
               ? `${card.latencyMs} ms RTT`
               : card.online

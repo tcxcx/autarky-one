@@ -29,33 +29,33 @@ export const THEME_META: Record<
 > = {
   tokyo_night: {
     label: "Tokyo Night",
-    description: "Default cool indigo dark",
-    swatches: ["#1a1b26", "#24283b", "#7aa2f7"],
+    description: "Cool indigo dark",
+    swatches: ["#1a1b26", "#1f2030", "#ff6600"],
   },
   catppuccin: {
     label: "Catppuccin",
     description: "Soft Mocha slate",
-    swatches: ["#1e1e2e", "#313244", "#89b4fa"],
+    swatches: ["#1e1e2e", "#242436", "#ff6600"],
   },
   everforest: {
     label: "Everforest",
     description: "Warm mossy forest dark",
-    swatches: ["#2d353b", "#3c484e", "#a7c080"],
+    swatches: ["#2d353b", "#333c42", "#ff6600"],
   },
   gruvbox: {
     label: "Gruvbox",
-    description: "Retro amber charcoal",
-    swatches: ["#282828", "#3c3836", "#fe8019"],
+    description: "Retro warm charcoal",
+    swatches: ["#282828", "#2f2d2c", "#ff6600"],
   },
   matte_black: {
     label: "Matte Black",
-    description: "High-contrast monochrome",
-    swatches: ["#0c0c0d", "#1c1c1f", "#e8e8ec"],
+    description: "Carbon hardware",
+    swatches: ["#0f0e12", "#17161b", "#ff6600"],
   },
   light: {
     label: "Light",
-    description: "Tactile daylight surface",
-    swatches: ["#f2f2f5", "#ffffff", "#1d64e8"],
+    description: "Mist catalog",
+    swatches: ["#f6f8f7", "#ffffff", "#ff6600"],
   },
 };
 
@@ -362,20 +362,6 @@ export function routePolicyShortLabel(policy: RoutePolicy): string {
     return policy.prefer === "local_first" ? "Auto: Local" : "Auto: CF One";
   }
   return policy.mode === "cloudflare_one_only" ? "CF One only" : "Local only";
-}
-
-export function transportTone(transport: string, online: boolean): "ok" | "info" | "warn" | "muted" {
-  if (!online) {
-    return "muted";
-  }
-  const normalized = transport.toLowerCase();
-  if (normalized.includes("cloudflare")) {
-    return "info";
-  }
-  if (normalized.includes("serial") || normalized.includes("bridge") || normalized.includes("ble")) {
-    return "warn";
-  }
-  return "ok";
 }
 
 export const PERMISSION_STATE_META: Record<
