@@ -47,12 +47,12 @@ interface DeviceSheetProps {
     intent: FleetIntent,
     instruction: string | null,
   ) => void;
-  onSubmitNodePrompt: (spokeId: string, text: string) => void;
+  onSubmitNodePrompt: (spokeId: string, text: string) => boolean;
   onCancelTask: (spokeId: string, taskId: TaskId) => void;
-  onStartDesktopTask: (target: DesktopTarget, instruction: string) => void;
+  onStartDesktopTask: (target: DesktopTarget, instruction: string) => boolean;
   onPauseTask: (spokeId: string, taskId: TaskId) => void;
   onResumeTask: (spokeId: string, taskId: TaskId) => void;
-  onSteerTask: (spokeId: string, taskId: TaskId, correction: string) => void;
+  onSteerTask: (spokeId: string, taskId: TaskId, correction: string) => boolean;
   onResolveConsent: (
     spokeId: string,
     taskId: TaskId,
@@ -317,8 +317,9 @@ export function DeviceSheet({
     if (halted || trimmed.length === 0) {
       return;
     }
-    onSubmitNodePrompt(card.id, trimmed);
-    setPromptText("");
+    if (onSubmitNodePrompt(card.id, trimmed)) {
+      setPromptText("");
+    }
   };
 
   const handleDesktopSubmit = (event: React.FormEvent<HTMLFormElement>) => {
@@ -332,7 +333,7 @@ export function DeviceSheet({
     ) {
       return;
     }
-    onStartDesktopTask(
+    const accepted = onStartDesktopTask(
       {
         spokeId: card.id,
         displayId: selectedDisplay.displayId,
@@ -340,7 +341,9 @@ export function DeviceSheet({
       },
       trimmed,
     );
-    setDesktopInstruction("");
+    if (accepted) {
+      setDesktopInstruction("");
+    }
   };
 
   const handleSteerSubmit = (event: React.FormEvent<HTMLFormElement>) => {
@@ -349,8 +352,9 @@ export function DeviceSheet({
     if (halted || !activeTask || trimmed.length === 0) {
       return;
     }
-    onSteerTask(card.id, activeTask.taskId, trimmed);
-    setSteerText("");
+    if (onSteerTask(card.id, activeTask.taskId, trimmed)) {
+      setSteerText("");
+    }
   };
 
   return (

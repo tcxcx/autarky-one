@@ -13,6 +13,17 @@ import type {
   TaskExecutionLocation,
   ThemePreset,
 } from "../generated";
+import type { ConnectionMode } from "./brainClient";
+
+export const CONNECTION_META: Record<
+  ConnectionMode,
+  { label: string; tone: "ok" | "warn" | "bad" | "muted" }
+> = {
+  live: { label: "Live WS", tone: "ok" },
+  connecting: { label: "Connecting", tone: "muted" },
+  reconnecting: { label: "Reconnecting", tone: "bad" },
+  preview: { label: "Preview", tone: "warn" },
+};
 
 export const THEME_ORDER: readonly ThemePreset[] = [
   "tokyo_night",

@@ -1,6 +1,6 @@
 import type { SecretPlaneStatus, ThemePreset } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
-import { THEME_META, THEME_ORDER } from "../lib/catalog";
+import { CONNECTION_META, THEME_META, THEME_ORDER } from "../lib/catalog";
 import { Encoder } from "./Encoder";
 import { IconClose, IconShield } from "./Icons";
 import { SecretBindings } from "./SecretBindings";
@@ -122,8 +122,8 @@ export function SettingsDrawer({
               </div>
               <div className="kv-row">
                 <span>Viewer link</span>
-                <span className="state" data-tone={mode === "live" ? "ok" : "warn"}>
-                  {mode === "live" ? "Live WS" : "Preview"}
+                <span className="state" data-tone={CONNECTION_META[mode].tone}>
+                  {CONNECTION_META[mode].label}
                 </span>
               </div>
               <div className="kv-row">

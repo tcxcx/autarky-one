@@ -10,6 +10,7 @@ import { DeviceCard } from "../components/DeviceCard";
 import { DeviceSheet, resolveSelectedDisplayAfterHotplug } from "../components/DeviceSheet";
 import { SettingsDrawer } from "../components/SettingsDrawer";
 import { TopBar } from "../components/TopBar";
+import type { ConnectionMode } from "./brainClient";
 import { THEME_ORDER } from "./catalog";
 import { PREVIEW_DETAILS, PREVIEW_SNAPSHOT } from "./previewData";
 
@@ -71,6 +72,7 @@ function makeDesktopTask(
 }
 
 const noop = () => {};
+const accept = () => true;
 
 function renderSheet(detail: DeviceDetailView, halted = false): string {
   return renderToStaticMarkup(
@@ -84,12 +86,12 @@ function renderSheet(detail: DeviceDetailView, halted = false): string {
       onSetRoute={noop}
       onTriggerCapability={noop}
       onDispatchTask={noop}
-      onSubmitNodePrompt={noop}
+      onSubmitNodePrompt={accept}
       onCancelTask={noop}
-      onStartDesktopTask={noop}
+      onStartDesktopTask={accept}
       onPauseTask={noop}
       onResumeTask={noop}
-      onSteerTask={noop}
+      onSteerTask={accept}
       onResolveConsent={noop}
       onClearOverlays={noop}
     />,
@@ -370,12 +372,16 @@ describe("DeviceCard SSR", () => {
 });
 
 describe("TopBar SSR", () => {
-  const renderTopBar = (halted: boolean, listening: boolean): string =>
+  const renderTopBar = (
+    halted: boolean,
+    listening: boolean,
+    mode: ConnectionMode = "live",
+  ): string =>
     renderToStaticMarkup(
       <TopBar
         fleetId="lab-fleet"
         library={PREVIEW_SNAPSHOT.library}
-        mode="live"
+        mode={mode}
         viewMode="grid"
         onViewModeChange={noop}
         listening={listening}
@@ -385,7 +391,7 @@ describe("TopBar SSR", () => {
         onOpenAddDevice={noop}
         onToggleMic={noop}
         onToggleKillSwitch={noop}
-        onBroadcast={noop}
+        onBroadcast={accept}
       />,
     );
 
@@ -398,6 +404,14 @@ describe("TopBar SSR", () => {
     expect(html).toContain("Listening (EN / ES)");
     expect(html).toContain('aria-label="Trigger kill-switch"');
     expect(html).not.toContain("Global kill-switch active");
+  });
+
+  test("warns that commands are not sent while the Brain connection is lost", () => {
+    const html = renderTopBar(false, false, "reconnecting");
+    expect(html).toContain("Connection to the Brain lost");
+    expect(html).toContain("Reconnecting");
+    expect(html).not.toContain("Live WS");
+    expect(renderTopBar(false, false)).not.toContain("Connection to the Brain lost");
   });
 
   test("announces the halt with epoch and source, and offers a reset", () => {

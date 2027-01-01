@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { DeviceCardView, KillSwitchState } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
-import { HALT_SOURCE_LABELS } from "../lib/catalog";
+import { CONNECTION_META, HALT_SOURCE_LABELS } from "../lib/catalog";
 import { detectMentionedNodes } from "../lib/nodePreview";
 import {
   IconGrid,
@@ -12,15 +12,6 @@ import {
 } from "./Icons";
 
 export type ViewMode = "grid" | "list";
-
-const CONNECTION_META: Record<
-  ConnectionMode,
-  { label: string; tone: "ok" | "warn" | "muted" }
-> = {
-  live: { label: "Live WS", tone: "ok" },
-  connecting: { label: "Connecting", tone: "muted" },
-  preview: { label: "Preview", tone: "warn" },
-};
 
 interface TopBarProps {
   fleetId: string;
@@ -35,7 +26,7 @@ interface TopBarProps {
   onOpenAddDevice: () => void;
   onToggleMic: () => void;
   onToggleKillSwitch: () => void;
-  onBroadcast: (text: string) => void;
+  onBroadcast: (text: string) => boolean;
 }
 
 export function TopBar({
@@ -73,12 +64,21 @@ export function TopBar({
     if (!trimmed) {
       return;
     }
-    onBroadcast(trimmed);
-    setBroadcastText("");
+    if (onBroadcast(trimmed)) {
+      setBroadcastText("");
+    }
   };
 
   return (
     <div className="top-chrome">
+      {mode === "reconnecting" && (
+        <div className="connection-banner" data-banner="connection" role="alert">
+          <strong>Connection to the Brain lost</strong>
+          <span>
+            Commands, including Halt, are not being sent. What you see may be out of date.
+          </span>
+        </div>
+      )}
       {killSwitch.halted && (
         <div className="emergency-banner" role="alert">
           <div className="emergency-banner-copy">
