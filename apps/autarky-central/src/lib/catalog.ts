@@ -279,6 +279,7 @@ export const INTENT_META: Record<
   status_summary: { label: "Status", shortLabel: "Status", tone: "ok" },
   halt_automation: { label: "Halt", shortLabel: "Halt", tone: "bad" },
   screen_triage: { label: "Screen Triage", shortLabel: "Triage", tone: "warn" },
+  desktop_control: { label: "Desktop Control", shortLabel: "Desktop", tone: "accent" },
 };
 
 export const TASK_STATUS_META: Record<
@@ -287,6 +288,9 @@ export const TASK_STATUS_META: Record<
 > = {
   queued: { label: "Queued", tone: "info" },
   running: { label: "Running", tone: "accent" },
+  paused: { label: "Paused", tone: "warn" },
+  paused_by_user_takeover: { label: "Takeover", tone: "warn" },
+  awaiting_consent: { label: "Consent", tone: "warn" },
   succeeded: { label: "Succeeded", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   cancelled: { label: "Cancelled", tone: "muted" },

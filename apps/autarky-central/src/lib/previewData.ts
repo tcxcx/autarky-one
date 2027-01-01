@@ -318,6 +318,18 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
     },
   ],
   securityBadge: "Secured by Cloudflare One Zero Trust & Ed25519",
+  redactionRules: ["1password", "keychain access", "com.apple.passwords"],
+  retentionPolicySummary: "Ephemeral in-RAM frames; scrubbed checkpoints only",
+};
+
+const EMPTY_PERMISSIONS = {
+  screenRecording: "unknown" as const,
+  accessibility: "unknown" as const,
+  postInput: "unknown" as const,
+  listenInput: "unknown" as const,
+  portalRemoteDesktop: "unknown" as const,
+  elevatedUipiRestricted: false,
+  secureEventInputActive: false,
 };
 
 export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
@@ -332,6 +344,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: null,
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
   "studio-mac": {
     card: PREVIEW_SNAPSHOT.library[1],
@@ -355,6 +374,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: null,
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
   "workstation-win": {
     card: PREVIEW_SNAPSHOT.library[2],
@@ -378,6 +404,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: "Workstation Linux (Omarchy)",
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
   "workstation-linux": {
     card: PREVIEW_SNAPSHOT.library[3],
@@ -396,6 +429,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: "Workstation Win (Windows)",
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
   "rpi-lab-01": {
     card: PREVIEW_SNAPSHOT.library[4],
@@ -414,6 +454,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: null,
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
   "arduino-lab": {
     card: PREVIEW_SNAPSHOT.library[5],
@@ -432,6 +479,13 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     dualBootPair: null,
     recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   },
 };
 
@@ -463,5 +517,12 @@ export function buildFallbackDetail(
     dualBootPair: null,
     recentTasks: [],
     securityFooter: "Secured by Cloudflare One Zero Trust & Ed25519",
+    sessionBootId: null,
+    displays: [],
+    permissions: EMPTY_PERMISSIONS,
+    canCaptureScreen: false,
+    canInjectInput: false,
+    canRenderOverlay: false,
+    keyboardLayout: null,
   };
 }

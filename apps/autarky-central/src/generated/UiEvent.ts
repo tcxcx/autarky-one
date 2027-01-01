@@ -2,6 +2,8 @@
 import type { BatchId } from "./BatchId";
 import type { DecisionSource } from "./DecisionSource";
 import type { DeviceCardView } from "./DeviceCardView";
+import type { DeviceDetailView } from "./DeviceDetailView";
+import type { DisplayId } from "./DisplayId";
 import type { KillSwitchState } from "./KillSwitchState";
 import type { McuPortView } from "./McuPortView";
 import type { NearbyCandidateView } from "./NearbyCandidateView";
@@ -14,4 +16,4 @@ import type { SessionSummaryView } from "./SessionSummaryView";
 import type { ThemePreset } from "./ThemePreset";
 import type { TurnSummary } from "./TurnSummary";
 
-export type UiEvent = { "type": "library_updated", devices: Array<DeviceCardView>, } | { "type": "nearby_updated", candidates: Array<NearbyCandidateView>, } | { "type": "sessions_updated", sessions: Array<SessionSummaryView>, } | { "type": "kill_switch_changed", state: KillSwitchState, } | { "type": "secret_plane_updated", secretPlane: SecretPlaneStatus, } | { "type": "voice_state_changed", listening: boolean, speaking: boolean, } | { "type": "pair_invite_issued", uri: string, shellCommand: string, } | { "type": "theme_changed", theme: ThemePreset, } | { "type": "turn_recorded", turn: TurnSummary, } | { "type": "screen_watcher_updated", status: ScreenWatcherStatus, } | { "type": "mcu_ports_updated", ports: Array<McuPortView>, } | { "type": "fleet_dispatch_planned", batchId: BatchId, source: DecisionSource, targetSpokes: Array<string>, focusSheet: string | null, } | { "type": "node_task_updated", spokeId: string, summary: NodeEvaristoSummary, task: NodeTaskView, } | { "type": "error", message: ScrubbedText, };
+export type UiEvent = { "type": "library_updated", devices: Array<DeviceCardView>, } | { "type": "nearby_updated", candidates: Array<NearbyCandidateView>, } | { "type": "sessions_updated", sessions: Array<SessionSummaryView>, } | { "type": "kill_switch_changed", state: KillSwitchState, } | { "type": "secret_plane_updated", secretPlane: SecretPlaneStatus, } | { "type": "voice_state_changed", listening: boolean, speaking: boolean, } | { "type": "pair_invite_issued", uri: string, shellCommand: string, } | { "type": "theme_changed", theme: ThemePreset, } | { "type": "turn_recorded", turn: TurnSummary, } | { "type": "screen_watcher_updated", status: ScreenWatcherStatus, } | { "type": "mcu_ports_updated", ports: Array<McuPortView>, } | { "type": "fleet_dispatch_planned", batchId: BatchId, source: DecisionSource, targetSpokes: Array<string>, focusSheet: string | null, } | { "type": "node_task_updated", spokeId: string, summary: NodeEvaristoSummary, task: NodeTaskView, } | { "type": "capabilities_updated", spokeId: string, detail: DeviceDetailView, } | { "type": "overlays_cleared", spokeId: string, displayId: DisplayId | null, } | { "type": "error", message: ScrubbedText, };

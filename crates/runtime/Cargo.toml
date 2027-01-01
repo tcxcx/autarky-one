@@ -34,6 +34,7 @@ mesh = [
     "dep:sha2",
     "dep:tokio",
     "dep:tokio-tungstenite",
+    "dep:windows-sys",
     "dep:zeroize",
 ]
 test-support = []
@@ -90,6 +91,9 @@ zeroize = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 autarky-runtime = { path = ".", default-features = false, features = ["test-support"] }

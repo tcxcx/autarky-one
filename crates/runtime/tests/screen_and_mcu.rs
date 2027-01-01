@@ -886,9 +886,18 @@ async fn live_clef_flash_metal_triage_and_clean_drop() {
     let pid = client.supervisor_pid().expect("supervisor pid");
 
     let redactor = SecretRedactor::with_default_blocklist();
+    let audit = autarky_core::CaptureAuditInput {
+        active_process: "Ghostty",
+        active_bundle_id: Some("com.mitchellh.ghostty"),
+        active_window_title: "cargo test",
+        private_browsing: false,
+        visible_windows: &[],
+        transform: None,
+        redacted_regions: &[],
+        budget: autarky_core::FrameBudget::TriageOverview,
+    };
     let frame = match redactor.redact_window_capture(
-        "Ghostty",
-        "cargo test",
+        &audit,
         960,
         540,
         synthetic_jpeg(960, 540),

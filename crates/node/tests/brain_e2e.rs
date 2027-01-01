@@ -3289,9 +3289,18 @@ async fn brain_blocks_localized_bundle_id_remote_frame_before_clef_inference() {
         0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03, 0x01, 0x11,
         0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
     ];
+    let audit = autarky_core::CaptureAuditInput {
+        active_process: "Terminal",
+        active_bundle_id: Some("com.apple.Terminal"),
+        active_window_title: "term",
+        private_browsing: false,
+        visible_windows: &[],
+        transform: None,
+        redacted_regions: &[],
+        budget: autarky_core::FrameBudget::TriageOverview,
+    };
     let frame = match SecretRedactor::with_default_blocklist().redact_window_capture(
-        "Terminal",
-        "term",
+        &audit,
         960,
         540,
         jpeg,
@@ -3452,9 +3461,18 @@ async fn cancel_and_halt_preempt_inflight_brain_clef_triage() {
         0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03, 0x01, 0x11,
         0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
     ];
+    let audit = autarky_core::CaptureAuditInput {
+        active_process: "Terminal",
+        active_bundle_id: Some("com.apple.Terminal"),
+        active_window_title: "term",
+        private_browsing: false,
+        visible_windows: &[],
+        transform: None,
+        redacted_regions: &[],
+        budget: autarky_core::FrameBudget::TriageOverview,
+    };
     let frame = match SecretRedactor::with_default_blocklist().redact_window_capture(
-        "Terminal",
-        "term",
+        &audit,
         960,
         540,
         jpeg,

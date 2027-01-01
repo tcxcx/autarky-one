@@ -1,4 +1,5 @@
 use autarky_core::{resolve_fleet_paths, FleetId, FleetPaths};
+use autarky_runtime::fleet_lock::FleetLockGuard;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -78,7 +79,7 @@ fn read_running_descriptor(dir: &Path, fallback_fleet: FleetId) -> Option<Runnin
     }
     let raw = std::fs::read_to_string(&desc_path).ok()?;
     let desc: RuntimeDescriptor = serde_json::from_str(&raw).ok()?;
-    if !is_process_alive(desc.pid) {
+    if !is_process_alive(desc.pid) || !FleetLockGuard::is_lock_held(&dir.join("brain.lock")) {
         return None;
     }
     let fleet_id = if desc.fleet_id.is_default() && !fallback_fleet.is_default() {
@@ -177,6 +178,28 @@ mod tests {
         )
         .expect("write dead descriptor");
 
+        let _default_lock =
+            FleetLockGuard::acquire(&base.join("brain.lock")).expect("hold default lock");
+        let _studio_lock = FleetLockGuard::acquire(&base.join("fleets/studio/brain.lock"))
+            .expect("hold studio lock");
+
+        std::fs::create_dir_all(base.join("fleets/stale")).expect("create stale dir");
+        let stale = RuntimeDescriptor {
+            fleet_id: FleetId::parse("stale").expect("stale"),
+            ui_port: 54198,
+            launch_token: "tok_stale".to_string(),
+            mesh_bind: None,
+            pid: std::process::id(),
+        };
+        std::fs::write(
+            base.join("fleets/stale").join(RUNTIME_DESCRIPTOR_FILE),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .expect("write stale descriptor");
+        let stale_lock_path = base.join("fleets/stale/brain.lock");
+        let stale_guard = FleetLockGuard::acquire(&stale_lock_path).expect("create stale lock");
+        drop(stale_guard);
+
         let listed = list_running_fleets(&base);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].fleet_id.as_str(), "default");
@@ -184,6 +207,8 @@ mod tests {
         assert_eq!(listed[1].fleet_id.as_str(), "studio");
         assert_eq!(listed[1].ui_port, 54102);
 
+        drop(_default_lock);
+        drop(_studio_lock);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -78,6 +78,10 @@ const SAMPLE_TASK: NodeTaskView = {
   startedAtMs: 1_700_000_000_000,
   updatedAtMs: 1_700_000_000_050,
   latencyMs: 50,
+  targetDisplay: null,
+  currentStep: null,
+  pendingConsent: null,
+  recentSteps: [],
 };
 
 const SAMPLE_CANDIDATE: NearbyCandidateView = {
@@ -833,6 +837,10 @@ describe("mergeRecentTasks", () => {
     startedAtMs: 1000,
     updatedAtMs,
     latencyMs: null,
+    targetDisplay: null,
+    currentStep: null,
+    pendingConsent: null,
+    recentSteps: [],
   });
 
   test("preserves newer live WS tasks when stale HTTP detail resolves", () => {

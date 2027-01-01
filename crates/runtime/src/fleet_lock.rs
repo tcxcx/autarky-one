@@ -85,10 +85,101 @@ impl FleetLockGuard {
             }
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+
+            let mut overlapped = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                return match err.raw_os_error() {
+                    Some(code) if code == ERROR_LOCK_VIOLATION as i32 => {
+                        Err(FleetLockError::AlreadyRunning {
+                            path: lock_path.to_path_buf(),
+                        })
+                    }
+                    _ => Err(FleetLockError::Io(err)),
+                };
+            }
+        }
+
         Ok(Self {
             file,
             path: lock_path.to_path_buf(),
         })
+    }
+
+    pub fn is_lock_held(path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let Ok(file) = opts.open(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                return false;
+            }
+            let code = io::Error::last_os_error().raw_os_error();
+            matches!(code, Some(c) if c == libc::EWOULDBLOCK || c == libc::EAGAIN)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+            let mut overlapped = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+                return false;
+            }
+            io::Error::last_os_error().raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            false
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -103,7 +194,14 @@ impl Drop for FleetLockGuard {
             use std::os::unix::io::AsRawFd;
             let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+            let mut overlapped = unsafe { std::mem::zeroed() };
+            let _ = unsafe { UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = &self.file;
         }
@@ -134,6 +232,8 @@ mod tests {
         let beta_path = base.join("beta").join("brain.lock");
 
         let guard_alpha = FleetLockGuard::acquire(&alpha_path).expect("first alpha acquire");
+        assert!(FleetLockGuard::is_lock_held(&alpha_path));
+        assert!(!FleetLockGuard::is_lock_held(&beta_path));
         assert_eq!(guard_alpha.path(), alpha_path.as_path());
         let dir_mode = std::fs::metadata(alpha_path.parent().expect("parent"))
             .expect("dir meta")
@@ -158,6 +258,7 @@ mod tests {
         assert_eq!(guard_beta.path(), beta_path.as_path());
 
         drop(guard_alpha);
+        assert!(!FleetLockGuard::is_lock_held(&alpha_path));
         let reacquired = FleetLockGuard::acquire(&alpha_path).expect("reacquire after drop");
         assert_eq!(reacquired.path(), alpha_path.as_path());
 

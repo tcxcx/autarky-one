@@ -134,6 +134,21 @@ export function App() {
                   ? [card.evaristo.lastCompletedTask]
                   : [],
               securityFooter: "Loading security posture…",
+              sessionBootId: null,
+              displays: [],
+              permissions: {
+                screenRecording: "unknown",
+                accessibility: "unknown",
+                postInput: "unknown",
+                listenInput: "unknown",
+                portalRemoteDesktop: "unknown",
+                elevatedUipiRestricted: false,
+                secureEventInputActive: false,
+              },
+              canCaptureScreen: false,
+              canInjectInput: false,
+              canRenderOverlay: false,
+              keyboardLayout: null,
             },
       );
       void fetchDeviceDetail(

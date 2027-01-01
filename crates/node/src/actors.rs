@@ -299,6 +299,13 @@ fn default_detail(
         dual_boot_pair,
         recent_tasks: Vec::new(),
         security_footer: SECURITY_FOOTER.to_string(),
+        session_boot_id: None,
+        displays: Vec::new(),
+        permissions: autarky_core::PermissionPosture::default(),
+        can_capture_screen: false,
+        can_inject_input: false,
+        can_render_overlay: false,
+        keyboard_layout: None,
         card,
     }
 }
@@ -3227,6 +3234,8 @@ impl BrainRuntime {
             sessions: (*sessions).clone(),
             recent_turns: voice.turns.iter().cloned().collect(),
             security_badge: SECURITY_BADGE.to_string(),
+            redaction_rules: autarky_core::BlockedAppSet::security_defaults().summary_labels(),
+            retention_policy_summary: "Ephemeral in-RAM frames; scrubbed checkpoints only".to_string(),
         }
     }
 
@@ -3383,6 +3392,18 @@ impl BrainRuntime {
             }
             UiCommand::CancelNodeTask { spoke_id, task_id } => {
                 let _ = self.workers.cancel(&spoke_id, task_id);
+            }
+            UiCommand::StartDesktopTask { .. }
+            | UiCommand::PauseNodeTask { .. }
+            | UiCommand::ResumeNodeTask { .. }
+            | UiCommand::SteerNodeTask { .. }
+            | UiCommand::ResolveConsent { .. }
+            | UiCommand::ClearOverlays { .. } => {
+                emitted.push(UiEvent::Error {
+                    message: self
+                        .redactor
+                        .scrub("desktop control command not implemented yet"),
+                });
             }
             UiCommand::ToggleScreenWatcher { enabled } => {
                 let status = self.screen_watcher.set_enabled(enabled).await;

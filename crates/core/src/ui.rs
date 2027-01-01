@@ -1,4 +1,7 @@
 use crate::decisions::{DecisionSource, FleetIntent};
+use crate::desktop::{
+    ConsentDecision, DesktopTarget, DisplayDescriptor, DisplayId, PermissionPosture, SessionBootId,
+};
 use crate::fleet::{
     DeviceClass, DeviceTier, FleetId, KillSwitchState, RoutePolicy, SpokeId,
 };
@@ -106,6 +109,13 @@ pub struct DeviceDetailView {
     pub dual_boot_pair: Option<SpokeId>,
     pub recent_tasks: Vec<NodeTaskView>,
     pub security_footer: String,
+    pub session_boot_id: Option<SessionBootId>,
+    pub displays: Vec<DisplayDescriptor>,
+    pub permissions: PermissionPosture,
+    pub can_capture_screen: bool,
+    pub can_inject_input: bool,
+    pub can_render_overlay: bool,
+    pub keyboard_layout: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -175,6 +185,35 @@ pub enum UiCommand {
         spoke_id: SpokeId,
         task_id: TaskId,
     },
+    StartDesktopTask {
+        target: DesktopTarget,
+        instruction: String,
+    },
+    PauseNodeTask {
+        spoke_id: SpokeId,
+        task_id: TaskId,
+    },
+    ResumeNodeTask {
+        spoke_id: SpokeId,
+        task_id: TaskId,
+    },
+    SteerNodeTask {
+        spoke_id: SpokeId,
+        task_id: TaskId,
+        correction: String,
+    },
+    ResolveConsent {
+        spoke_id: SpokeId,
+        task_id: TaskId,
+        #[ts(type = "number")]
+        consent_id: u64,
+        decision: ConsentDecision,
+    },
+    ClearOverlays {
+        spoke_id: SpokeId,
+        #[serde(default)]
+        display_id: Option<DisplayId>,
+    },
     ToggleScreenWatcher {
         enabled: bool,
     },
@@ -237,6 +276,14 @@ pub enum UiEvent {
         summary: Box<NodeEvaristoSummary>,
         task: NodeTaskView,
     },
+    CapabilitiesUpdated {
+        spoke_id: SpokeId,
+        detail: Box<DeviceDetailView>,
+    },
+    OverlaysCleared {
+        spoke_id: SpokeId,
+        display_id: Option<DisplayId>,
+    },
     Error {
         message: ScrubbedText,
     },
@@ -258,6 +305,8 @@ pub struct UiSnapshot {
     pub sessions: Vec<SessionSummaryView>,
     pub recent_turns: Vec<TurnSummary>,
     pub security_badge: String,
+    pub redaction_rules: Vec<String>,
+    pub retention_policy_summary: String,
 }
 
 #[cfg(test)]
@@ -302,6 +351,39 @@ mod tests {
         BatchId::export_all_to(&out_dir).expect("BatchId");
         DecisionSource::export_all_to(&out_dir).expect("DecisionSource");
         FleetIntent::export_all_to(&out_dir).expect("FleetIntent");
+        crate::desktop::DisplayId::export_all_to(&out_dir).expect("DisplayId");
+        SessionBootId::export_all_to(&out_dir).expect("SessionBootId");
+        DesktopTarget::export_all_to(&out_dir).expect("DesktopTarget");
+        crate::desktop::GlobalCgPoint::export_all_to(&out_dir).expect("GlobalCgPoint");
+        crate::desktop::GlobalCgRect::export_all_to(&out_dir).expect("GlobalCgRect");
+        crate::desktop::CapturePixelRect::export_all_to(&out_dir).expect("CapturePixelRect");
+        crate::desktop::CoordinateSpace::export_all_to(&out_dir).expect("CoordinateSpace");
+        crate::desktop::EncodedContentRect::export_all_to(&out_dir).expect("EncodedContentRect");
+        crate::desktop::FrameTransform::export_all_to(&out_dir).expect("FrameTransform");
+        DisplayDescriptor::export_all_to(&out_dir).expect("DisplayDescriptor");
+        crate::desktop::WindowSystem::export_all_to(&out_dir).expect("WindowSystem");
+        crate::desktop::PermissionState::export_all_to(&out_dir).expect("PermissionState");
+        PermissionPosture::export_all_to(&out_dir).expect("PermissionPosture");
+        crate::desktop::VisibleWindowInfo::export_all_to(&out_dir).expect("VisibleWindowInfo");
+        crate::desktop::RedactedRegion::export_all_to(&out_dir).expect("RedactedRegion");
+        crate::desktop::FocusEditability::export_all_to(&out_dir).expect("FocusEditability");
+        crate::desktop::FocusedElementInfo::export_all_to(&out_dir).expect("FocusedElementInfo");
+        crate::desktop::ObservationMeta::export_all_to(&out_dir).expect("ObservationMeta");
+        crate::desktop::MouseButton::export_all_to(&out_dir).expect("MouseButton");
+        crate::desktop::NamedKey::export_all_to(&out_dir).expect("NamedKey");
+        crate::desktop::KeyModifiers::export_all_to(&out_dir).expect("KeyModifiers");
+        crate::desktop::DesktopAction::export_all_to(&out_dir).expect("DesktopAction");
+        crate::desktop::HeldInput::export_all_to(&out_dir).expect("HeldInput");
+        crate::desktop::HeldInputState::export_all_to(&out_dir).expect("HeldInputState");
+        crate::desktop::ActionError::export_all_to(&out_dir).expect("ActionError");
+        crate::desktop::DesktopActionResult::export_all_to(&out_dir).expect("DesktopActionResult");
+        crate::desktop::OverlayId::export_all_to(&out_dir).expect("OverlayId");
+        crate::desktop::OverlayItem::export_all_to(&out_dir).expect("OverlayItem");
+        crate::desktop::OverlayCommand::export_all_to(&out_dir).expect("OverlayCommand");
+        ConsentDecision::export_all_to(&out_dir).expect("ConsentDecision");
+        crate::desktop::PendingConsentView::export_all_to(&out_dir).expect("PendingConsentView");
+        crate::tasks::StepRecord::export_all_to(&out_dir).expect("StepRecord");
+        crate::tasks::TaskCorrection::export_all_to(&out_dir).expect("TaskCorrection");
         NodeEvaristoSummary::export_all_to(&out_dir).expect("NodeEvaristoSummary");
         NodeTaskStatus::export_all_to(&out_dir).expect("NodeTaskStatus");
         NodeTaskView::export_all_to(&out_dir).expect("NodeTaskView");
@@ -314,24 +396,52 @@ mod tests {
         UiSnapshot::export_all_to(&out_dir).expect("UiSnapshot");
 
         let exports = [
+            "ActionError",
             "BatchId",
             "CapabilityAction",
+            "CapturePixelRect",
+            "ConsentDecision",
+            "CoordinateSpace",
             "DecisionSource",
+            "DesktopAction",
+            "DesktopActionResult",
+            "DesktopTarget",
             "DeviceCardView",
             "DeviceClass",
             "DeviceDetailView",
             "DeviceOs",
             "DeviceTier",
             "DiscoverySource",
+            "DisplayDescriptor",
+            "DisplayId",
+            "EncodedContentRect",
             "FleetIntent",
+            "FocusEditability",
+            "FocusedElementInfo",
+            "FrameTransform",
+            "GlobalCgPoint",
+            "GlobalCgRect",
             "HaltSource",
+            "HeldInput",
+            "HeldInputState",
+            "KeyModifiers",
             "KillSwitchState",
             "McuPortView",
             "McuStatusTone",
+            "MouseButton",
+            "NamedKey",
             "NearbyCandidateView",
             "NodeEvaristoSummary",
             "NodeTaskStatus",
             "NodeTaskView",
+            "ObservationMeta",
+            "OverlayCommand",
+            "OverlayId",
+            "OverlayItem",
+            "PendingConsentView",
+            "PermissionPosture",
+            "PermissionState",
+            "RedactedRegion",
             "RoutePolicy",
             "RoutePreference",
             "ScreenAction",
@@ -340,9 +450,12 @@ mod tests {
             "ScrubbedText",
             "SecretBindingHealthView",
             "SecretPlaneStatus",
+            "SessionBootId",
             "SessionStatus",
             "SessionSummaryView",
             "SpokenLang",
+            "StepRecord",
+            "TaskCorrection",
             "TaskExecutionLocation",
             "TaskId",
             "TaskOrigin",
@@ -352,6 +465,8 @@ mod tests {
             "UiCommand",
             "UiEvent",
             "UiSnapshot",
+            "VisibleWindowInfo",
+            "WindowSystem",
         ];
 
         let mut barrel = String::new();
@@ -573,6 +688,10 @@ mod tests {
             started_at_ms: 10,
             updated_at_ms: 25,
             latency_ms: Some(15),
+            target_display: None,
+            current_step: None,
+            pending_consent: None,
+            recent_steps: Vec::new(),
         };
         let updated = UiEvent::NodeTaskUpdated {
             spoke_id: SpokeId::parse("node1-mac").expect("spoke"),

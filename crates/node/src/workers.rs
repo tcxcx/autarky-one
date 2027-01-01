@@ -139,6 +139,10 @@ impl NodeWorkerPool {
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
             latency_ms: None,
+            target_display: None,
+            current_step: None,
+            pending_consent: None,
+            recent_steps: Vec::new(),
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -614,6 +618,11 @@ async fn execute_local_task(
                 }
             }
         }
+        FleetIntent::DesktopControl => (
+            NodeTaskStatus::Failed,
+            Some(deps.redactor.scrub("desktop_control not implemented")),
+            None,
+        ),
         FleetIntent::CheckTests | FleetIntent::InspectLogs | FleetIntent::StatusSummary => {
             let Some(orca) = &deps.orca_provider else {
                 let text = format!(
@@ -807,9 +816,18 @@ async fn execute_remote_task(
                     Some(verdict),
                 );
             }
+            let audit = autarky_core::CaptureAuditInput {
+                active_process: &app_name,
+                active_bundle_id: bundle_id.as_deref(),
+                active_window_title: &window_title,
+                private_browsing: false,
+                visible_windows: &[],
+                transform: None,
+                redacted_regions: &[],
+                budget: autarky_core::FrameBudget::TriageOverview,
+            };
             match deps.redactor.redact_window_capture(
-                &app_name,
-                &window_title,
+                &audit,
                 width,
                 height,
                 jpeg_bytes,

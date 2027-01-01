@@ -423,6 +423,9 @@ async fn execute_spoke_task(
                 FleetIntent::ScreenTriageActionable => RemoteTaskOutcome::Unsupported {
                     reason: "use capture_screen_for_triage".to_string(),
                 },
+                FleetIntent::DesktopControl => RemoteTaskOutcome::Unsupported {
+                    reason: "desktop_control not implemented".to_string(),
+                },
                 FleetIntent::CheckTests | FleetIntent::InspectLogs => {
                     #[cfg(feature = "spoke")]
                     {

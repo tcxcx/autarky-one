@@ -1,7 +1,8 @@
 use crate::decisions::{DecisionSource, FleetIntent};
+use crate::desktop::{DesktopTarget, DisplayId, PendingConsentView};
 use crate::fleet::SpokeId;
 use crate::screen::ScreenTriageView;
-use crate::secrecy::ScrubbedText;
+use crate::secrecy::{ScrubbedText, SecretRedactor};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -32,6 +33,9 @@ pub enum TaskExecutionLocation {
 pub enum NodeTaskStatus {
     Queued,
     Running,
+    Paused,
+    PausedByUserTakeover,
+    AwaitingConsent,
     Succeeded,
     Failed,
     Cancelled,
@@ -40,11 +44,127 @@ pub enum NodeTaskStatus {
 
 impl NodeTaskStatus {
     pub fn is_active(self) -> bool {
-        matches!(self, Self::Queued | Self::Running)
+        matches!(
+            self,
+            Self::Queued
+                | Self::Running
+                | Self::Paused
+                | Self::PausedByUserTakeover
+                | Self::AwaitingConsent
+        )
+    }
+
+    pub fn is_paused(self) -> bool {
+        matches!(
+            self,
+            Self::Paused | Self::PausedByUserTakeover | Self::AwaitingConsent
+        )
     }
 
     pub fn is_terminal(self) -> bool {
         !self.is_active()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRecord {
+    pub step_idx: u16,
+    pub action_summary: ScrubbedText,
+    pub fingerprint_hex: String,
+    pub verified: bool,
+    pub post_frame_sha256_hex: Option<String>,
+    #[ts(type = "number")]
+    pub executed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCorrection {
+    pub text: ScrubbedText,
+    #[ts(type = "number")]
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckpoint {
+    pub task_id: TaskId,
+    pub target: DesktopTarget,
+    pub goal: ScrubbedText,
+    pub status: NodeTaskStatus,
+    pub completed_steps: Vec<StepRecord>,
+    pub corrections: Vec<TaskCorrection>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPersistedStepRecord {
+    step_idx: u16,
+    action_summary: String,
+    fingerprint_hex: String,
+    verified: bool,
+    post_frame_sha256_hex: Option<String>,
+    executed_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPersistedTaskCorrection {
+    text: String,
+    at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPersistedCheckpoint {
+    task_id: TaskId,
+    target: DesktopTarget,
+    goal: String,
+    status: NodeTaskStatus,
+    completed_steps: Vec<RawPersistedStepRecord>,
+    corrections: Vec<RawPersistedTaskCorrection>,
+    updated_at_ms: u64,
+}
+
+impl TaskCheckpoint {
+    pub fn from_persisted_json(
+        raw: &str,
+        redactor: &SecretRedactor,
+    ) -> Result<Self, serde_json::Error> {
+        let parsed: RawPersistedCheckpoint = serde_json::from_str(raw)?;
+        let status = match parsed.status {
+            NodeTaskStatus::Running => NodeTaskStatus::Paused,
+            other => other,
+        };
+        Ok(Self {
+            task_id: parsed.task_id,
+            target: parsed.target,
+            goal: redactor.scrub(&parsed.goal),
+            status,
+            completed_steps: parsed
+                .completed_steps
+                .into_iter()
+                .map(|s| StepRecord {
+                    step_idx: s.step_idx,
+                    action_summary: redactor.scrub(&s.action_summary),
+                    fingerprint_hex: s.fingerprint_hex,
+                    verified: s.verified,
+                    post_frame_sha256_hex: s.post_frame_sha256_hex,
+                    executed_at_ms: s.executed_at_ms,
+                })
+                .collect(),
+            corrections: parsed
+                .corrections
+                .into_iter()
+                .map(|c| TaskCorrection {
+                    text: redactor.scrub(&c.text),
+                    at_ms: c.at_ms,
+                })
+                .collect(),
+            updated_at_ms: parsed.updated_at_ms,
+        })
     }
 }
 
@@ -65,6 +185,10 @@ pub struct NodeTaskView {
     #[ts(type = "number")]
     pub updated_at_ms: u64,
     pub latency_ms: Option<u32>,
+    pub target_display: Option<DisplayId>,
+    pub current_step: Option<u16>,
+    pub pending_consent: Option<PendingConsentView>,
+    pub recent_steps: Vec<StepRecord>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, TS)]
@@ -93,11 +217,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn node_task_status_partitions_active_and_terminal() {
-        assert!(NodeTaskStatus::Queued.is_active());
-        assert!(NodeTaskStatus::Running.is_active());
-        assert!(!NodeTaskStatus::Queued.is_terminal());
-        assert!(!NodeTaskStatus::Running.is_terminal());
+    fn node_task_status_partitions_active_paused_and_terminal() {
+        for status in [
+            NodeTaskStatus::Queued,
+            NodeTaskStatus::Running,
+            NodeTaskStatus::Paused,
+            NodeTaskStatus::PausedByUserTakeover,
+            NodeTaskStatus::AwaitingConsent,
+        ] {
+            assert!(status.is_active());
+            assert!(!status.is_terminal());
+        }
+        assert!(!NodeTaskStatus::Queued.is_paused());
+        assert!(!NodeTaskStatus::Running.is_paused());
+        assert!(NodeTaskStatus::Paused.is_paused());
+        assert!(NodeTaskStatus::PausedByUserTakeover.is_paused());
+        assert!(NodeTaskStatus::AwaitingConsent.is_paused());
 
         for status in [
             NodeTaskStatus::Succeeded,
@@ -106,8 +241,50 @@ mod tests {
             NodeTaskStatus::Halted,
         ] {
             assert!(!status.is_active());
+            assert!(!status.is_paused());
             assert!(status.is_terminal());
         }
+    }
+
+    #[test]
+    fn task_checkpoint_rescrubs_persisted_text_and_pauses_running_status() {
+        use crate::desktop::SessionBootId;
+        let redactor = SecretRedactor::with_default_blocklist();
+        let raw = serde_json::json!({
+            "taskId": 12,
+            "target": {
+                "spokeId": "node1-mac",
+                "displayId": 3,
+                "sessionBootId": "boot-abc123"
+            },
+            "goal": "use Bearer eyJ.supersecret token",
+            "status": "running",
+            "completedSteps": [{
+                "stepIdx": 0,
+                "actionSummary": "typed ops_tok123",
+                "fingerprintHex": "abcd",
+                "verified": true,
+                "postFrameSha256Hex": null,
+                "executedAtMs": 500
+            }],
+            "corrections": [{
+                "text": "skip op_xyz987",
+                "atMs": 550
+            }],
+            "updatedAtMs": 600
+        })
+        .to_string();
+
+        let checkpoint = TaskCheckpoint::from_persisted_json(&raw, &redactor).expect("load checkpoint");
+        assert_eq!(checkpoint.status, NodeTaskStatus::Paused);
+        assert_eq!(checkpoint.target.display_id, DisplayId(3));
+        assert_eq!(
+            checkpoint.target.session_boot_id,
+            SessionBootId::parse("boot-abc123").expect("boot")
+        );
+        assert!(!checkpoint.goal.as_str().contains("eyJ.supersecret"));
+        assert!(!checkpoint.completed_steps[0].action_summary.as_str().contains("ops_tok123"));
+        assert!(!checkpoint.corrections[0].text.as_str().contains("op_xyz987"));
     }
 
     #[test]
@@ -125,6 +302,10 @@ mod tests {
             started_at_ms: 100,
             updated_at_ms: 150,
             latency_ms: Some(50),
+            target_display: Some(DisplayId(3)),
+            current_step: Some(1),
+            pending_consent: None,
+            recent_steps: Vec::new(),
         };
         let json = serde_json::to_value(&view).expect("serialize NodeTaskView");
         assert_eq!(json["taskId"], 7);
@@ -139,5 +320,9 @@ mod tests {
         assert_eq!(json["startedAtMs"], 100);
         assert_eq!(json["updatedAtMs"], 150);
         assert_eq!(json["latencyMs"], 50);
+        assert_eq!(json["targetDisplay"], 3);
+        assert_eq!(json["currentStep"], 1);
+        assert!(json["pendingConsent"].is_null());
+        assert_eq!(json["recentSteps"], serde_json::json!([]));
     }
 }

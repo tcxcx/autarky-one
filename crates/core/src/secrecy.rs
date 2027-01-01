@@ -1,3 +1,4 @@
+use crate::desktop::{CapturePixelRect, FrameTransform, RedactedRegion, VisibleWindowInfo};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -224,6 +225,9 @@ pub struct RedactedFrame {
 impl RedactedFrame {
     pub const MAX_WIDTH: u32 = 960;
     pub const MAX_HEIGHT: u32 = 540;
+    pub const MAX_DESKTOP_WIDTH: u32 = 1512;
+    pub const MAX_DESKTOP_HEIGHT: u32 = 1512;
+    pub const MAX_BYTES: usize = 2_097_152;
 
     pub fn width(&self) -> u32 {
         self.width
@@ -246,12 +250,61 @@ impl RedactedFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameBudget {
+    TriageOverview,
+    DesktopObservation,
+}
+
+impl FrameBudget {
+    pub const fn max_width(self) -> u32 {
+        match self {
+            Self::TriageOverview => RedactedFrame::MAX_WIDTH,
+            Self::DesktopObservation => RedactedFrame::MAX_DESKTOP_WIDTH,
+        }
+    }
+
+    pub const fn max_height(self) -> u32 {
+        match self {
+            Self::TriageOverview => RedactedFrame::MAX_HEIGHT,
+            Self::DesktopObservation => RedactedFrame::MAX_DESKTOP_HEIGHT,
+        }
+    }
+
+    pub const fn max_bytes(self) -> usize {
+        RedactedFrame::MAX_BYTES
+    }
+}
+
+pub struct CaptureAuditInput<'a> {
+    pub active_process: &'a str,
+    pub active_bundle_id: Option<&'a str>,
+    pub active_window_title: &'a str,
+    pub private_browsing: bool,
+    pub visible_windows: &'a [VisibleWindowInfo],
+    pub transform: Option<&'a FrameTransform>,
+    pub redacted_regions: &'a [RedactedRegion],
+    pub budget: FrameBudget,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureRedactionOutcome {
     Allowed(RedactedFrame),
     Blocked { matched_rule: String },
     RejectedOversized { width: u32, height: u32 },
 }
+
+const OS_AUTH_SHEET_BUNDLES: &[&str] = &[
+    "com.apple.passwords",
+    "com.apple.securityagent",
+    "com.apple.localauthentication.uiagent",
+];
+
+const OS_AUTH_SHEET_PROCESSES: &[&str] = &[
+    "securityagent",
+    "localauthentication",
+    "coreautha",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockedAppSet {
@@ -279,6 +332,9 @@ impl BlockedAppSet {
             .collect(),
             bundle_ids: vec![
                 "com.apple.keychainaccess",
+                "com.apple.passwords",
+                "com.apple.securityagent",
+                "com.apple.localauthentication.uiagent",
                 "com.agilebits.onepassword7",
                 "com.1password.1password",
                 "com.bitwarden.desktop",
@@ -370,9 +426,83 @@ impl BlockedAppSet {
             .is_some()
     }
 
+    pub fn is_os_auth_sheet(process_name: &str, bundle_id: Option<&str>) -> bool {
+        if let Some(bid) = bundle_id {
+            let lower = bid.trim().to_ascii_lowercase();
+            if OS_AUTH_SHEET_BUNDLES.iter().any(|pat| lower.contains(pat)) {
+                return true;
+            }
+        }
+        let proc_lower = process_name.trim().to_ascii_lowercase();
+        OS_AUTH_SHEET_PROCESSES
+            .iter()
+            .any(|pat| proc_lower.contains(pat))
+    }
+
+    pub fn summary_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for group in [&self.process_patterns, &self.bundle_ids, &self.title_substrings] {
+            for entry in group {
+                if !labels.iter().any(|existing| existing == entry) {
+                    labels.push(entry.clone());
+                }
+            }
+        }
+        labels
+    }
+
     pub fn matches_window(&self, process_name: &str, window_title: &str) -> bool {
         self.matched_rule(process_name, window_title).is_some()
     }
+}
+
+fn regions_cover_rect(regions: &[RedactedRegion], target: CapturePixelRect) -> bool {
+    if target.width == 0 || target.height == 0 {
+        return true;
+    }
+    if regions.iter().any(|r| r.rect.covers(target)) {
+        return true;
+    }
+    let tx0 = u64::from(target.x);
+    let ty0 = u64::from(target.y);
+    let tx1 = target.right();
+    let ty1 = target.bottom();
+    let mut xs = vec![tx0, tx1];
+    let mut ys = vec![ty0, ty1];
+    let mut clipped = Vec::new();
+    for region in regions {
+        let rx0 = u64::from(region.rect.x).max(tx0);
+        let ry0 = u64::from(region.rect.y).max(ty0);
+        let rx1 = region.rect.right().min(tx1);
+        let ry1 = region.rect.bottom().min(ty1);
+        if rx1 > rx0 && ry1 > ry0 {
+            xs.push(rx0);
+            xs.push(rx1);
+            ys.push(ry0);
+            ys.push(ry1);
+            clipped.push((rx0, ry0, rx1, ry1));
+        }
+    }
+    if clipped.is_empty() {
+        return false;
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    for y_pair in ys.windows(2) {
+        let (y0, y1) = (y_pair[0], y_pair[1]);
+        for x_pair in xs.windows(2) {
+            let (x0, x1) = (x_pair[0], x_pair[1]);
+            let covered = clipped
+                .iter()
+                .any(|&(rx0, ry0, rx1, ry1)| rx0 <= x0 && rx1 >= x1 && ry0 <= y0 && ry1 >= y1);
+            if !covered {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 struct ActiveSecrets {
@@ -481,17 +611,74 @@ impl SecretRedactor {
 
     pub fn redact_window_capture(
         &self,
-        process_name: &str,
-        window_title: &str,
+        audit: &CaptureAuditInput<'_>,
         width: u32,
         height: u32,
         bytes: Vec<u8>,
         captured_at_ms: u64,
     ) -> CaptureRedactionOutcome {
-        if let Some(matched_rule) = self.blocklist.matched_rule(process_name, window_title) {
+        if audit.private_browsing {
+            return CaptureRedactionOutcome::Blocked {
+                matched_rule: "private_browsing".to_string(),
+            };
+        }
+        if BlockedAppSet::is_os_auth_sheet(audit.active_process, audit.active_bundle_id) {
+            let matched_rule = self
+                .blocklist
+                .matched_rule_with_bundle(
+                    audit.active_process,
+                    audit.active_bundle_id,
+                    audit.active_window_title,
+                )
+                .unwrap_or_else(|| "os_auth_sheet".to_string());
             return CaptureRedactionOutcome::Blocked { matched_rule };
         }
-        if width > RedactedFrame::MAX_WIDTH || height > RedactedFrame::MAX_HEIGHT {
+        if let Some(matched_rule) = self.blocklist.matched_rule_with_bundle(
+            audit.active_process,
+            audit.active_bundle_id,
+            audit.active_window_title,
+        ) {
+            return CaptureRedactionOutcome::Blocked { matched_rule };
+        }
+        for win in audit.visible_windows {
+            if win.layer < 0 || !win.alpha.is_finite() || win.alpha <= 0.0 {
+                continue;
+            }
+            if BlockedAppSet::is_os_auth_sheet(&win.owner_name, win.bundle_id.as_deref()) {
+                let matched_rule = self
+                    .blocklist
+                    .matched_rule_with_bundle(
+                        &win.owner_name,
+                        win.bundle_id.as_deref(),
+                        &win.title,
+                    )
+                    .unwrap_or_else(|| "os_auth_sheet".to_string());
+                return CaptureRedactionOutcome::Blocked { matched_rule };
+            }
+            let matched = if win.private_browsing {
+                Some("private_browsing".to_string())
+            } else {
+                self.blocklist.matched_rule_with_bundle(
+                    &win.owner_name,
+                    win.bundle_id.as_deref(),
+                    &win.title,
+                )
+            };
+            if let Some(matched_rule) = matched {
+                let Some(transform) = audit.transform else {
+                    return CaptureRedactionOutcome::Blocked { matched_rule };
+                };
+                if let Some(req_rect) = transform.window_intersection_to_capture_pixels(win.bounds) {
+                    if !regions_cover_rect(audit.redacted_regions, req_rect) {
+                        return CaptureRedactionOutcome::Blocked { matched_rule };
+                    }
+                }
+            }
+        }
+        if width > audit.budget.max_width()
+            || height > audit.budget.max_height()
+            || bytes.len() > audit.budget.max_bytes()
+        {
             return CaptureRedactionOutcome::RejectedOversized { width, height };
         }
         let digest = Sha256::digest(&bytes);
@@ -767,31 +954,79 @@ mod tests {
     #[test]
     fn window_capture_blocks_sensitive_apps_and_oversized_frames() {
         let redactor = SecretRedactor::with_default_blocklist();
+        let audit_1p = CaptureAuditInput {
+            active_process: "1Password",
+            active_bundle_id: Some("com.1password.1password"),
+            active_window_title: "Vault",
+            private_browsing: false,
+            visible_windows: &[],
+            transform: None,
+            redacted_regions: &[],
+            budget: FrameBudget::TriageOverview,
+        };
         assert!(matches!(
-            redactor.redact_window_capture("1Password", "Vault", 960, 540, vec![1], 0),
+            redactor.redact_window_capture(&audit_1p, 960, 540, vec![1], 0),
             CaptureRedactionOutcome::Blocked { .. }
         ));
+        let audit_priv = CaptureAuditInput {
+            active_process: "Safari",
+            active_bundle_id: Some("com.apple.Safari"),
+            active_window_title: "Docs",
+            private_browsing: true,
+            visible_windows: &[],
+            transform: None,
+            redacted_regions: &[],
+            budget: FrameBudget::TriageOverview,
+        };
         assert!(matches!(
-            redactor.redact_window_capture("Safari", "Private Browsing", 960, 540, vec![1], 0),
+            redactor.redact_window_capture(&audit_priv, 960, 540, vec![1], 0),
             CaptureRedactionOutcome::Blocked { .. }
         ));
+        let audit_ok = CaptureAuditInput {
+            active_process: "Ghostty",
+            active_bundle_id: Some("com.mitchellh.ghostty"),
+            active_window_title: "orca",
+            private_browsing: false,
+            visible_windows: &[],
+            transform: None,
+            redacted_regions: &[],
+            budget: FrameBudget::TriageOverview,
+        };
         assert!(matches!(
-            redactor.redact_window_capture("Ghostty", "orca", 961, 540, vec![1], 0),
+            redactor.redact_window_capture(&audit_ok, 961, 540, vec![1], 0),
             CaptureRedactionOutcome::RejectedOversized { width: 961, height: 540 }
         ));
         assert!(matches!(
-            redactor.redact_window_capture("Ghostty", "orca", 1280, 720, vec![1], 0),
+            redactor.redact_window_capture(&audit_ok, 1280, 720, vec![1], 0),
             CaptureRedactionOutcome::RejectedOversized { width: 1280, height: 720 }
         ));
-        let frame_a = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 2], 42) {
+        let audit_desktop = CaptureAuditInput {
+            budget: FrameBudget::DesktopObservation,
+            ..audit_ok
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&audit_desktop, 1512, 1512, vec![1], 0),
+            CaptureRedactionOutcome::Allowed(_)
+        ));
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &audit_desktop,
+                100,
+                100,
+                vec![0u8; RedactedFrame::MAX_BYTES + 1],
+                0,
+            ),
+            CaptureRedactionOutcome::RejectedOversized { .. }
+        ));
+        let frame_a = match redactor.redact_window_capture(&audit_ok, 960, 540, vec![1, 2], 42) {
             CaptureRedactionOutcome::Allowed(frame) => frame,
             other => panic!("expected allowed frame, got {other:?}"),
         };
-        let frame_b = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 2], 99) {
+        let frame_b = match redactor.redact_window_capture(&audit_ok, 960, 540, vec![1, 2], 99) {
             CaptureRedactionOutcome::Allowed(frame) => frame,
             other => panic!("expected allowed frame, got {other:?}"),
         };
-        let frame_c = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 3], 99) {
+        let frame_c = match redactor.redact_window_capture(&audit_ok, 960, 540, vec![1, 3], 99) {
             CaptureRedactionOutcome::Allowed(frame) => frame,
             other => panic!("expected allowed frame, got {other:?}"),
         };
@@ -799,5 +1034,107 @@ mod tests {
         assert_eq!(frame_a.bytes(), [1, 2]);
         assert_eq!(frame_a.sha256(), frame_b.sha256());
         assert_ne!(frame_a.sha256(), frame_c.sha256());
+    }
+
+    #[test]
+    fn window_capture_audits_visible_windows_covering_boxes_and_os_auth_sheets() {
+        use crate::desktop::GlobalCgRect;
+
+        let redactor = SecretRedactor::with_default_blocklist();
+        let display = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let tf = FrameTransform::for_crop(display, display, 1000, 500, 1.0).expect("tf");
+        let blocked_win = VisibleWindowInfo {
+            window_id: 2,
+            owner_name: "1Password".to_string(),
+            bundle_id: Some("com.1password.1password".to_string()),
+            title: "Vault".to_string(),
+            layer: 0,
+            alpha: 1.0,
+            bounds: GlobalCgRect {
+                x: 100.0,
+                y: 100.0,
+                width: 200.0,
+                height: 150.0,
+            },
+            is_frontmost: false,
+            private_browsing: false,
+        };
+
+        let uncovered = CaptureAuditInput {
+            active_process: "Ghostty",
+            active_bundle_id: Some("com.mitchellh.ghostty"),
+            active_window_title: "orca",
+            private_browsing: false,
+            visible_windows: std::slice::from_ref(&blocked_win),
+            transform: Some(&tf),
+            redacted_regions: &[],
+            budget: FrameBudget::DesktopObservation,
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&uncovered, 1000, 500, vec![1], 0),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        let no_transform = CaptureAuditInput {
+            transform: None,
+            ..uncovered
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&no_transform, 1000, 500, vec![1], 0),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        let covered_regions = [RedactedRegion {
+            rect: CapturePixelRect {
+                x: 90,
+                y: 90,
+                width: 220,
+                height: 170,
+            },
+            matched_rule: "bundle:com.1password.1password".to_string(),
+        }];
+        let covered = CaptureAuditInput {
+            redacted_regions: &covered_regions,
+            ..uncovered
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&covered, 1000, 500, vec![1], 0),
+            CaptureRedactionOutcome::Allowed(_)
+        ));
+
+        let auth_win = VisibleWindowInfo {
+            window_id: 3,
+            owner_name: "Passwords".to_string(),
+            bundle_id: Some("com.apple.passwords".to_string()),
+            title: "Unlock".to_string(),
+            layer: 100,
+            alpha: 1.0,
+            bounds: display,
+            is_frontmost: false,
+            private_browsing: false,
+        };
+        let auth_regions = [RedactedRegion {
+            rect: CapturePixelRect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 500,
+            },
+            matched_rule: "bundle:com.apple.passwords".to_string(),
+        }];
+        let with_auth = CaptureAuditInput {
+            visible_windows: &[auth_win],
+            redacted_regions: &auth_regions,
+            ..uncovered
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&with_auth, 1000, 500, vec![1], 0),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
     }
 }

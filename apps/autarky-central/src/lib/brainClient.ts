@@ -45,6 +45,9 @@ function taskStatusRank(status: NodeTaskStatus): number {
     case "queued":
       return 0;
     case "running":
+    case "paused":
+    case "paused_by_user_takeover":
+    case "awaiting_consent":
       return 1;
     case "succeeded":
     case "failed":
@@ -266,6 +269,7 @@ const FLEET_INTENT_SET = makeEnumSet<FleetIntent>({
   status_summary: true,
   halt_automation: true,
   screen_triage: true,
+  desktop_control: true,
 });
 
 const DECISION_SOURCE_SET = makeEnumSet<DecisionSource>({
@@ -289,6 +293,9 @@ const TASK_EXECUTION_LOCATION_SET = makeEnumSet<TaskExecutionLocation>({
 const NODE_TASK_STATUS_SET = makeEnumSet<NodeTaskStatus>({
   queued: true,
   running: true,
+  paused: true,
+  paused_by_user_takeover: true,
+  awaiting_consent: true,
   succeeded: true,
   failed: true,
   cancelled: true,
@@ -528,7 +535,9 @@ export function isSnapshot(value: unknown): value is UiSnapshot {
     value.sessions.every(isSessionSummaryView) &&
     Array.isArray(value.recentTurns) &&
     value.recentTurns.every(isTurnSummary) &&
-    typeof value.securityBadge === "string"
+    typeof value.securityBadge === "string" &&
+    isStringArray(value.redactionRules) &&
+    typeof value.retentionPolicySummary === "string"
   );
 }
 
@@ -573,6 +582,10 @@ export function isUiEvent(value: unknown): value is UiEvent {
         isNodeEvaristoSummary(value.summary) &&
         isNodeTaskView(value.task)
       );
+    case "capabilities_updated":
+      return typeof value.spokeId === "string" && isDeviceDetail(value.detail);
+    case "overlays_cleared":
+      return typeof value.spokeId === "string" && isNullableNumber(value.displayId);
     case "error":
       return typeof value.message === "string";
     default:
@@ -599,7 +612,14 @@ function isDeviceDetail(value: unknown): value is DeviceDetailView {
     isNullableString(value.dualBootPair) &&
     Array.isArray(value.recentTasks) &&
     value.recentTasks.every(isNodeTaskView) &&
-    typeof value.securityFooter === "string"
+    typeof value.securityFooter === "string" &&
+    isNullableString(value.sessionBootId) &&
+    Array.isArray(value.displays) &&
+    isObject(value.permissions) &&
+    typeof value.canCaptureScreen === "boolean" &&
+    typeof value.canInjectInput === "boolean" &&
+    typeof value.canRenderOverlay === "boolean" &&
+    isNullableString(value.keyboardLayout)
   );
 }
 
@@ -700,6 +720,9 @@ export function applyUiEvent(
           ),
         },
       };
+    case "capabilities_updated":
+    case "overlays_cleared":
+      return state;
     case "error":
       return state;
   }
@@ -895,6 +918,12 @@ export function applyLocalCommand(
     }
     case "dispatch_node_task":
     case "cancel_node_task":
+    case "start_desktop_task":
+    case "pause_node_task":
+    case "resume_node_task":
+    case "steer_node_task":
+    case "resolve_consent":
+    case "clear_overlays":
     case "ping_mcu":
     case "set_mcu_pin":
       return state;

@@ -88,6 +88,7 @@ pub enum FleetIntent {
     HaltAutomation,
     #[serde(rename = "screen_triage")]
     ScreenTriageActionable,
+    DesktopControl,
 }
 
 impl FleetIntent {
@@ -99,6 +100,7 @@ impl FleetIntent {
         Self::StatusSummary,
         Self::HaltAutomation,
         Self::ScreenTriageActionable,
+        Self::DesktopControl,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -110,6 +112,7 @@ impl FleetIntent {
             Self::StatusSummary => "status_summary",
             Self::HaltAutomation => "halt_automation",
             Self::ScreenTriageActionable => "screen_triage",
+            Self::DesktopControl => "desktop_control",
         }
     }
 
@@ -122,6 +125,7 @@ impl FleetIntent {
             "S" | "status_summary" => Some(Self::StatusSummary),
             "H" | "halt_automation" => Some(Self::HaltAutomation),
             "A" | "screen_triage" => Some(Self::ScreenTriageActionable),
+            "D" | "desktop_control" => Some(Self::DesktopControl),
             _ => None,
         }
     }
@@ -132,10 +136,16 @@ impl FleetIntent {
             | Self::InspectLogs
             | Self::StatusSummary
             | Self::ScreenTriageActionable => ActionRisk::ReadOnly,
-            Self::FocusNode | Self::SyncGit => ActionRisk::Mutating,
+            Self::FocusNode | Self::SyncGit | Self::DesktopControl => ActionRisk::Mutating,
             Self::HaltAutomation => ActionRisk::Destructive,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetingPolicy {
+    StandardFleet,
+    StrictExplicitDesktop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1164,7 +1174,19 @@ pub fn quick_rule_decide(plan: &UtterancePlan) -> FleetDecisionBatch {
 }
 
 pub fn resolve_spoken_node(transcript: &ScrubbedText, roster: &FleetRoster) -> NormalizedUtterance {
-    let canonical_text = normalize_parakeet_aliases(transcript.as_str(), roster);
+    resolve_spoken_node_with_policy(transcript, roster, TargetingPolicy::StandardFleet)
+}
+
+pub fn resolve_spoken_node_with_policy(
+    transcript: &ScrubbedText,
+    roster: &FleetRoster,
+    policy: TargetingPolicy,
+) -> NormalizedUtterance {
+    let raw = transcript.as_str();
+    let canonical_text = match policy {
+        TargetingPolicy::StandardFleet => normalize_parakeet_aliases(raw, roster),
+        TargetingPolicy::StrictExplicitDesktop => raw.trim().to_string(),
+    };
     let lowered = canonical_text.to_lowercase();
     let mut resolved_targets = Vec::new();
 
@@ -1175,10 +1197,10 @@ pub fn resolve_spoken_node(transcript: &ScrubbedText, roster: &FleetRoster) -> N
             .aliases
             .iter()
             .any(|a| !a.is_empty() && contains_phrase_word_bounded(&lowered, &a.to_lowercase()));
-        if contains_phrase_word_bounded(&lowered, &id_lower)
+        let matched = contains_phrase_word_bounded(&lowered, &id_lower)
             || (!name_lower.is_empty() && contains_phrase_word_bounded(&lowered, &name_lower))
-            || alias_match
-        {
+            || alias_match;
+        if matched {
             resolved_targets.push(node.id.clone());
         }
     }
@@ -1347,7 +1369,7 @@ mod tests {
 
     #[test]
     fn fleet_intent_serde_matches_screen_triage_rename() {
-        assert_eq!(FleetIntent::ALL.len(), 7);
+        assert_eq!(FleetIntent::ALL.len(), 8);
         assert_eq!(
             serde_json::to_value(FleetIntent::ScreenTriageActionable).expect("ser"),
             "screen_triage"
@@ -1358,6 +1380,33 @@ mod tests {
         );
         let back: FleetIntent = serde_json::from_str("\"screen_triage\"").expect("de");
         assert_eq!(back, FleetIntent::ScreenTriageActionable);
+        assert_eq!(FleetIntent::from_token("D"), Some(FleetIntent::DesktopControl));
+        assert_eq!(
+            FleetIntent::from_token("desktop_control"),
+            Some(FleetIntent::DesktopControl)
+        );
+        assert_eq!(FleetIntent::DesktopControl.risk(), ActionRisk::Mutating);
+    }
+
+    #[test]
+    fn strict_explicit_desktop_targeting_never_redirects_to_dual_boot_partner() {
+        let roster = sample_roster();
+        let resolved = resolve_spoken_node_with_policy(
+            &ScrubbedText::from_static("click send on node3-win"),
+            &roster,
+            TargetingPolicy::StrictExplicitDesktop,
+        );
+        assert_eq!(resolved.canonical_text, "click send on node3-win");
+        assert_eq!(
+            resolved.resolved_targets,
+            vec![SpokeId::parse("node3-win").expect("id")]
+        );
+        let alias_only = resolve_spoken_node_with_policy(
+            &ScrubbedText::from_static("click send on node 3"),
+            &roster,
+            TargetingPolicy::StrictExplicitDesktop,
+        );
+        assert!(alias_only.resolved_targets.is_empty());
     }
 
     #[test]

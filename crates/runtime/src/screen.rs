@@ -373,9 +373,18 @@ pub async fn capture_redacted_local_frame(
     }
 
     let frame = capturer.capture_jpeg().await?;
+    let audit = autarky_core::CaptureAuditInput {
+        active_process: &meta.app_name,
+        active_bundle_id: meta.bundle_id.as_deref(),
+        active_window_title: &meta.window_title,
+        private_browsing: false,
+        visible_windows: &[],
+        transform: None,
+        redacted_regions: &[],
+        budget: autarky_core::FrameBudget::TriageOverview,
+    };
     match redactor.redact_window_capture(
-        &meta.app_name,
-        &meta.window_title,
+        &audit,
         frame.width,
         frame.height,
         frame.jpeg_bytes,

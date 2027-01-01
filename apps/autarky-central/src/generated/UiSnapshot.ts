@@ -9,4 +9,4 @@ import type { SessionSummaryView } from "./SessionSummaryView";
 import type { ThemePreset } from "./ThemePreset";
 import type { TurnSummary } from "./TurnSummary";
 
-export type UiSnapshot = { version: number, fleetId: string, theme: ThemePreset, killSwitch: KillSwitchState, secretPlane: SecretPlaneStatus, screenWatcher: ScreenWatcherStatus, mcuPorts: Array<McuPortView>, library: Array<DeviceCardView>, nearby: Array<NearbyCandidateView>, sessions: Array<SessionSummaryView>, recentTurns: Array<TurnSummary>, securityBadge: string, };
+export type UiSnapshot = { version: number, fleetId: string, theme: ThemePreset, killSwitch: KillSwitchState, secretPlane: SecretPlaneStatus, screenWatcher: ScreenWatcherStatus, mcuPorts: Array<McuPortView>, library: Array<DeviceCardView>, nearby: Array<NearbyCandidateView>, sessions: Array<SessionSummaryView>, recentTurns: Array<TurnSummary>, securityBadge: string, redactionRules: Array<string>, retentionPolicySummary: string, };
