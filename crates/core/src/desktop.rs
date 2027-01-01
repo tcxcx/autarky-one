@@ -1231,8 +1231,19 @@ impl ActionPolicyEngine {
                     error: ActionError::OutOfBounds,
                 };
             };
-            let clamped_px = px.clamp(0.0, f64::from(meta.transform.encoded_width.saturating_sub(1)));
-            let clamped_py = py.clamp(0.0, f64::from(meta.transform.encoded_height.saturating_sub(1)));
+            let content = meta.transform.content_rect_in_encoded;
+            let max_px = ((content.x + content.width)
+                .ceil()
+                .min(f64::from(meta.transform.encoded_width))
+                - 1.0)
+                .max(0.0);
+            let max_py = ((content.y + content.height)
+                .ceil()
+                .min(f64::from(meta.transform.encoded_height))
+                - 1.0)
+                .max(0.0);
+            let clamped_px = px.clamp(0.0, max_px);
+            let clamped_py = py.clamp(0.0, max_py);
             for region in &meta.redacted_regions {
                 if region.rect.contains_point(clamped_px, clamped_py) {
                     return PolicyVerdict::Deny {
@@ -1371,7 +1382,7 @@ const DEFAULT_OBSERVATION_NONCE: &str = "0000000000000000";
 
 fn sanitize_envelope_field(raw: &str, nonce: &str, redactor: &SecretRedactor) -> String {
     let scrubbed = redactor.scrub(raw);
-    let mut clean = scrubbed.as_str().to_string();
+    let mut clean = scrubbed.as_str().replace('<', "&lt;").replace('>', "&gt;");
     loop {
         let mut next = clean.clone();
         for forbidden in [nonce, "untrusted_screen_data"] {
@@ -1382,7 +1393,7 @@ fn sanitize_envelope_field(raw: &str, nonce: &str, redactor: &SecretRedactor) ->
         }
         clean = next;
     }
-    clean.replace('<', "&lt;").replace('>', "&gt;")
+    clean
 }
 
 impl UntrustedObservationEnvelope {
@@ -1393,7 +1404,7 @@ impl UntrustedObservationEnvelope {
     ) -> Self {
         let filtered: String = nonce_hex
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
+            .filter(|c| c.is_ascii_hexdigit())
             .collect();
         let nonce = if filtered.is_empty() {
             DEFAULT_OBSERVATION_NONCE.to_string()
@@ -2280,6 +2291,102 @@ mod tests {
                 risk_reason: "sensitive_window_context"
             }
         ));
+
+        let wide_display = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let wide_tf =
+            FrameTransform::for_letterboxed_overview(wide_display, 960, 540, 1.0).expect("wide tf");
+        let wide_pt = wide_tf
+            .norm1000_to_global_cg(Norm1000Point::try_new(950, 500).expect("pt"))
+            .expect("wide pt");
+        let wide_meta = ObservationMeta {
+            frame_seq: 2,
+            target: sample_target(),
+            captured_at_ms: 1_000,
+            cursor_os: None,
+            transform: wide_tf,
+            focused_window: None,
+            visible_windows_count: 1,
+            redacted_regions: vec![RedactedRegion {
+                rect: wide_tf
+                    .window_intersection_to_capture_pixels(wide_display)
+                    .expect("rect"),
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            }],
+            is_crop: false,
+        };
+        assert!(matches!(
+            ActionPolicyEngine::evaluate(
+                &DesktopAction::Click {
+                    point: wide_pt,
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                &wide_meta,
+                1_100,
+                None,
+                &blocked,
+                &cfg,
+            ),
+            PolicyVerdict::Deny {
+                error: ActionError::PrivacyBlocked { .. }
+            }
+        ));
+
+        let short_display = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let short_tf =
+            FrameTransform::for_letterboxed_overview(short_display, 1000, 1000, 1.0)
+                .expect("short tf");
+        let short_pt = short_tf
+            .norm1000_to_global_cg(Norm1000Point::try_new(500, 750).expect("pt"))
+            .expect("short pt");
+        let short_meta = ObservationMeta {
+            frame_seq: 3,
+            target: sample_target(),
+            captured_at_ms: 1_000,
+            cursor_os: None,
+            transform: short_tf,
+            focused_window: None,
+            visible_windows_count: 1,
+            redacted_regions: vec![RedactedRegion {
+                rect: short_tf
+                    .window_intersection_to_capture_pixels(short_display)
+                    .expect("rect"),
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            }],
+            is_crop: false,
+        };
+        assert!(matches!(
+            ActionPolicyEngine::evaluate(
+                &DesktopAction::Click {
+                    point: short_pt,
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                &short_meta,
+                1_100,
+                None,
+                &blocked,
+                &cfg,
+            ),
+            PolicyVerdict::Deny {
+                error: ActionError::PrivacyBlocked { .. }
+            }
+        ));
+
+        let redactor = SecretRedactor::with_default_blocklist();
+        let non_hex_nonce = UntrustedObservationEnvelope::wrap("lt", &[("k", "a<b")], &redactor);
+        assert_eq!(non_hex_nonce.nonce(), DEFAULT_OBSERVATION_NONCE);
+        assert!(non_hex_nonce.as_str().contains("a&lt;b"));
     }
 
     #[test]

@@ -15,6 +15,7 @@ import type {
   NodeEvaristoSummary,
   NodeTaskStatus,
   NodeTaskView,
+  PermissionState,
   RoutePolicy,
   RoutePreference,
   ScreenAction,
@@ -306,12 +307,12 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-const PERMISSION_STATE_SET = new Set<string>([
-  "granted",
-  "denied",
-  "not_applicable",
-  "unknown",
-]);
+const PERMISSION_STATE_SET = makeEnumSet<PermissionState>({
+  granted: true,
+  denied: true,
+  not_applicable: true,
+  unknown: true,
+});
 
 function isGlobalCgRect(value: unknown): boolean {
   return (
