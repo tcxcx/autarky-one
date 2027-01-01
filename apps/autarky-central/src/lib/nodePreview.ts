@@ -1,4 +1,5 @@
 import type { DeviceCardView } from "../generated";
+import { QUICK_NODE_TASKS } from "./catalog";
 
 const ORDINAL_WORDS: ReadonlyArray<readonly [number, readonly string[]]> = [
   [1, ["1", "one", "uno", "una", "first", "primero", "primera"]],
@@ -357,4 +358,14 @@ export function detectMentionedNodes(
     result.push(item.card);
   }
   return result;
+}
+
+export function buildCommandExample(library: readonly DeviceCardView[]): string {
+  const clauses = library
+    .filter((card) => card.online)
+    .slice(0, 2)
+    .map((card, index) => `${card.name} ${QUICK_NODE_TASKS[index].label.toLowerCase()}`);
+  return clauses.length > 0
+    ? clauses.join(", ")
+    : "No device is online to take a command";
 }

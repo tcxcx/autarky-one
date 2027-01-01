@@ -33,10 +33,15 @@ import type {
   UiEvent,
   UiSnapshot,
 } from "../generated";
-import { CLASS_META, THEME_ORDER, TIER_URI_SLUG } from "./catalog";
-import { buildFallbackDetail, PREVIEW_SNAPSHOT } from "./previewData";
+import { THEME_ORDER } from "./catalog";
 
-export type ConnectionMode = "connecting" | "live" | "preview";
+export type ConnectionFailure = "unreachable" | "unauthorized" | "incompatible";
+
+export type ConnectionMode =
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | ConnectionFailure;
 
 export const MAX_RECENT_TURNS = 25;
 export const MAX_RECENT_NODE_TASKS = 20;
@@ -152,9 +157,6 @@ export function mergeRecentTasks(
     )
     .slice(0, maxCount);
 }
-const PREVIEW_BRAIN_MESH_ADDR = "100.96.0.2:7421";
-const PREVIEW_BRAIN_PUBKEY_HEX = "0123456789abcdef".repeat(4);
-const PREVIEW_INVITE_TTL_MS = 10 * 60 * 1000;
 
 export interface PairInviteState {
   uri: string;
@@ -164,6 +166,7 @@ export interface PairInviteState {
 
 export interface FleetClientState {
   mode: ConnectionMode;
+  hasSnapshot: boolean;
   snapshot: UiSnapshot;
   listening: boolean;
   speaking: boolean;
@@ -865,555 +868,74 @@ export function applyUiEvent(
   }
 }
 
-function transportForPolicy(card: DeviceCardView, policy: RoutePolicy): string {
-  if (!card.online) {
-    return "Offline";
-  }
-  if (card.tier === "tier_c_microcontroller") {
-    return "Bridge Serial";
-  }
-  if (policy.mode === "cloudflare_one_only") {
-    return "Cloudflare One";
-  }
-  if (policy.mode === "local_only") {
-    return "Local mDNS";
-  }
-  return policy.prefer === "local_first" ? "Local mDNS" : "Cloudflare One";
-}
-
-export function buildPreviewInvite(
-  deviceClass: DeviceClass,
-  nowMs: number = Date.now(),
-): PairInviteState {
-  const token = `tok_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  const exp = nowMs + PREVIEW_INVITE_TTL_MS;
-  const tier = TIER_URI_SLUG[CLASS_META[deviceClass].tier];
-  const uri = `evaristo://pair?token=${token}&brain=${PREVIEW_BRAIN_MESH_ADDR}&exp=${exp}&tier=${tier}&pk=${PREVIEW_BRAIN_PUBKEY_HEX}`;
-  if (deviceClass === "microcontroller") {
-    return {
-      uri,
-      deviceClass,
-      shellCommand:
-        "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby",
-    };
-  }
-  return {
-    uri,
-    deviceClass,
-    shellCommand: `autarky-one spoke join "${uri}"`,
-  };
-}
-
-export function applyLocalCommand(
-  state: FleetClientState,
-  command: UiCommand,
-): FleetClientState {
-  switch (command.type) {
-    case "set_theme":
-      saveStoredTheme(command.theme, state.snapshot.fleetId);
-      return {
-        ...state,
-        snapshot: { ...state.snapshot, theme: command.theme },
-      };
-    case "set_route":
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) =>
-            card.id === command.spokeId
-              ? {
-                  ...card,
-                  routePolicy: command.route,
-                  activeTransport: transportForPolicy(card, command.route),
-                }
-              : card,
-          ),
-        },
-      };
-    case "toggle_mic":
-      return {
-        ...state,
-        listening: !state.listening,
-      };
-    case "trigger_kill_switch":
-      return {
-        ...state,
-        listening: false,
-        speaking: false,
-        snapshot: {
-          ...state.snapshot,
-          killSwitch: {
-            halted: true,
-            epoch: state.snapshot.killSwitch.epoch + 1,
-            source: "ui_button",
-          },
-        },
-      };
-    case "reset_kill_switch":
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          killSwitch: {
-            halted: false,
-            epoch: state.snapshot.killSwitch.epoch + 1,
-            source: null,
-          },
-        },
-      };
-    case "start_pair":
-      return {
-        ...state,
-        pairInvite: buildPreviewInvite(command.class),
-      };
-    case "pair_nearby": {
-      const candidate = state.snapshot.nearby.find(
-        (item) => item.candidateId === command.candidateId,
-      );
-      if (!candidate) {
-        return state;
-      }
-      const meta = CLASS_META[candidate.class];
-      const nextCard: DeviceCardView = {
-        id: candidate.candidateId,
-        name: command.name.trim() || candidate.suggestedName,
-        ordinal: null,
-        aliases: [candidate.candidateId, (command.name.trim() || candidate.suggestedName).toLowerCase()],
-        class: candidate.class,
-        tier: meta.tier,
-        online: true,
-        meshIp: candidate.endpointHint.startsWith("100.96.")
-          ? candidate.endpointHint
-          : null,
-        localHost: candidate.bridgeSpoke
-          ? `${candidate.bridgeSpoke} ${candidate.endpointHint}`
-          : candidate.endpointHint,
-        activeTransport: candidate.bridgeSpoke
-          ? "Bridge Serial"
-          : candidate.source === "cloudflare_one_team"
-            ? "Cloudflare One"
-            : "Local mDNS",
-        routePolicy:
-          meta.tier === "tier_c_microcontroller"
-            ? { mode: "local_only" }
-            : { mode: "automatic", prefer: "local_first" },
-        latencyMs: candidate.bridgeSpoke ? 9 : 4,
-        activeOrcaSessions: 0,
-        evaristoActive: false,
-        evaristo: {
-          busy: false,
-          queuedCount: 0,
-          activeTask: null,
-          lastCompletedTask: null,
-          lastScreenVerdict: null,
-        },
-      };
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          nearby: state.snapshot.nearby.filter(
-            (item) => item.candidateId !== command.candidateId,
-          ),
-          library: [...state.snapshot.library, nextCard],
-        },
-      };
-    }
-    case "broadcast_command": {
-      const nextTurnId =
-        state.snapshot.recentTurns.reduce(
-          (max, turn) => (turn.turnId > max ? turn.turnId : max),
-          0,
-        ) + 1;
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          recentTurns: prependTurn(state.snapshot.recentTurns, {
-            turnId: nextTurnId,
-            transcript: command.text,
-            outcomeLabel: "broadcast_preview",
-            latencyMs: 142,
-          }),
-        },
-      };
-    }
-    case "toggle_screen_watcher": {
-      const effectiveEnabled =
-        command.enabled && !state.snapshot.killSwitch.halted;
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          screenWatcher: {
-            ...state.snapshot.screenWatcher,
-            enabled: effectiveEnabled,
-          },
-        },
-      };
-    }
-    case "start_desktop_task": {
-      if (state.snapshot.killSwitch.halted) {
-        return state;
-      }
-      const targetCard = state.snapshot.library.find(
-        (card) => card.id === command.target.spokeId,
-      );
-      if (!targetCard || !targetCard.online) {
-        return state;
-      }
-      const nowMs = Date.now();
-      const nextTaskId =
-        state.snapshot.library.reduce((max, card) => {
-          const activeId = card.evaristo.activeTask?.taskId ?? 0;
-          const lastId = card.evaristo.lastCompletedTask?.taskId ?? 0;
-          return Math.max(max, activeId, lastId);
-        }, 0) + 1;
-      const nextTask: NodeTaskView = {
-        taskId: nextTaskId,
-        batchId: null,
-        spokeId: command.target.spokeId,
-        intent: "desktop_control",
-        origin: "device_sheet",
-        location:
-          command.target.spokeId === "brain-mac"
-            ? "local_brain"
-            : "remote_mesh",
-        status: "running",
-        instruction: command.instruction,
-        summary: `Pinned Display #${command.target.displayId} (boot ${command.target.sessionBootId.slice(0, 8)})`,
-        startedAtMs: nowMs,
-        updatedAtMs: nowMs,
-        latencyMs: null,
-        targetDisplay: command.target.displayId,
-        currentStep: 1,
-        pendingConsent: null,
-        recentSteps: [
-          {
-            stepIdx: 0,
-            actionSummary: `Bound target Display #${command.target.displayId}`,
-            fingerprintHex: "00000001",
-            verified: true,
-            postFrameSha256Hex: null,
-            executedAtMs: nowMs,
-          },
-        ],
-      };
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) =>
-            card.id === command.target.spokeId
-              ? {
-                  ...card,
-                  evaristoActive: true,
-                  evaristo: {
-                    ...card.evaristo,
-                    busy: true,
-                    activeTask: nextTask,
-                  },
-                }
-              : card,
-          ),
-        },
-      };
-    }
-    case "pause_node_task": {
-      const nowMs = Date.now();
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) => {
-            const active = card.evaristo.activeTask;
-            if (
-              card.id !== command.spokeId ||
-              !active ||
-              active.taskId !== command.taskId ||
-              active.status !== "running"
-            ) {
-              return card;
-            }
-            return {
-              ...card,
-              evaristo: {
-                ...card.evaristo,
-                busy: true,
-                activeTask: {
-                  ...active,
-                  status: "paused",
-                  summary: "Paused by operator",
-                  updatedAtMs: nowMs,
-                },
-              },
-            };
-          }),
-        },
-      };
-    }
-    case "resume_node_task": {
-      if (state.snapshot.killSwitch.halted) {
-        return state;
-      }
-      const nowMs = Date.now();
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) => {
-            const active = card.evaristo.activeTask;
-            if (
-              card.id !== command.spokeId ||
-              !active ||
-              active.taskId !== command.taskId ||
-              (active.status !== "paused" &&
-                active.status !== "paused_by_user_takeover")
-            ) {
-              return card;
-            }
-            return {
-              ...card,
-              evaristoActive: true,
-              evaristo: {
-                ...card.evaristo,
-                busy: true,
-                activeTask: {
-                  ...active,
-                  status: "running",
-                  summary: "Resumed by operator",
-                  updatedAtMs: nowMs,
-                },
-              },
-            };
-          }),
-        },
-      };
-    }
-    case "steer_node_task": {
-      const trimmed = command.correction.trim();
-      if (trimmed.length === 0) {
-        return state;
-      }
-      const nowMs = Date.now();
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) => {
-            const active = card.evaristo.activeTask;
-            if (
-              card.id !== command.spokeId ||
-              !active ||
-              active.taskId !== command.taskId
-            ) {
-              return card;
-            }
-            const nextStepIdx =
-              active.recentSteps.length > 0
-                ? active.recentSteps[active.recentSteps.length - 1].stepIdx + 1
-                : 0;
-            const nextSteps = [
-              ...active.recentSteps,
-              {
-                stepIdx: nextStepIdx,
-                actionSummary: `Operator steer: ${trimmed}`,
-                fingerprintHex: "57ee0001",
-                verified: true,
-                postFrameSha256Hex: null,
-                executedAtMs: nowMs,
-              },
-            ];
-            return {
-              ...card,
-              evaristo: {
-                ...card.evaristo,
-                activeTask: {
-                  ...active,
-                  currentStep: nextStepIdx + 1,
-                  summary: `Steered: ${trimmed}`,
-                  updatedAtMs: nowMs,
-                  recentSteps: nextSteps,
-                },
-              },
-            };
-          }),
-        },
-      };
-    }
-    case "resolve_consent": {
-      const nowMs = Date.now();
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) => {
-            const active = card.evaristo.activeTask;
-            if (
-              card.id !== command.spokeId ||
-              !active ||
-              active.taskId !== command.taskId ||
-              active.status !== "awaiting_consent" ||
-              !active.pendingConsent ||
-              active.pendingConsent.consentId !== command.consentId
-            ) {
-              return card;
-            }
-            if (command.decision === "approve") {
-              if (
-                state.snapshot.killSwitch.halted ||
-                nowMs >= active.pendingConsent.expiresAtMs
-              ) {
-                return card;
-              }
-              const nextStepIdx =
-                active.recentSteps.length > 0
-                  ? active.recentSteps[active.recentSteps.length - 1].stepIdx + 1
-                  : 0;
-              return {
-                ...card,
-                evaristoActive: true,
-                evaristo: {
-                  ...card.evaristo,
-                  busy: true,
-                  activeTask: {
-                    ...active,
-                    status: "running",
-                    pendingConsent: null,
-                    currentStep: nextStepIdx + 1,
-                    summary: "Consent approved; resuming action",
-                    updatedAtMs: nowMs,
-                    recentSteps: [
-                      ...active.recentSteps,
-                      {
-                        stepIdx: nextStepIdx,
-                        actionSummary: `Approved consent #${command.consentId}: ${active.pendingConsent.actionSummary}`,
-                        fingerprintHex: "a9900e01",
-                        verified: true,
-                        postFrameSha256Hex: null,
-                        executedAtMs: nowMs,
-                      },
-                    ],
-                  },
-                },
-              };
-            }
-            const deniedTask: NodeTaskView = {
-              ...active,
-              status: "cancelled",
-              pendingConsent: null,
-              summary: `Consent #${command.consentId} denied by operator`,
-              updatedAtMs: nowMs,
-            };
-            return {
-              ...card,
-              evaristoActive: false,
-              evaristo: {
-                ...card.evaristo,
-                busy: false,
-                activeTask: null,
-                lastCompletedTask: deniedTask,
-              },
-            };
-          }),
-        },
-      };
-    }
-    case "cancel_node_task": {
-      const targetCard = state.snapshot.library.find(
-        (card) =>
-          card.id === command.spokeId &&
-          card.evaristo.activeTask?.taskId === command.taskId,
-      );
-      if (!targetCard) {
-        return state;
-      }
-      const nowMs = Date.now();
-      return {
-        ...state,
-        snapshot: {
-          ...state.snapshot,
-          library: state.snapshot.library.map((card) => {
-            const active = card.evaristo.activeTask;
-            if (
-              card.id !== command.spokeId ||
-              !active ||
-              active.taskId !== command.taskId
-            ) {
-              return card;
-            }
-            const cancelledTask: NodeTaskView = {
-              ...active,
-              status: "cancelled",
-              pendingConsent: null,
-              summary: "Cancelled by operator",
-              updatedAtMs: nowMs,
-            };
-            return {
-              ...card,
-              evaristoActive: false,
-              evaristo: {
-                ...card.evaristo,
-                busy: false,
-                activeTask: null,
-                lastCompletedTask: cancelledTask,
-              },
-            };
-          }),
-        },
-      };
-    }
-    case "dispatch_node_task":
-    case "clear_overlays":
-    case "ping_mcu":
-    case "set_mcu_pin":
-      return state;
-  }
-}
+const EMPTY_SNAPSHOT: UiSnapshot = {
+  version: 0,
+  fleetId: "",
+  theme: "light",
+  killSwitch: { halted: false, epoch: 0, source: null },
+  secretPlane: {
+    backend: "",
+    vaultName: "",
+    sshAgentDetected: false,
+    rateLimitRemaining: null,
+    bindings: [],
+  },
+  screenWatcher: {
+    enabled: false,
+    backend: "",
+    blockedCount: 0,
+    lastVerdict: null,
+    lastError: null,
+  },
+  mcuPorts: [],
+  library: [],
+  nearby: [],
+  sessions: [],
+  recentTurns: [],
+  securityBadge: "",
+  redactionRules: [],
+  retentionPolicySummary: "",
+};
 
 export function createInitialClientState(): FleetClientState {
   const stored = loadStoredTheme();
   return {
     mode: "connecting",
-    snapshot: {
-      ...PREVIEW_SNAPSHOT,
-      theme: stored ?? PREVIEW_SNAPSHOT.theme,
-    },
+    hasSnapshot: false,
+    snapshot: { ...EMPTY_SNAPSHOT, theme: stored ?? EMPTY_SNAPSHOT.theme },
     listening: false,
     speaking: false,
     pairInvite: null,
   };
 }
 
+const DETAIL_TIMEOUT_MS = 1600;
+
 export async function fetchDeviceDetail(
-  mode: ConnectionMode,
-  card: DeviceCardView,
-  secretPlane: SecretPlaneStatus,
-): Promise<DeviceDetailView> {
-  if (mode !== "live") {
-    return buildFallbackDetail(card, secretPlane);
-  }
+  spokeId: string,
+): Promise<DeviceDetailView | null> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), DETAIL_TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 1600);
-    const response = await fetch(`/api/devices/${encodeURIComponent(card.id)}`, {
+    const response = await fetch(`/api/devices/${encodeURIComponent(spokeId)}`, {
       credentials: "same-origin",
       signal: controller.signal,
     });
-    window.clearTimeout(timeout);
     if (!response.ok) {
-      return buildFallbackDetail(card, secretPlane);
+      return null;
     }
     const payload: unknown = await response.json();
-    return isDeviceDetail(payload) ? payload : buildFallbackDetail(card, secretPlane);
+    return isDeviceDetail(payload) ? payload : null;
   } catch {
-    return buildFallbackDetail(card, secretPlane);
+    return null;
+  } finally {
+    window.clearTimeout(timeout);
   }
 }
 
 export interface BrainConnectionHandle {
-  send: (command: UiCommand) => void;
+  send: (command: UiCommand) => boolean;
+  retry: () => void;
   close: () => void;
 }
 
@@ -1440,15 +962,14 @@ export function connectBrainClient(callbacks: {
     backoffMs = Math.min(backoffMs * 2, 5000);
   };
 
-  const handleFetchFailure = () => {
+  const handleFetchFailure = (failure: ConnectionFailure) => {
     if (closed) {
       return;
     }
-    if (hasBeenLive) {
-      scheduleReconnect();
-      return;
-    }
-    callbacks.onMode("preview");
+    callbacks.onMode(
+      failure === "unreachable" && hasBeenLive ? "reconnecting" : failure,
+    );
+    scheduleReconnect();
   };
 
   const openSocket = async () => {
@@ -1478,8 +999,12 @@ export function connectBrainClient(callbacks: {
       }
 
       const contentType = response.headers.get("content-type") ?? "";
+      if (response.status === 401 || response.status === 403) {
+        handleFetchFailure("unauthorized");
+        return;
+      }
       if (!response.ok || !contentType.includes("application/json")) {
-        handleFetchFailure();
+        handleFetchFailure("unreachable");
         return;
       }
 
@@ -1488,13 +1013,12 @@ export function connectBrainClient(callbacks: {
         return;
       }
       if (!isSnapshot(payload)) {
-        handleFetchFailure();
+        handleFetchFailure("incompatible");
         return;
       }
 
       hasBeenLive = true;
       callbacks.onLiveSnapshot(payload);
-      callbacks.onMode("live");
 
       const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = token
@@ -1529,6 +1053,7 @@ export function connectBrainClient(callbacks: {
           socket = null;
         }
         if (!closed) {
+          callbacks.onMode("reconnecting");
           scheduleReconnect();
         }
       };
@@ -1540,7 +1065,7 @@ export function connectBrainClient(callbacks: {
       if (activeFetchController === controller) {
         activeFetchController = null;
       }
-      handleFetchFailure();
+      handleFetchFailure("unreachable");
     }
   };
 
@@ -1548,9 +1073,22 @@ export function connectBrainClient(callbacks: {
 
   return {
     send: (command: UiCommand) => {
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify(command));
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        return false;
       }
+      socket.send(JSON.stringify(command));
+      return true;
+    },
+    retry: () => {
+      if (closed || socket !== null || activeFetchController !== null) {
+        return;
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      backoffMs = 500;
+      void openSocket();
     },
     close: () => {
       closed = true;

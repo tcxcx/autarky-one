@@ -2,20 +2,108 @@ import { useState } from "react";
 import type { McuPortView, NearbyCandidateView } from "../generated";
 import { CLASS_META, DISCOVERY_META, DISCOVERY_ORDER } from "../lib/catalog";
 import { DeviceIllustration } from "./DeviceIllustration";
+import { EmptyState } from "./EmptyState";
 
 interface NearbyViewProps {
   candidates: readonly NearbyCandidateView[];
   mcuPorts: readonly McuPortView[];
   halted: boolean;
+  onOpenAddDevice: () => void;
   onPair: (candidateId: string, name: string) => void;
   onPingMcu: (port: string) => void;
   onSetMcuPin: (port: string, pin: number, high: boolean) => void;
+}
+
+const MAX_GPIO_PIN = 255;
+
+function McuRow({
+  entry,
+  halted,
+  onPing,
+  onSetPin,
+}: {
+  entry: McuPortView;
+  halted: boolean;
+  onPing: (port: string) => void;
+  onSetPin: (port: string, pin: number, high: boolean) => void;
+}) {
+  const [pinText, setPinText] = useState("");
+  const parsedPin = Number.parseInt(pinText, 10);
+  const pin = parsedPin >= 0 && parsedPin <= MAX_GPIO_PIN ? parsedPin : null;
+  return (
+      <div className="candidate-row">
+        <div className="candidate-left">
+          <div className="device-figure">
+            <DeviceIllustration
+              deviceClass="microcontroller"
+              online={entry.lastStatusTone !== "bad"}
+              compact
+            />
+          </div>
+          <div className="candidate-copy">
+            <div className="device-name">{entry.label}</div>
+            <div className="meta-row">
+              <span className="mono">{entry.port}</span>
+              {entry.lastStatus && (
+                <span className="state" data-tone={entry.lastStatusTone ?? "ok"}>
+                  {entry.lastStatus}
+                </span>
+              )}
+              {entry.lastTelemetry && (
+                <span className="mono">{entry.lastTelemetry}</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="candidate-right">
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={halted}
+            aria-label={`Ping ${entry.port}`}
+            onClick={() => onPing(entry.port)}
+          >
+            Ping
+          </button>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="text-input pin-input"
+            value={pinText}
+            placeholder="Pin"
+            aria-label={`GPIO pin on ${entry.port}`}
+            disabled={halted}
+            onChange={(event) =>
+              setPinText(event.target.value.replace(/\D/g, "").slice(0, 3))
+            }
+          />
+          {[true, false].map((high) => (
+            <button
+              key={String(high)}
+              type="button"
+              className="ghost-btn"
+              disabled={halted || pin === null}
+              aria-label={`Set GPIO ${pin ?? "pin"} ${high ? "high" : "low"} on ${entry.port}`}
+              onClick={() => {
+                if (pin !== null) {
+                  onSetPin(entry.port, pin, high);
+                }
+              }}
+            >
+              {high ? "High" : "Low"}
+            </button>
+          ))}
+        </div>
+      </div>
+  );
 }
 
 export function NearbyView({
   candidates,
   mcuPorts,
   halted,
+  onOpenAddDevice,
   onPair,
   onPingMcu,
   onSetMcuPin,
@@ -31,183 +119,125 @@ export function NearbyView({
   return (
     <section aria-label="Nearby auto-discovered devices">
       <div className="section-header">
-        <div className="section-title-block">
+        <div>
           <h1>Nearby</h1>
           <p className="section-subtitle">
-            Unassigned devices detected across Cloudflare One, LAN mDNS, USB Serial, and BLE.
+            Devices the Brain can see that are not paired yet.
           </p>
         </div>
-        <div className="fleet-stats">
-          <span>{candidates.length} unassigned</span>
-        </div>
+        {candidates.length > 0 && (
+          <span className="count">{candidates.length} unassigned</span>
+        )}
       </div>
 
       {grouped.length === 0 ? (
-        <div className="panel">
-          <div className="empty-state">
-            <strong>No unassigned devices waiting.</strong>
-            <span>
-              Enroll a machine in Cloudflare One or plug an Arduino/ESP32 into any paired spoke to surface it here.
-            </span>
-          </div>
-        </div>
+        <EmptyState
+          title="Nothing waiting to pair"
+          framed
+          actions={
+            <button type="button" className="primary-btn" onClick={onOpenAddDevice}>
+              Add Device
+            </button>
+          }
+        >
+          A device appears here when the Brain finds one on your network, or
+          plugged into a paired computer.
+        </EmptyState>
       ) : (
-        <div className="group-stack">
-          {grouped.map((group) => (
-            <div className="group-card" key={group.source}>
-              <div className="group-header">
-                <div>
-                  <div className="group-title">{group.meta.label}</div>
-                  <div className="group-desc">{group.meta.detail}</div>
-                </div>
-                <span className="badge" data-tone="info">
-                  {group.meta.badge}
-                </span>
-              </div>
+        grouped.map((group) => (
+          <section className="ledger-group" key={group.source}>
+            <div className="ledger-head">
+              <h2>{group.meta.label}</h2>
+              <p>{group.meta.detail}</p>
+              <span className="count">{group.items.length} found</span>
+            </div>
 
-              <div className="candidate-list">
-                {group.items.map((candidate) => {
-                  const classMeta = CLASS_META[candidate.class];
-                  const draftName =
-                    nameOverrides[candidate.candidateId] ?? candidate.suggestedName;
-                  return (
-                    <div className="candidate-row" key={candidate.candidateId}>
-                      <div className="candidate-left">
-                        <div className="hw-frame-sm">
-                          <DeviceIllustration
-                            deviceClass={candidate.class}
-                            online
-                            compact
-                          />
-                        </div>
-                        <div style={{ minWidth: 0 }}>
-                          <div className="device-name" style={{ fontSize: "14px" }}>
-                            {candidate.suggestedName}
-                          </div>
-                          <div className="endpoint-row" style={{ marginTop: "4px" }}>
-                            <span className="badge">{classMeta.shortLabel}</span>
-                            <span className="mono-tag">{candidate.endpointHint}</span>
-                            {candidate.bridgeSpoke && (
-                              <span className="badge" data-tone="warn">
-                                bridge: {candidate.bridgeSpoke}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="candidate-right">
-                        <input
-                          type="text"
-                          className="text-input candidate-name-input"
-                          value={draftName}
-                          aria-label={`Device name for ${candidate.suggestedName}`}
-                          onChange={(event) =>
-                            setNameOverrides((prev) => ({
-                              ...prev,
-                              [candidate.candidateId]: event.target.value,
-                            }))
-                          }
+            <div>
+              {group.items.map((candidate) => {
+                const draftName =
+                  nameOverrides[candidate.candidateId] ?? candidate.suggestedName;
+                return (
+                  <div className="candidate-row" key={candidate.candidateId}>
+                    <div className="candidate-left">
+                      <div className="device-figure">
+                        <DeviceIllustration
+                          deviceClass={candidate.class}
+                          online
+                          compact
                         />
-                        <button
-                          type="button"
-                          className="primary-btn"
-                          onClick={() =>
-                            onPair(candidate.candidateId, draftName.trim() || candidate.suggestedName)
-                          }
-                        >
-                          Pair
-                        </button>
+                      </div>
+                      <div className="candidate-copy">
+                        <div className="device-name">{candidate.suggestedName}</div>
+                        <div className="meta-row">
+                          <span>{CLASS_META[candidate.class].shortLabel}</span>
+                          <span className="mono">{candidate.endpointHint}</span>
+                          {candidate.bridgeSpoke && (
+                            <span>
+                              via <span className="mono">{candidate.bridgeSpoke}</span>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+
+                    <div className="candidate-right">
+                      <input
+                        type="text"
+                        className="text-input candidate-name-input"
+                        value={draftName}
+                        aria-label={`Device name for ${candidate.suggestedName}`}
+                        onChange={(event) =>
+                          setNameOverrides((prev) => ({
+                            ...prev,
+                            [candidate.candidateId]: event.target.value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        aria-label={`Pair ${candidate.suggestedName}`}
+                        onClick={() =>
+                          onPair(candidate.candidateId, draftName.trim() || candidate.suggestedName)
+                        }
+                      >
+                        Pair
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          ))}
-        </div>
+          </section>
+        ))
       )}
 
-      <section className="group-card mcu-section" aria-label="USB Serial MCU Bridges">
-        <div className="group-header">
-          <div>
-            <div className="group-title">USB Serial MCU Bridges</div>
-            <div className="group-desc">
-              Send framed serial ping and GPIO 13 pin commands over host USB bridges.
-            </div>
-          </div>
-          <span className="badge" data-tone={mcuPorts.length > 0 ? "info" : "muted"}>
-            {mcuPorts.length} {mcuPorts.length === 1 ? "port" : "ports"}
-          </span>
+      <section className="ledger-group" aria-label="USB Serial MCU Bridges">
+        <div className="ledger-head">
+          <h2>USB Serial MCU bridges</h2>
+          <p>Ping a board, or set one of its GPIO pins.</p>
+          {mcuPorts.length > 0 && (
+            <span className="count">
+              {mcuPorts.length} {mcuPorts.length === 1 ? "port" : "ports"}
+            </span>
+          )}
         </div>
 
         {mcuPorts.length === 0 ? (
-          <div className="empty-state">
-            <strong>No USB serial MCU ports detected.</strong>
-            <span>
-              Run autarky-one mcu scan on a host spoke or plug in a board for USB auto-detection.
-            </span>
+          <div className="quiet-note">
+            No USB serial MCU ports detected. Plug in a board, or run{" "}
+            <span className="mono">autarky-one mcu scan</span> on a host spoke.
           </div>
         ) : (
-          <div className="candidate-list">
+          <div>
             {mcuPorts.map((entry) => (
-              <div className="mcu-row" key={entry.port}>
-                <div className="candidate-left">
-                  <div className="hw-frame-sm">
-                    <DeviceIllustration
-                      deviceClass="microcontroller"
-                      online={!halted}
-                      compact
-                    />
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="device-name" style={{ fontSize: "14px" }}>
-                      {entry.label}
-                    </div>
-                    <div className="endpoint-row" style={{ marginTop: "4px" }}>
-                      <span className="mono-tag">{entry.port}</span>
-                      {entry.lastStatus && (
-                        <span className="badge" data-tone={entry.lastStatusTone ?? "ok"}>
-                          {entry.lastStatus}
-                        </span>
-                      )}
-                      {entry.lastTelemetry && (
-                        <span className="mono-tag">{entry.lastTelemetry}</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mcu-actions">
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    disabled={halted}
-                    aria-label={`Ping ${entry.port}`}
-                    onClick={() => onPingMcu(entry.port)}
-                  >
-                    Ping
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    disabled={halted}
-                    aria-label={`Set GPIO 13 high on ${entry.port}`}
-                    onClick={() => onSetMcuPin(entry.port, 13, true)}
-                  >
-                    GPIO 13 High
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    disabled={halted}
-                    aria-label={`Set GPIO 13 low on ${entry.port}`}
-                    onClick={() => onSetMcuPin(entry.port, 13, false)}
-                  >
-                    GPIO 13 Low
-                  </button>
-                </div>
-              </div>
+              <McuRow
+                key={entry.port}
+                entry={entry}
+                halted={halted}
+                onPing={onPingMcu}
+                onSetPin={onSetMcuPin}
+              />
             ))}
           </div>
         )}

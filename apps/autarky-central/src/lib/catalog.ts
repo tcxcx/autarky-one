@@ -13,6 +13,49 @@ import type {
   TaskExecutionLocation,
   ThemePreset,
 } from "../generated";
+import type { ConnectionMode } from "./brainClient";
+
+export const CONNECTION_META: Record<
+  ConnectionMode,
+  { label: string; tone: "ok" | "warn" | "bad" | "muted"; title: string; detail: string }
+> = {
+  live: {
+    label: "Live WS",
+    tone: "ok",
+    title: "Connected to the Brain",
+    detail: "Commands are being delivered.",
+  },
+  connecting: {
+    label: "Connecting",
+    tone: "muted",
+    title: "Connecting to the Brain",
+    detail: "Waiting for the fleet snapshot.",
+  },
+  reconnecting: {
+    label: "Reconnecting",
+    tone: "bad",
+    title: "Connection to the Brain lost",
+    detail: "Commands, including Halt, are not being sent. What you see may be out of date.",
+  },
+  unreachable: {
+    label: "Unreachable",
+    tone: "bad",
+    title: "No Brain at this address",
+    detail: "Start the Brain, or open the link it prints when it starts. This page keeps retrying.",
+  },
+  unauthorized: {
+    label: "Link expired",
+    tone: "bad",
+    title: "This link has expired",
+    detail: "The Brain refused it, so commands are not being sent. Open the new link the Brain printed when it last started.",
+  },
+  incompatible: {
+    label: "Incompatible",
+    tone: "bad",
+    title: "This viewer cannot read the Brain",
+    detail: "The Brain sent data in a format this viewer does not know. Rebuild both from the same version.",
+  },
+};
 
 export const THEME_ORDER: readonly ThemePreset[] = [
   "tokyo_night",
@@ -29,33 +72,33 @@ export const THEME_META: Record<
 > = {
   tokyo_night: {
     label: "Tokyo Night",
-    description: "Default cool indigo dark",
-    swatches: ["#1a1b26", "#24283b", "#7aa2f7"],
+    description: "Cool indigo dark",
+    swatches: ["#1a1b26", "#1f2030", "#ff6600"],
   },
   catppuccin: {
     label: "Catppuccin",
     description: "Soft Mocha slate",
-    swatches: ["#1e1e2e", "#313244", "#89b4fa"],
+    swatches: ["#1e1e2e", "#242436", "#ff6600"],
   },
   everforest: {
     label: "Everforest",
     description: "Warm mossy forest dark",
-    swatches: ["#2d353b", "#3c484e", "#a7c080"],
+    swatches: ["#2d353b", "#333c42", "#ff6600"],
   },
   gruvbox: {
     label: "Gruvbox",
-    description: "Retro amber charcoal",
-    swatches: ["#282828", "#3c3836", "#fe8019"],
+    description: "Retro warm charcoal",
+    swatches: ["#282828", "#2f2d2c", "#ff6600"],
   },
   matte_black: {
     label: "Matte Black",
-    description: "High-contrast monochrome",
-    swatches: ["#0c0c0d", "#1c1c1f", "#e8e8ec"],
+    description: "Carbon hardware",
+    swatches: ["#0f0e12", "#17161b", "#ff6600"],
   },
   light: {
     label: "Light",
-    description: "Tactile daylight surface",
-    swatches: ["#f2f2f5", "#ffffff", "#1d64e8"],
+    description: "Mist catalog",
+    swatches: ["#f6f8f7", "#ffffff", "#ff6600"],
   },
 };
 
@@ -88,7 +131,7 @@ export const CLASS_META: Record<
     subtitle: "macOS Apple Silicon compute spoke",
     onboardingSteps: [
       'Run autarky-one spoke join "<uri>" on the target Mac.',
-      "Confirm Cloudflare One WARP is enrolled on 100.96.0.0/12.",
+      "Confirm Cloudflare One WARP is connected.",
       "Start autarky-one spoke connect and approve Screen Recording and Accessibility permissions.",
     ],
   },
@@ -99,7 +142,7 @@ export const CLASS_META: Record<
     subtitle: "Hyprland / Wayland compute spoke",
     onboardingSteps: [
       'Run autarky-one spoke join "<uri>" inside an Omarchy terminal.',
-      "Verify Cloudflare One WARP mesh IP is reachable on 100.96.0.0/12.",
+      "Confirm Cloudflare One WARP is connected.",
       "Start autarky-one spoke connect to sync sessions and telemetry with Brain.",
     ],
   },
@@ -110,18 +153,18 @@ export const CLASS_META: Record<
     subtitle: "Windows DXGI + UIA compute spoke",
     onboardingSteps: [
       'Run autarky-one spoke join "<uri>" in a Windows terminal.',
-      "Confirm Cloudflare One WARP is active on 100.96.0.0/12.",
-      "Start autarky-one spoke connect; optional RTX Clef-Flash 9B endpoint pairs automatically.",
+      "Confirm Cloudflare One WARP is connected.",
+      "Start autarky-one spoke connect to sync sessions and telemetry with the Brain.",
     ],
   },
   raspberry_pi: {
     label: "Raspberry Pi",
     shortLabel: "Pi SBC",
     tier: "tier_b_edge_sbc",
-    subtitle: "Static ARM64 edge spoke (<20 MB RAM)",
+    subtitle: "ARM64 edge spoke",
     onboardingSteps: [
       'Run autarky-one spoke join "<uri>" on the Pi over SSH.',
-      "Confirm Cloudflare One WARP is active on 100.96.0.0/12.",
+      "Confirm Cloudflare One WARP is connected.",
       "Start autarky-one spoke connect to expose edge status and USB serial bridges.",
     ],
   },
@@ -133,7 +176,7 @@ export const CLASS_META: Record<
     onboardingSteps: [
       "Plug the board into any paired Mac, Windows, Omarchy, or Raspberry Pi spoke via USB.",
       "Run autarky-one mcu scan on the host spoke or wait for USB auto-detection in Nearby.",
-      "Use Ping and GPIO 13 controls in Nearby once the serial port appears.",
+      "Use Ping and the GPIO controls in Nearby once the serial port appears.",
     ],
   },
   server: {
@@ -143,7 +186,7 @@ export const CLASS_META: Record<
     subtitle: "Headless Linux / bare Git hub",
     onboardingSteps: [
       'Run autarky-one spoke join "<uri>" as the dedicated service user.',
-      "Confirm Cloudflare One WARP mesh-only bind on 100.96.0.0/12.",
+      "Confirm Cloudflare One WARP is connected.",
       "Start autarky-one spoke connect to stream health telemetry and service logs.",
     ],
   },
@@ -158,26 +201,22 @@ export const DISCOVERY_ORDER: readonly DiscoverySource[] = [
 
 export const DISCOVERY_META: Record<
   DiscoverySource,
-  { label: string; badge: string; detail: string }
+  { label: string; detail: string }
 > = {
   cloudflare_one_team: {
     label: "Cloudflare One Team",
-    badge: "Zero Trust",
-    detail: "Enrolled devices on your Cloudflare One Zero Trust mesh (100.96.0.0/12) not yet paired to this Brain.",
+    detail: "Enrolled devices on your Cloudflare One Zero Trust mesh, not yet paired to this Brain.",
   },
   lan_mdns: {
     label: "LAN mDNS",
-    badge: "_autarky._tcp",
     detail: "Local WiFi / Ethernet nodes broadcasting on .local for low-latency pairing.",
   },
   usb_serial: {
     label: "USB Serial",
-    badge: "Bridge USB",
     detail: "Microcontrollers plugged into a paired compute or Raspberry Pi bridge spoke.",
   },
   ble_beacon: {
     label: "BLE Beacon",
-    badge: "Bridge BLE",
     detail: "Nearby low-energy boards advertising autarky-mcu telemetry.",
   },
 };
@@ -188,12 +227,12 @@ export const CAPABILITY_META: Record<
 > = {
   screen_share: {
     label: "Screen Triage",
-    description: "Privacy-gated Clef-Flash 9B screen check on Brain",
+    description: "Privacy-gated screen check",
     group: "compute",
   },
   ssh_terminal: {
     label: "SSH Terminal",
-    description: "Mutual Ed25519 shell over 100.96.0.x",
+    description: "Shell over the mesh",
     group: "compute",
   },
   orca_sessions: {
@@ -203,7 +242,7 @@ export const CAPABILITY_META: Record<
   },
   deskflow_input: {
     label: "Deskflow Input",
-    description: "Route keyboard and pointer over local TLS 1.3 link",
+    description: "Share keyboard and pointer over the local link",
     group: "compute",
   },
   autarky_git_sync: {
@@ -327,25 +366,25 @@ export const ROUTE_OPTIONS: readonly {
   {
     id: "auto_local",
     label: "Automatic: Local first",
-    description: "Prefer <1ms .local mDNS on LAN, fail over to 100.96.0.x.",
+    description: "Use the LAN when it answers, otherwise Cloudflare One.",
     policy: { mode: "automatic", prefer: "local_first" },
   },
   {
     id: "auto_cf",
     label: "Automatic: Cloudflare One first",
-    description: "Prefer Zero Trust 100.96.0.x, fall back to .local if needed.",
+    description: "Use Cloudflare One when it answers, otherwise the LAN.",
     policy: { mode: "automatic", prefer: "cloudflare_one_first" },
   },
   {
     id: "cf_only",
     label: "Cloudflare One only",
-    description: "Pin strictly to encrypted WARP Mesh 100.96.0.0/12.",
+    description: "Never use the LAN.",
     policy: { mode: "cloudflare_one_only" },
   },
   {
     id: "local_only",
     label: "Local only",
-    description: "Stay strictly on LAN mDNS or host serial bridge path.",
+    description: "Never leave the LAN or the host serial bridge.",
     policy: { mode: "local_only" },
   },
 ];
@@ -364,20 +403,6 @@ export function routePolicyShortLabel(policy: RoutePolicy): string {
   return policy.mode === "cloudflare_one_only" ? "CF One only" : "Local only";
 }
 
-export function transportTone(transport: string, online: boolean): "ok" | "info" | "warn" | "muted" {
-  if (!online) {
-    return "muted";
-  }
-  const normalized = transport.toLowerCase();
-  if (normalized.includes("cloudflare")) {
-    return "info";
-  }
-  if (normalized.includes("serial") || normalized.includes("bridge") || normalized.includes("ble")) {
-    return "warn";
-  }
-  return "ok";
-}
-
 export const PERMISSION_STATE_META: Record<
   PermissionState,
   { label: string; tone: "ok" | "bad" | "warn" | "muted" }
@@ -386,23 +411,6 @@ export const PERMISSION_STATE_META: Record<
   denied: { label: "Denied", tone: "bad" },
   not_applicable: { label: "N/A", tone: "muted" },
   unknown: { label: "Unknown", tone: "warn" },
-};
-
-export const DEFAULT_CAPABILITIES_BY_TIER: Record<DeviceTier, readonly CapabilityAction[]> = {
-  tier_a_compute: [
-    "screen_share",
-    "ssh_terminal",
-    "orca_sessions",
-    "deskflow_input",
-    "autarky_git_sync",
-  ],
-  tier_b_edge_sbc: ["ssh_terminal", "gpio_sensors", "services_logs", "ota_deploy"],
-  tier_c_microcontroller: [
-    "serial_monitor",
-    "pin_controls",
-    "flash_firmware",
-    "telemetry_stream",
-  ],
 };
 
 export const ONBOARDING_CLASSES: readonly DeviceClass[] = [
@@ -415,24 +423,18 @@ export const ONBOARDING_CLASSES: readonly DeviceClass[] = [
 
 export const CAPABILITY_SUPPORT: Record<
   CapabilityAction,
-  "sessions" | "screen_triage" | "phase_2"
+  "sessions" | "screen_triage" | "none"
 > = {
   screen_share: "screen_triage",
-  ssh_terminal: "phase_2",
+  ssh_terminal: "none",
   orca_sessions: "sessions",
-  deskflow_input: "phase_2",
-  autarky_git_sync: "phase_2",
-  gpio_sensors: "phase_2",
-  services_logs: "phase_2",
-  ota_deploy: "phase_2",
-  serial_monitor: "phase_2",
-  pin_controls: "phase_2",
-  flash_firmware: "phase_2",
-  telemetry_stream: "phase_2",
-};
-
-export const TIER_URI_SLUG: Record<DeviceTier, "tier-a" | "tier-b" | "tier-c"> = {
-  tier_a_compute: "tier-a",
-  tier_b_edge_sbc: "tier-b",
-  tier_c_microcontroller: "tier-c",
+  deskflow_input: "none",
+  autarky_git_sync: "none",
+  gpio_sensors: "none",
+  services_logs: "none",
+  ota_deploy: "none",
+  serial_monitor: "none",
+  pin_controls: "none",
+  flash_firmware: "none",
+  telemetry_stream: "none",
 };

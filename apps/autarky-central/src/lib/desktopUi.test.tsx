@@ -9,8 +9,10 @@ import { ConsentBanner, formatConsentExpiry } from "../components/ConsentBanner"
 import { DeviceCard } from "../components/DeviceCard";
 import { DeviceSheet, resolveSelectedDisplayAfterHotplug } from "../components/DeviceSheet";
 import { SettingsDrawer } from "../components/SettingsDrawer";
+import { TopBar } from "../components/TopBar";
+import type { ConnectionMode } from "./brainClient";
 import { THEME_ORDER } from "./catalog";
-import { PREVIEW_DETAILS, PREVIEW_SNAPSHOT } from "./previewData";
+import { SAMPLE_DETAILS, SAMPLE_SNAPSHOT } from "./testFixtures";
 
 const FIXED_NOW_MS = 1_700_000_100_000;
 
@@ -70,11 +72,20 @@ function makeDesktopTask(
 }
 
 const noop = () => {};
+const accept = () => true;
 
-function renderSheet(detail: DeviceDetailView, halted = false): string {
+function renderSheet(
+  detail: DeviceDetailView,
+  halted = false,
+  load: "ready" | "loading" | "failed" = "ready",
+): string {
   return renderToStaticMarkup(
     <DeviceSheet
-      detail={detail}
+      card={detail.card}
+      detail={load === "ready" ? detail : null}
+      detailFailed={load === "failed"}
+      recentTasks={load === "ready" ? detail.recentTasks : []}
+      onRetryDetail={noop}
       batchTargets={[]}
       halted={halted}
       nowMs={FIXED_NOW_MS}
@@ -83,12 +94,12 @@ function renderSheet(detail: DeviceDetailView, halted = false): string {
       onSetRoute={noop}
       onTriggerCapability={noop}
       onDispatchTask={noop}
-      onSubmitNodePrompt={noop}
+      onSubmitNodePrompt={accept}
       onCancelTask={noop}
-      onStartDesktopTask={noop}
+      onStartDesktopTask={accept}
       onPauseTask={noop}
       onResumeTask={noop}
-      onSteerTask={noop}
+      onSteerTask={accept}
       onResolveConsent={noop}
       onClearOverlays={noop}
     />,
@@ -178,7 +189,7 @@ describe("ConsentBanner SSR", () => {
 
 describe("DeviceSheet SSR", () => {
   test("renders dual mixed-DPI display selector, permissions, and Clear Overlays", () => {
-    const html = renderSheet(PREVIEW_DETAILS["brain-mac"]);
+    const html = renderSheet(SAMPLE_DETAILS["brain-mac"]);
     expect(html).toContain("Display #1");
     expect(html).toContain("Display #2");
     expect(html).toContain("1512×982");
@@ -196,11 +207,41 @@ describe("DeviceSheet SSR", () => {
     expect(html).toContain("Explicit target: brain-mac");
   });
 
+  test("shows no telemetry, permissions, or displays until the Brain returns details", () => {
+    const sample = SAMPLE_DETAILS["brain-mac"];
+    for (const load of ["loading", "failed"] as const) {
+      const html = renderSheet(sample, false, load);
+      expect(html).toContain("Brain M4 Pro");
+      expect(html).toContain('aria-label="Route policy"');
+      for (const invented of ["CPU load", "Display #1", "Screen Recording", "Capabilities", "healthy"]) {
+        expect(html).not.toContain(invented);
+      }
+    }
+    expect(renderSheet(sample, false, "loading")).toContain("Loading details");
+    const failed = renderSheet(sample, false, "failed");
+    expect(failed).toContain("Details unavailable");
+    expect(failed).toContain("Retry");
+  });
+
+  test("does not pass off the Brain's fixed OS and security text as device status", () => {
+    const sample = SAMPLE_DETAILS["workstation-linux"];
+    const html = renderSheet(sample);
+    expect(html).toContain("Linux / Omarchy");
+    expect(html).not.toContain(sample.osSummary);
+    expect(html).not.toContain(sample.securityFooter);
+  });
+
+  test("says permissions are unreported instead of listing unknowns", () => {
+    const html = renderSheet(SAMPLE_DETAILS["workstation-linux"]);
+    expect(html).toContain("has not reported its permissions");
+    expect(html).not.toContain("Unknown");
+  });
+
   test("shows warning badges for UIPI restriction and secure input", () => {
     const detail: DeviceDetailView = {
-      ...PREVIEW_DETAILS["workstation-win"],
+      ...SAMPLE_DETAILS["workstation-win"],
       permissions: {
-        ...PREVIEW_DETAILS["workstation-win"].permissions,
+        ...SAMPLE_DETAILS["workstation-win"].permissions,
         portalRemoteDesktop: "granted",
         elevatedUipiRestricted: true,
         secureEventInputActive: true,
@@ -213,12 +254,12 @@ describe("DeviceSheet SSR", () => {
   });
 
   test("disables Start Desktop Task when offline or missing sessionBootId", () => {
-    const offlineHtml = renderSheet(PREVIEW_DETAILS["workstation-linux"]);
+    const offlineHtml = renderSheet(SAMPLE_DETAILS["workstation-linux"]);
     expect(offlineHtml).toContain("Node is offline.");
     expect(offlineHtml).toMatch(/aria-label="Desktop task instruction"[^>]*disabled=""/);
 
     const missingBootDetail: DeviceDetailView = {
-      ...PREVIEW_DETAILS["brain-mac"],
+      ...SAMPLE_DETAILS["brain-mac"],
       sessionBootId: null,
     };
     const missingBootHtml = renderSheet(missingBootDetail);
@@ -227,8 +268,8 @@ describe("DeviceSheet SSR", () => {
   });
 
   test("display-unplug guard clears vanished selection and disables Start Desktop Task instead of falling back to Display #1", () => {
-    const primary = PREVIEW_DETAILS["brain-mac"].displays[0];
-    const secondary = PREVIEW_DETAILS["brain-mac"].displays[1];
+    const primary = SAMPLE_DETAILS["brain-mac"].displays[0];
+    const secondary = SAMPLE_DETAILS["brain-mac"].displays[1];
     const afterUnplug = resolveSelectedDisplayAfterHotplug(
       secondary.displayId,
       false,
@@ -249,7 +290,7 @@ describe("DeviceSheet SSR", () => {
     });
 
     const noDisplaysHtml = renderSheet({
-      ...PREVIEW_DETAILS["brain-mac"],
+      ...SAMPLE_DETAILS["brain-mac"],
       displays: [],
     });
     expect(noDisplaysHtml).toContain(
@@ -263,9 +304,9 @@ describe("DeviceSheet SSR", () => {
   test("renders Pause, Stop, Steer, and Step Timeline for running task", () => {
     const runningTask = makeDesktopTask({ status: "running" });
     const detail: DeviceDetailView = {
-      ...PREVIEW_DETAILS["brain-mac"],
+      ...SAMPLE_DETAILS["brain-mac"],
       card: {
-        ...PREVIEW_DETAILS["brain-mac"].card,
+        ...SAMPLE_DETAILS["brain-mac"].card,
         evaristoActive: true,
         evaristo: {
           busy: true,
@@ -291,9 +332,9 @@ describe("DeviceSheet SSR", () => {
   test("renders Resume for paused_by_user_takeover and inline ConsentBanner for awaiting_consent", () => {
     const takeoverTask = makeDesktopTask({ status: "paused_by_user_takeover" });
     const takeoverDetail: DeviceDetailView = {
-      ...PREVIEW_DETAILS["brain-mac"],
+      ...SAMPLE_DETAILS["brain-mac"],
       card: {
-        ...PREVIEW_DETAILS["brain-mac"].card,
+        ...SAMPLE_DETAILS["brain-mac"].card,
         evaristo: {
           busy: true,
           queuedCount: 0,
@@ -313,9 +354,9 @@ describe("DeviceSheet SSR", () => {
       pendingConsent: SAMPLE_CONSENT,
     });
     const consentDetail: DeviceDetailView = {
-      ...PREVIEW_DETAILS["brain-mac"],
+      ...SAMPLE_DETAILS["brain-mac"],
       card: {
-        ...PREVIEW_DETAILS["brain-mac"].card,
+        ...SAMPLE_DETAILS["brain-mac"].card,
         evaristo: {
           busy: true,
           queuedCount: 0,
@@ -336,7 +377,7 @@ describe("DeviceSheet SSR", () => {
 describe("DeviceCard SSR", () => {
   test("highlights awaiting_consent and paused_by_user_takeover statuses", () => {
     const consentCard = {
-      ...PREVIEW_SNAPSHOT.library[0],
+      ...SAMPLE_SNAPSHOT.library[0],
       evaristoActive: true,
       evaristo: {
         busy: true,
@@ -368,6 +409,61 @@ describe("DeviceCard SSR", () => {
   });
 });
 
+describe("TopBar SSR", () => {
+  const renderTopBar = (
+    halted: boolean,
+    listening: boolean,
+    mode: ConnectionMode = "live",
+  ): string =>
+    renderToStaticMarkup(
+      <TopBar
+        fleetId="lab-fleet"
+        library={SAMPLE_SNAPSHOT.library}
+        mode={mode}
+        brainHost="127.0.0.1:7420"
+        onRetryConnection={noop}
+        viewMode="grid"
+        onViewModeChange={noop}
+        listening={listening}
+        speaking={false}
+        killSwitch={{ halted, epoch: 7, source: halted ? "ui_button" : null }}
+        onOpenSettings={noop}
+        onOpenAddDevice={noop}
+        onToggleMic={noop}
+        onToggleKillSwitch={noop}
+        onBroadcast={accept}
+      />,
+    );
+
+  test("keeps mic, broadcast and kill-switch visible without opening a popover", () => {
+    const html = renderTopBar(false, true);
+    expect(html).toContain("lab-fleet");
+    expect(html).toContain("Live WS");
+    expect(html).toContain("127.0.0.1:7420");
+    expect(html).toContain("Brain M4 Pro check tests, Studio Mac Hub inspect logs");
+    expect(html).toContain('aria-label="Broadcast command"');
+    expect(html).toContain("Listening");
+    expect(html).toContain('aria-label="Trigger kill-switch"');
+    expect(html).not.toContain("Global kill-switch active");
+  });
+
+  test("warns that commands are not sent while the Brain connection is lost", () => {
+    const html = renderTopBar(false, false, "reconnecting");
+    expect(html).toContain("Connection to the Brain lost");
+    expect(html).toContain("Reconnecting");
+    expect(html).not.toContain("Live WS");
+    expect(renderTopBar(false, false)).not.toContain("Connection to the Brain lost");
+  });
+
+  test("announces the halt with epoch and source, and offers a reset", () => {
+    const html = renderTopBar(true, false);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("epoch 7 · Viewer kill-switch");
+    expect(html).toContain("Reset fleet");
+    expect(html).toContain('aria-label="Reset kill-switch"');
+  });
+});
+
 describe("SettingsDrawer SSR", () => {
   test("renders live synced redactionRules and retentionPolicySummary", () => {
     const rules = [
@@ -382,7 +478,9 @@ describe("SettingsDrawer SSR", () => {
         theme="light"
         onSelectTheme={noop}
         mode="live"
-        secretPlane={PREVIEW_SNAPSHOT.secretPlane}
+        brainHost="127.0.0.1:7420"
+        library={SAMPLE_SNAPSHOT.library}
+        secretPlane={SAMPLE_SNAPSHOT.secretPlane}
         redactionRules={rules}
         retentionPolicySummary={summary}
         onClose={noop}
@@ -394,6 +492,75 @@ describe("SettingsDrawer SSR", () => {
     expect(html).toContain(summary);
     expect(html).toContain("Synced Redaction Rules (4)");
     expect(html).not.toContain("Wallet Extensions");
+  });
+});
+
+function relativeLuminance(hex: string): number {
+  const channels = [1, 3, 5].map((start) => {
+    const value = Number.parseInt(hex.slice(start, start + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(a: string, b: string): number {
+  const [light, dark] = [relativeLuminance(a), relativeLuminance(b)].sort(
+    (x, y) => y - x,
+  );
+  return (light + 0.05) / (dark + 0.05);
+}
+
+describe("DESIGN.md rules", () => {
+  const readStyles = (name: string): Promise<string> =>
+    Bun.file(new URL(`../styles/${name}`, import.meta.url)).text();
+
+  test("text and status tokens reach 4.5:1 on every background in all 6 themes", async () => {
+    const themesCss = await readStyles("themes.css");
+    const failures: string[] = [];
+    for (const theme of THEME_ORDER) {
+      const block =
+        themesCss.match(new RegExp(`\\[data-theme="${theme}"\\]\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+      const tokens = new Map<string, string>();
+      for (const match of block.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/gi)) {
+        tokens.set(match[1], match[2]);
+      }
+      const pairs: [string, string][] = [["text-inverse", "status-bad"]];
+      for (const background of ["bg-canvas", "bg-surface", "bg-hover", "bg-recessed"]) {
+        for (const text of ["text-primary", "text-secondary", "text-muted", "status-bad"]) {
+          pairs.push([text, background]);
+        }
+      }
+      for (const [text, background] of pairs) {
+        const ratio = contrastRatio(
+          tokens.get(text) ?? "#000000",
+          tokens.get(background) ?? "#000000",
+        );
+        if (ratio < 4.5) {
+          failures.push(`${theme}: ${text} on ${background} is ${ratio.toFixed(2)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test("stays flat and square with no weight above 300 and no text below 13px", async () => {
+    const appCss = await readStyles("app.css");
+    const values = (property: string): string[] =>
+      [...appCss.matchAll(new RegExp(`[\\s;{]${property}:\\s*([^;]+);`, "g"))].map((match) => match[1]);
+    expect(values("border-radius").filter((value) => value !== "0")).toEqual([]);
+    expect(values("box-shadow")).toEqual([]);
+    expect(values("backdrop-filter")).toEqual([]);
+    expect(/gradient\(/.test(appCss)).toBe(false);
+    expect(values("font-weight").filter((value) => !/^(inherit|var\(--font-weight-(thin|light)\))$/.test(value))).toEqual([]);
+    expect(values("font-size").filter((value) => value.endsWith("px") && Number.parseFloat(value) < 13)).toEqual([]);
+    const themesCss = await readStyles("themes.css");
+    expect(themesCss).toContain("--font-weight-light: 300;");
+    expect(themesCss).toContain("--text-caption: 13px;");
+  });
+
+  test("orange never colors text", async () => {
+    const appCss = await readStyles("app.css");
+    expect(/(^|[\s;{])color:\s*var\(--te-accent\)/.test(appCss)).toBe(false);
   });
 });
 
@@ -440,5 +607,24 @@ describe("CSS theme token integrity", () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+});
+
+describe("production bundle", () => {
+  test("no app source imports sample data or names a sample device", async () => {
+    const sourceRoot = new URL("..", import.meta.url).pathname;
+    const names = SAMPLE_SNAPSHOT.library.flatMap((card) => [card.id, card.name]);
+    const offenders: string[] = [];
+    for await (const path of new Bun.Glob("**/*.{ts,tsx}").scan(sourceRoot)) {
+      if (/\.test\.|testFixtures|generated\//.test(path)) {
+        continue;
+      }
+      const text = await Bun.file(`${sourceRoot}/${path}`).text();
+      const found = ["testFixtures", "100.96.", ...names].filter((needle) => text.includes(needle));
+      if (found.length > 0) {
+        offenders.push(`${path}: ${found.join(", ")}`);
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });

@@ -1,15 +1,31 @@
 import type {
-  DeviceCardView,
+  CapabilityAction,
   DeviceDetailView,
-  SecretPlaneStatus,
+  DeviceTier,
   UiSnapshot,
 } from "../generated";
-import { DEFAULT_CAPABILITIES_BY_TIER } from "./catalog";
 
-export const PREVIEW_SNAPSHOT: UiSnapshot = {
+const DEFAULT_CAPABILITIES_BY_TIER: Record<DeviceTier, readonly CapabilityAction[]> = {
+  tier_a_compute: [
+    "screen_share",
+    "ssh_terminal",
+    "orca_sessions",
+    "deskflow_input",
+    "autarky_git_sync",
+  ],
+  tier_b_edge_sbc: ["ssh_terminal", "gpio_sensors", "services_logs", "ota_deploy"],
+  tier_c_microcontroller: [
+    "serial_monitor",
+    "pin_controls",
+    "flash_firmware",
+    "telemetry_stream",
+  ],
+};
+
+export const SAMPLE_SNAPSHOT: UiSnapshot = {
   version: 1,
   fleetId: "default",
-  theme: "tokyo_night",
+  theme: "light",
   killSwitch: {
     halted: false,
     epoch: 1,
@@ -359,18 +375,18 @@ const EMPTY_PERMISSIONS = {
   secureEventInputActive: false,
 };
 
-export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
+export const SAMPLE_DETAILS: Record<string, DeviceDetailView> = {
   "brain-mac": {
-    card: PREVIEW_SNAPSHOT.library[0],
+    card: SAMPLE_SNAPSHOT.library[0],
     osSummary: "macOS 15 Sequoia · Brain + Compute Spoke",
     chipSummary: "Apple M4 Pro (14C CPU / 20C GPU) · 48 GiB",
     loadPct: 34,
     batteryPct: 100,
     capabilities: [...DEFAULT_CAPABILITIES_BY_TIER.tier_a_compute],
-    secretHealth: PREVIEW_SNAPSHOT.secretPlane.bindings.slice(0, 3),
+    secretHealth: SAMPLE_SNAPSHOT.secretPlane.bindings.slice(0, 3),
     dualBootPair: null,
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: "boot-mac-p4-0001",
     displays: [
       {
@@ -409,7 +425,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: "US",
   },
   "studio-mac": {
-    card: PREVIEW_SNAPSHOT.library[1],
+    card: SAMPLE_SNAPSHOT.library[1],
     osSummary: "macOS 15 Sequoia · Bare Git Hub + Bridge Spoke",
     chipSummary: "Apple Silicon · OpenSSH & Orca :6768",
     loadPct: 18,
@@ -429,7 +445,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     ],
     dualBootPair: null,
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: "boot-studio-0002",
     displays: [
       {
@@ -458,7 +474,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: "US",
   },
   "workstation-win": {
-    card: PREVIEW_SNAPSHOT.library[2],
+    card: SAMPLE_SNAPSHOT.library[2],
     osSummary: "Windows 11 Pro · Deskflow TLS Server",
     chipSummary: "NVIDIA GeForce RTX 3070 · 63.7 GiB RAM",
     loadPct: 27,
@@ -478,7 +494,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     ],
     dualBootPair: "Workstation Linux (Omarchy)",
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: "boot-win-0003",
     displays: [
       {
@@ -507,7 +523,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: "US",
   },
   "workstation-linux": {
-    card: PREVIEW_SNAPSHOT.library[3],
+    card: SAMPLE_SNAPSHOT.library[3],
     osSummary: "Arch / Omarchy Linux · Hyprland Wayland",
     chipSummary: "NVIDIA GeForce RTX 3070 · 63.7 GiB RAM",
     loadPct: null,
@@ -522,7 +538,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     ],
     dualBootPair: "Workstation Win (Windows)",
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: null,
     displays: [],
     permissions: EMPTY_PERMISSIONS,
@@ -532,7 +548,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: null,
   },
   "rpi-lab-01": {
-    card: PREVIEW_SNAPSHOT.library[4],
+    card: SAMPLE_SNAPSHOT.library[4],
     osSummary: "Debian 12 ARM64 · autarky-one edge profile",
     chipSummary: "Raspberry Pi 5 · 8 GiB RAM",
     loadPct: 22,
@@ -547,7 +563,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     ],
     dualBootPair: null,
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: null,
     displays: [],
     permissions: EMPTY_PERMISSIONS,
@@ -557,7 +573,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: null,
   },
   "arduino-lab": {
-    card: PREVIEW_SNAPSHOT.library[5],
+    card: SAMPLE_SNAPSHOT.library[5],
     osSummary: "autarky-mcu CBOR Serial · Bridged via studio-mac",
     chipSummary: "ATmega / RA4M1 · 115200 baud",
     loadPct: 9,
@@ -572,7 +588,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     ],
     dualBootPair: null,
     recentTasks: [],
-    securityFooter: PREVIEW_SNAPSHOT.securityBadge,
+    securityFooter: SAMPLE_SNAPSHOT.securityBadge,
     sessionBootId: null,
     displays: [],
     permissions: EMPTY_PERMISSIONS,
@@ -582,41 +598,3 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     keyboardLayout: null,
   },
 };
-
-export function buildFallbackDetail(
-  card: DeviceCardView,
-  secretPlane: SecretPlaneStatus,
-): DeviceDetailView {
-  const existing = PREVIEW_DETAILS[card.id];
-  if (existing) {
-    return {
-      ...existing,
-      card,
-    };
-  }
-  const osSummary =
-    card.tier === "tier_c_microcontroller"
-      ? "autarky-mcu bridged board"
-      : card.tier === "tier_b_edge_sbc"
-        ? "ARM64 Linux edge spoke"
-        : "Compute spoke over Cloudflare One Mesh";
-  return {
-    card,
-    osSummary,
-    chipSummary: card.localHost,
-    loadPct: card.online ? 16 : null,
-    batteryPct: null,
-    capabilities: [...DEFAULT_CAPABILITIES_BY_TIER[card.tier]],
-    secretHealth: secretPlane.bindings.slice(0, 2),
-    dualBootPair: null,
-    recentTasks: [],
-    securityFooter: "Secured by Cloudflare One Zero Trust & Ed25519",
-    sessionBootId: null,
-    displays: [],
-    permissions: EMPTY_PERMISSIONS,
-    canCaptureScreen: false,
-    canInjectInput: false,
-    canRenderOverlay: false,
-    keyboardLayout: null,
-  };
-}

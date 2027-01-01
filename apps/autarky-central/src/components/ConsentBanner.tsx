@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ConsentDecision, PendingConsentView, TaskId } from "../generated";
-import { IconShield } from "./Icons";
+import { IconWarning } from "./Icons";
 
 export interface ConsentBannerProps {
   spokeId: string;
@@ -87,80 +87,69 @@ export function ConsentBanner({
       role="region"
       aria-label={`Consent required for ${spokeName} Display #${consent.target.displayId}`}
     >
-      <div className="consent-banner-head">
-        <div className="badge-cluster">
-          <span className="consent-icon-wrap" aria-hidden="true">
-            <IconShield size={14} />
-          </span>
-          <span className="badge" data-tone={expiry.expired ? "bad" : "warn"}>
+      <span className="consent-sign">
+        <IconWarning size={compact ? 33 : 44} />
+      </span>
+      <div className="consent-copy">
+        <div className="consent-head">
+          <span className="consent-status">
             {expiry.expired ? "Consent Expired" : "Consent Required"}
           </span>
-          <span className="consent-node-name">{spokeName}</span>
+          <span>{spokeName}</span>
           {halted && (
-            <span className="badge" data-tone="bad">
+            <span className="state" data-tone="bad">
               Fleet Halted
             </span>
           )}
+          <span className="consent-expiry mono">{expiry.label}</span>
         </div>
-        <span className="badge" data-tone={expiry.expired ? "bad" : "info"}>
-          {expiry.label}
-        </span>
-      </div>
-
-      <div className="consent-target-row" aria-label="Exact consent target">
-        <span className="mono-tag">{consent.target.spokeId}</span>
-        <span className="mono-tag">Display #{consent.target.displayId}</span>
-        <span className="mono-tag">
-          boot {shortSessionBootId(consent.target.sessionBootId)}
-        </span>
-        <span className="mono-tag">frame #{consent.frameSeq}</span>
-        <span className="mono-tag">task #{taskId}</span>
-      </div>
-
-      <div className="consent-action-summary">{consent.actionSummary}</div>
-      <div className="consent-risk-reason">
-        <span className="consent-risk-label">Risk:</span>{" "}
-        <span>{consent.riskReason}</span>
+        <div className="consent-action-summary">{consent.actionSummary}</div>
+        <div className="consent-risk-reason">Risk: {consent.riskReason}</div>
+        <div className="meta-row" aria-label="Exact consent target">
+          <span className="mono">{consent.target.spokeId}</span>
+          <span className="mono">Display #{consent.target.displayId}</span>
+          <span className="mono">
+            boot {shortSessionBootId(consent.target.sessionBootId)}
+          </span>
+          <span className="mono">frame #{consent.frameSeq}</span>
+          <span className="mono">task #{taskId}</span>
+        </div>
       </div>
 
       <div className="consent-actions">
         {onInspectNode && (
           <button
             type="button"
-            className="ghost-btn consent-action-btn"
+            className="ghost-btn"
             onClick={() => onInspectNode(spokeId)}
           >
             Inspect node
           </button>
         )}
-        <div className="consent-decision-group">
-          <button
-            type="button"
-            className="danger-btn consent-action-btn"
-            aria-label={`Deny consent #${consent.consentId} on ${spokeName}`}
-            onClick={() =>
-              onResolve(spokeId, taskId, consent.consentId, "deny")
+        <button
+          type="button"
+          className="danger-btn"
+          aria-label={`Deny consent #${consent.consentId} on ${spokeName}`}
+          onClick={() => onResolve(spokeId, taskId, consent.consentId, "deny")}
+        >
+          Deny
+        </button>
+        <button
+          type="button"
+          className="primary-btn"
+          disabled={approveDisabled}
+          title={approveTitle}
+          aria-label={`Approve consent #${consent.consentId} on ${spokeName}`}
+          onClick={() => {
+            if ((nowMs ?? Date.now()) >= consent.expiresAtMs) {
+              setClockMs(nowMs ?? Date.now());
+              return;
             }
-          >
-            Deny
-          </button>
-          <button
-            type="button"
-            className="primary-btn consent-action-btn"
-            disabled={approveDisabled}
-            title={approveTitle}
-            aria-label={`Approve consent #${consent.consentId} on ${spokeName}`}
-            onClick={() => {
-              if ((nowMs ?? Date.now()) >= consent.expiresAtMs) {
-                setClockMs(nowMs ?? Date.now());
-                return;
-              }
-              onResolve(spokeId, taskId, consent.consentId, "approve");
-            }}
-          >
-            Approve
-          </button>
-        </div>
+            onResolve(spokeId, taskId, consent.consentId, "approve");
+          }}
+        >
+          Approve
+        </button>
       </div>
     </section>
   );

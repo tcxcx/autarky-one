@@ -5,10 +5,14 @@ import type {
   SessionSummaryView,
   TurnSummary,
 } from "../generated";
-import { SCREEN_ACTION_META, SESSION_STATUS_META } from "../lib/catalog";
+import { SESSION_STATUS_META } from "../lib/catalog";
+import { EmptyState } from "./EmptyState";
+import { ScreenVerdict } from "./ScreenVerdict";
 
 interface SessionsViewProps {
   sessions: readonly SessionSummaryView[];
+  onlineCount: number;
+  deviceCount: number;
   recentTurns: readonly TurnSummary[];
   screenWatcher: ScreenWatcherStatus;
   halted: boolean;
@@ -19,8 +23,7 @@ interface SessionsViewProps {
   onTriggerScreenTriage: () => void;
 }
 
-const STATUS_FILTERS: readonly (SessionStatus | "all")[] = [
-  "all",
+const STATUS_ORDER: readonly SessionStatus[] = [
   "running",
   "needs_attention",
   "blocked",
@@ -29,6 +32,8 @@ const STATUS_FILTERS: readonly (SessionStatus | "all")[] = [
 
 export function SessionsView({
   sessions,
+  onlineCount,
+  deviceCount,
   recentTurns,
   screenWatcher,
   halted,
@@ -44,20 +49,39 @@ export function SessionsView({
     ? sessions.filter((session) => session.spokeId === spokeFilter)
     : sessions;
 
+  const visibleStatuses = STATUS_ORDER.map((status) => ({
+    status,
+    label: SESSION_STATUS_META[status].label,
+    count: spokeSessions.filter((session) => session.status === status).length,
+  })).filter((item) => item.count > 0);
+
+  const activeStatus = visibleStatuses.some((item) => item.status === statusFilter)
+    ? statusFilter
+    : "all";
+
   const filteredSessions =
-    statusFilter === "all"
+    activeStatus === "all"
       ? spokeSessions
-      : spokeSessions.filter((session) => session.status === statusFilter);
+      : spokeSessions.filter((session) => session.status === activeStatus);
+
+  const filterTabs: readonly {
+    status: SessionStatus | "all";
+    label: string;
+    count: number;
+  }[] = [
+    { status: "all", label: "All", count: spokeSessions.length },
+    ...visibleStatuses,
+  ];
 
   const lastVerdict = screenWatcher.lastVerdict;
 
   return (
     <section aria-label="Active sessions and Evaristo log">
       <div className="section-header">
-        <div className="section-title-block">
+        <div>
           <h1>Sessions</h1>
           <p className="section-subtitle">
-            Live Orca chats, terminals, and worktrees alongside Evaristo&apos;s scrubbed voice log.
+            Orca chats, terminals and worktrees, with Evaristo&apos;s scrubbed voice log.
           </p>
         </div>
 
@@ -65,7 +89,7 @@ export function SessionsView({
           {spokeFilter && (
             <button
               type="button"
-              className="filter-pill spoke-filter-chip"
+              className="filter-tab mono"
               data-active="true"
               onClick={onClearSpokeFilter}
               aria-label={`Clear spoke filter ${spokeFilter}`}
@@ -74,101 +98,114 @@ export function SessionsView({
               <span aria-hidden="true">×</span>
             </button>
           )}
-          <div className="filter-row" role="tablist" aria-label="Filter sessions by status">
-            {STATUS_FILTERS.map((status) => {
-              const count =
-                status === "all"
-                  ? spokeSessions.length
-                  : spokeSessions.filter((session) => session.status === status).length;
-              const label =
-                status === "all" ? "All" : SESSION_STATUS_META[status].label;
-              return (
+          {visibleStatuses.length > 1 && (
+            <div className="filter-row" role="tablist" aria-label="Filter sessions by status">
+              {filterTabs.map(({ status, label, count }) => (
                 <button
                   key={status}
                   type="button"
                   role="tab"
-                  aria-selected={statusFilter === status}
-                  className="filter-pill"
-                  data-active={statusFilter === status}
+                  aria-selected={activeStatus === status}
+                  className="filter-tab"
+                  data-active={activeStatus === status}
                   onClick={() => setStatusFilter(status)}
                 >
                   <span>{label}</span>
-                  <span className="pill-count">{count}</span>
+                  <span className="count">{count}</span>
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
       <div className="sessions-layout">
-        <div className="panel">
-          <div className="panel-header">
-            <h2 className="panel-title">Fleet Agent Sessions</h2>
-            <span className="mono-tag">{filteredSessions.length} shown</span>
+        <section aria-label="Fleet agent sessions">
+          <div className="block-head">
+            <h2>Agent sessions</h2>
+            {filteredSessions.length > 0 && (
+              <span className="count">{filteredSessions.length} shown</span>
+            )}
           </div>
 
           {filteredSessions.length === 0 ? (
-            <div className="empty-state">
-              <strong>No matching sessions.</strong>
-              <span>Switch status filter to inspect idle or blocked worktrees.</span>
-            </div>
+            spokeFilter ? (
+              <EmptyState
+                title={`No sessions on ${spokeFilter}`}
+                actions={
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={onClearSpokeFilter}
+                  >
+                    Show all devices
+                  </button>
+                }
+              >
+                This device is not reporting any agent sessions.
+              </EmptyState>
+            ) : (
+              <EmptyState title="No agent sessions">
+                {deviceCount === 0
+                  ? "Pair a device first. Its agent sessions appear here."
+                  : `Sessions appear here when an online device reports one. ${onlineCount} of ${deviceCount} devices online.`}
+              </EmptyState>
+            )
           ) : (
             filteredSessions.map((session) => {
               const statusMeta = SESSION_STATUS_META[session.status];
               return (
-                <div className="session-item" key={session.sessionId}>
-                  <div className="session-item-top">
-                    <span className="session-title">{session.title}</span>
-                    <span className="badge" data-tone={statusMeta.tone}>
+                <div className="line-item" key={session.sessionId}>
+                  <div className="line-item-top">
+                    <span className="line-item-title">{session.title}</span>
+                    <span className="state" data-tone={statusMeta.tone}>
                       {statusMeta.label}
                     </span>
                   </div>
-                  <div className="session-meta">
-                    <span className="mono-tag">{session.provider}</span>
+                  <div className="meta-row">
                     <button
                       type="button"
-                      className="mono-tag"
-                      style={{ cursor: "pointer" }}
+                      className="link-btn mono"
                       onClick={() => onOpenSpoke(session.spokeId)}
                     >
                       {session.spokeId}
                     </button>
+                    <span>{session.provider}</span>
                     {session.worktree && (
-                      <span className="mono-tag">{session.worktree}</span>
+                      <span className="mono">{session.worktree}</span>
                     )}
-                    <span className="mono-tag">{session.sessionId}</span>
+                    <span className="mono">{session.sessionId}</span>
                   </div>
                 </div>
               );
             })
           )}
-        </div>
+        </section>
 
         <div className="sessions-side-stack">
-          <section className="panel" aria-label="Clef-Flash Screen Triage">
-            <div className="panel-header">
-              <h2 className="panel-title">Clef-Flash Screen Triage</h2>
+          <section aria-label="Screen watcher">
+            <div className="block-head">
+              <h2>Screen watcher</h2>
               <span
-                className="badge"
+                className="state"
                 data-tone={screenWatcher.enabled ? "ok" : "muted"}
               >
                 {screenWatcher.enabled ? "Active" : "Paused"}
               </span>
             </div>
 
-            <div className="triage-panel-body">
-              <div className="endpoint-row">
-                <span className="mono-tag">{screenWatcher.backend}</span>
+            <div className="triage-body">
+              <div className="meta-row">
+                <span className="mono">{screenWatcher.backend}</span>
                 <span
-                  className="badge"
-                  data-tone={screenWatcher.blockedCount > 0 ? "warn" : "info"}
+                  className="state"
+                  data-tone={screenWatcher.blockedCount > 0 ? "warn" : "muted"}
                 >
                   Blocked by privacy: {screenWatcher.blockedCount}
                 </span>
               </div>
 
-              <div className="triage-actions">
+              <div className="button-row">
                 <button
                   type="button"
                   className="ghost-btn"
@@ -188,98 +225,46 @@ export function SessionsView({
               </div>
 
               {screenWatcher.lastError && screenWatcher.lastError.trim().length > 0 && (
-                <div className="triage-verdict" role="alert">
-                  <div className="badge-cluster">
-                    <span className="badge" data-tone="bad">
-                      Triage Error
-                    </span>
-                  </div>
-                  <div className="triage-summary">{screenWatcher.lastError}</div>
+                <div role="alert" className="state" data-tone="bad">
+                  Triage error: {screenWatcher.lastError}
                 </div>
               )}
 
-              {lastVerdict ? (() => {
-                const verdictSpokeId = lastVerdict.spokeId;
-                return (
-                <div className="triage-verdict">
-                  <div className="badge-cluster">
-                    {verdictSpokeId && (
-                      <button
-                        type="button"
-                        className="mono-tag"
-                        style={{ cursor: "pointer" }}
-                        onClick={() => onOpenSpoke(verdictSpokeId)}
-                      >
-                        {verdictSpokeId}
-                      </button>
-                    )}
-                    {lastVerdict.blockedByPrivacy ? (
-                      <span className="badge" data-tone="warn">
-                        Blocked by privacy boundary
-                      </span>
-                    ) : (
-                      <>
-                        <span
-                          className="badge"
-                          data-tone={
-                            SCREEN_ACTION_META[lastVerdict.recommendedAction].tone
-                          }
-                        >
-                          {SCREEN_ACTION_META[lastVerdict.recommendedAction].label}
-                        </span>
-                        <span className="mono-tag">
-                          {Math.round(lastVerdict.actionableProb * 100)}% actionable
-                        </span>
-                        <span className="mono-tag">
-                          {lastVerdict.urgencyScore.toFixed(1)} / 4.0
-                        </span>
-                        <span className="mono-tag">{lastVerdict.latencyMs} ms</span>
-                      </>
-                    )}
-                    {lastVerdict.appName.trim().length > 0 && (
-                      <span className="mono-tag">{lastVerdict.appName}</span>
-                    )}
-                  </div>
-                  {lastVerdict.summaryLabel.trim().length > 0 && (
-                    <div className="triage-summary">{lastVerdict.summaryLabel}</div>
-                  )}
-                </div>
-                );
-              })() : (
-                <div className="triage-empty">
-                  No verdict recorded yet. Run Triage now to inspect the active screen via Clef-Flash.
+              {lastVerdict ? (
+                <ScreenVerdict verdict={lastVerdict} onOpenSpoke={onOpenSpoke} />
+              ) : (
+                <div className="quiet-note">
+                  {screenWatcher.enabled
+                    ? "Watching. No verdict yet."
+                    : "No verdict yet. Turn the watcher on, or triage the screen once."}
                 </div>
               )}
             </div>
           </section>
 
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Evaristo Decision Log</h2>
-              <span className="badge" data-tone="ok">
-                Redacted
-              </span>
+          <section aria-label="Evaristo decision log">
+            <div className="block-head">
+              <h2>Evaristo log</h2>
             </div>
 
             {recentTurns.length === 0 ? (
-              <div className="empty-state">
-                <strong>No recent voice turns.</strong>
-                <span>Trigger the mic or send a fleet broadcast from quick actions.</span>
-              </div>
+              <EmptyState title="Nothing said yet">
+                Commands you speak or type are logged here after the Brain
+                redacts them.
+              </EmptyState>
             ) : (
               recentTurns.map((turn) => (
-                <div className="turn-item" key={turn.turnId}>
-                  <div className="turn-transcript">{turn.transcript}</div>
-                  <div className="turn-meta">
-                    <span>
-                      #{turn.turnId} · {turn.outcomeLabel}
-                    </span>
-                    <span>{turn.latencyMs} ms</span>
+                <div className="line-item" key={turn.turnId}>
+                  <div className="line-item-title">{turn.transcript}</div>
+                  <div className="meta-row">
+                    <span className="mono">#{turn.turnId}</span>
+                    <span className="mono">{turn.outcomeLabel}</span>
+                    <span className="mono">{turn.latencyMs} ms</span>
                   </div>
                 </div>
               ))
             )}
-          </div>
+          </section>
         </div>
       </div>
     </section>
