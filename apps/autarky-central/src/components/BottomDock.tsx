@@ -18,40 +18,49 @@ export function BottomDock({
   runningSessionsCount,
 }: BottomDockProps) {
   return (
-    <div className="bottom-dock-wrap">
+    <div className="bottom-dock-wrap carbon">
       <nav className="bottom-dock" aria-label="Primary navigation">
         <button
           type="button"
           className="dock-btn"
           data-active={activeTab === "library"}
+          aria-current={activeTab === "library" ? "page" : undefined}
           onClick={() => onSelectTab("library")}
         >
           <IconLibrary />
-          <span>Library</span>
+          <span className="dock-label">
+            <span>Library</span>
+          </span>
         </button>
 
         <button
           type="button"
           className="dock-btn"
           data-active={activeTab === "nearby"}
+          aria-current={activeTab === "nearby" ? "page" : undefined}
           onClick={() => onSelectTab("nearby")}
         >
           <IconRadar />
-          <span>Nearby</span>
-          {nearbyCount > 0 && <span className="dock-count">{nearbyCount}</span>}
+          <span className="dock-label">
+            <span>Nearby</span>
+            {nearbyCount > 0 && <span className="count">{nearbyCount}</span>}
+          </span>
         </button>
 
         <button
           type="button"
           className="dock-btn"
           data-active={activeTab === "sessions"}
+          aria-current={activeTab === "sessions" ? "page" : undefined}
           onClick={() => onSelectTab("sessions")}
         >
           <IconTerminal />
-          <span>Sessions</span>
-          {runningSessionsCount > 0 && (
-            <span className="dock-count">{runningSessionsCount}</span>
-          )}
+          <span className="dock-label">
+            <span>Sessions</span>
+            {runningSessionsCount > 0 && (
+              <span className="count">{runningSessionsCount}</span>
+            )}
+          </span>
         </button>
 
         <button
@@ -61,8 +70,10 @@ export function BottomDock({
           title="Search (/ or Cmd+K)"
         >
           <IconSearch />
-          <span>Search</span>
-          <span className="dock-count">/</span>
+          <span className="dock-label">
+            <span>Search</span>
+            <span className="kbd-cap hide-narrow">/</span>
+          </span>
         </button>
       </nav>
     </div>

@@ -1,7 +1,9 @@
 import type { SecretPlaneStatus, ThemePreset } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
 import { THEME_META, THEME_ORDER } from "../lib/catalog";
-import { IconClose, IconKey, IconShield } from "./Icons";
+import { Encoder } from "./Encoder";
+import { IconClose, IconShield } from "./Icons";
+import { SecretBindings } from "./SecretBindings";
 
 interface SettingsDrawerProps {
   theme: ThemePreset;
@@ -22,9 +24,13 @@ export function SettingsDrawer({
   retentionPolicySummary,
   onClose,
 }: SettingsDrawerProps) {
+  const themeIndex = THEME_ORDER.indexOf(theme);
+  const nextTheme = THEME_ORDER[(themeIndex + 1) % THEME_ORDER.length];
+
   return (
     <div
       className="drawer-backdrop"
+      data-instant="false"
       role="dialog"
       aria-modal="true"
       aria-label="Settings and system health"
@@ -38,7 +44,7 @@ export function SettingsDrawer({
           <div>
             <h2 className="sheet-title">Settings</h2>
             <p className="sheet-sub">
-              Omarchy themes, Zero Trust health, and 1Password plane.
+              Theme, network, secrets and retention.
             </p>
           </div>
           <button
@@ -53,34 +59,50 @@ export function SettingsDrawer({
 
         <div className="modal-body">
           <section>
-            <h3 className="section-label">Omarchy Theme (Press t to cycle)</h3>
+            <div className="section-head">
+              <h3 className="section-label">Theme</h3>
+              <span className="meta-row">
+                <span>Cycle</span>
+                <span className="kbd-cap">t</span>
+              </span>
+            </div>
+            <div className="encoder-row">
+              <button
+                type="button"
+                className="encoder-key"
+                aria-label={`Turn to ${THEME_META[nextTheme].label} theme`}
+                onClick={() => onSelectTheme(nextTheme)}
+              >
+                <Encoder positions={THEME_ORDER.length} index={themeIndex} />
+              </button>
+              <div>
+                <div className="readout">{THEME_META[theme].label}</div>
+                <div className="row-sub">{THEME_META[theme].description}</div>
+              </div>
+            </div>
             <div className="theme-grid" role="radiogroup" aria-label="Theme presets">
               {THEME_ORDER.map((preset) => {
                 const meta = THEME_META[preset];
-                const active = preset === theme;
+                const [canvas, surface, accent] = meta.swatches;
                 return (
                   <button
                     key={preset}
                     type="button"
                     role="radio"
-                    aria-checked={active}
+                    aria-checked={preset === theme}
                     className="theme-card"
-                    data-active={active}
+                    title={meta.description}
                     onClick={() => onSelectTheme(preset)}
                   >
-                    <div className="swatch-strip" aria-hidden="true">
-                      {meta.swatches.map((hex) => (
-                        <span
-                          key={hex}
-                          className="swatch-dot"
-                          style={{ background: hex }}
-                        />
-                      ))}
+                    <div
+                      className="theme-preview"
+                      style={{ background: canvas }}
+                      aria-hidden="true"
+                    >
+                      <span style={{ background: surface }} />
+                      <span style={{ background: accent }} />
                     </div>
-                    <div>
-                      <div className="capability-title">{meta.label}</div>
-                      <div className="capability-desc">{meta.description}</div>
-                    </div>
+                    {meta.label}
                   </button>
                 );
               })}
@@ -89,112 +111,94 @@ export function SettingsDrawer({
 
           <section>
             <h3 className="section-label">Cloudflare One Zero Trust</h3>
-            <div className="kv-list">
+            <div>
               <div className="kv-row">
-                <span className="kv-key">Network</span>
-                <span className="kv-val">Zero Trust Mesh</span>
+                <span>Network</span>
+                <span>Zero Trust Mesh</span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">Mesh CIDR</span>
-                <span className="kv-val">100.96.0.0/12</span>
+                <span>Mesh CIDR</span>
+                <span className="mono">100.96.0.0/12</span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">Viewer link</span>
-                <span className="badge" data-tone={mode === "live" ? "ok" : "warn"}>
+                <span>Viewer link</span>
+                <span className="state" data-tone={mode === "live" ? "ok" : "warn"}>
                   {mode === "live" ? "Live WS" : "Preview"}
                 </span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">Transport auth</span>
-                <span className="kv-val">WARP + Ed25519</span>
+                <span>Transport auth</span>
+                <span>WARP + Ed25519</span>
               </div>
             </div>
           </section>
 
           <section>
             <h3 className="section-label">1Password Service Account</h3>
-            <div className="kv-list" style={{ marginBottom: "10px" }}>
+            <div>
               <div className="kv-row">
-                <span className="kv-key">Backend</span>
-                <span className="kv-val">{secretPlane.backend}</span>
+                <span>Backend</span>
+                <span>{secretPlane.backend}</span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">Dedicated vault</span>
-                <span className="kv-val">{secretPlane.vaultName}</span>
+                <span>Dedicated vault</span>
+                <span>{secretPlane.vaultName}</span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">SSH agent socket</span>
+                <span>SSH agent socket</span>
                 <span
-                  className="badge"
+                  className="state"
                   data-tone={secretPlane.sshAgentDetected ? "ok" : "muted"}
                 >
                   {secretPlane.sshAgentDetected ? "Detected" : "Not found"}
                 </span>
               </div>
               <div className="kv-row">
-                <span className="kv-key">Bound op:// refs</span>
-                <span className="kv-val">{secretPlane.bindings.length}</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-key">Rate-limit headroom</span>
-                <span className="kv-val">
+                <span>Rate-limit headroom</span>
+                <span className="mono">
                   {secretPlane.rateLimitRemaining !== null
                     ? `${secretPlane.rateLimitRemaining} req remaining`
                     : "n/a"}
                 </span>
               </div>
             </div>
-
-            {secretPlane.bindings.length > 0 && (
-              <div className="secret-list">
-                {secretPlane.bindings.map((binding) => (
-                  <div className="secret-row" key={binding.refUri}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
-                      <IconKey />
-                      <span className="secret-uri">{binding.refUri}</span>
-                    </div>
-                    <span
-                      className="badge"
-                      data-tone={binding.healthy ? "ok" : "bad"}
-                    >
-                      {binding.healthy ? "ok" : "err"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section aria-label="Synced redaction rules">
-            <h3 className="section-label">
-              Synced Redaction Rules ({redactionRules.length})
-            </h3>
-            {redactionRules.length === 0 ? (
-              <div className="triage-empty">
-                No active redaction rules reported by Brain.
-              </div>
+            {secretPlane.bindings.length > 0 ? (
+              <SecretBindings bindings={secretPlane.bindings} />
             ) : (
-              <div className="redaction-chips">
-                {redactionRules.map((rule) => (
-                  <span className="mono-tag" key={rule}>
-                    {rule}
-                  </span>
-                ))}
-              </div>
+              <div className="quiet-note">No op:// references bound.</div>
             )}
-            <p className="section-subtitle" style={{ marginTop: "8px", fontSize: "11px" }}>
-              Synced from the Brain&apos;s live BlockedAppSet::security_defaults(). OS auth sheets block capture outright; third-party blocked windows are black-boxed in RAM.
-            </p>
           </section>
 
           <section aria-label="Retention policy">
-            <h3 className="section-label">RAM-Only Retention Policy</h3>
-            <div className="retention-policy-box">
-              <div className="retention-policy-title">{retentionPolicySummary}</div>
-              <div className="retention-policy-sub">
-                Audio buffers and captured frames live in zeroized RAM only and are never written raw to disk. Task checkpoints persist scrubbed text only.
+            <h3 className="section-label">RAM-only retention</h3>
+            <div>{retentionPolicySummary}</div>
+            <p className="row-sub">
+              Audio buffers and captured frames live in zeroized RAM and are never written raw to disk. Task checkpoints persist scrubbed text only.
+            </p>
+          </section>
+
+          <section aria-label="Synced redaction rules">
+            {redactionRules.length === 0 ? (
+              <div className="quiet-note">
+                No active redaction rules reported by Brain.
               </div>
-            </div>
+            ) : (
+              <details className="disclosure">
+                <summary>Synced Redaction Rules ({redactionRules.length})</summary>
+                <div className="disclosure-body">
+                  <div className="rule-list">
+                    {redactionRules.map((rule) => (
+                      <span className="mono" key={rule}>
+                        {rule}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="row-sub">
+                    Synced from the Brain&apos;s live BlockedAppSet::security_defaults(). OS auth sheets block capture outright; third-party blocked windows are black-boxed in RAM.
+                  </p>
+                </div>
+              </details>
+            )}
           </section>
         </div>
 

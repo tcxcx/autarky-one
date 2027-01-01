@@ -1,11 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { DeviceCardView, KillSwitchState } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
 import { HALT_SOURCE_LABELS } from "../lib/catalog";
 import { detectMentionedNodes } from "../lib/nodePreview";
 import {
-  IconBolt,
-  IconBrand,
   IconGrid,
   IconList,
   IconMic,
@@ -14,6 +12,15 @@ import {
 } from "./Icons";
 
 export type ViewMode = "grid" | "list";
+
+const CONNECTION_META: Record<
+  ConnectionMode,
+  { label: string; tone: "ok" | "warn" | "muted" }
+> = {
+  live: { label: "Live WS", tone: "ok" },
+  connecting: { label: "Connecting", tone: "muted" },
+  preview: { label: "Preview", tone: "warn" },
+};
 
 interface TopBarProps {
   fleetId: string;
@@ -24,8 +31,6 @@ interface TopBarProps {
   listening: boolean;
   speaking: boolean;
   killSwitch: KillSwitchState;
-  quickOpen: boolean;
-  onQuickOpenChange: (open: boolean) => void;
   onOpenSettings: () => void;
   onOpenAddDevice: () => void;
   onToggleMic: () => void;
@@ -42,8 +47,6 @@ export function TopBar({
   listening,
   speaking,
   killSwitch,
-  quickOpen,
-  onQuickOpenChange,
   onOpenSettings,
   onOpenAddDevice,
   onToggleMic,
@@ -51,38 +54,18 @@ export function TopBar({
   onBroadcast,
 }: TopBarProps) {
   const [broadcastText, setBroadcastText] = useState("");
-  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const detectedTargets = useMemo(
     () => detectMentionedNodes(broadcastText, library),
     [broadcastText, library],
   );
 
-  useEffect(() => {
-    if (!quickOpen) {
-      return;
-    }
-    const handlePointer = (event: MouseEvent) => {
-      if (
-        popoverRef.current &&
-        event.target instanceof Node &&
-        !popoverRef.current.contains(event.target)
-      ) {
-        onQuickOpenChange(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointer);
-    return () => {
-      document.removeEventListener("mousedown", handlePointer);
-    };
-  }, [onQuickOpenChange, quickOpen]);
-
-  const connectionLabel =
-    mode === "live"
-      ? "Cloudflare One Mesh 100.96.0.0/12"
-      : mode === "connecting"
-        ? "Connecting to Brain"
-        : "Preview Mode";
+  const connection = CONNECTION_META[mode];
+  const voiceLabel = speaking
+    ? "Speaking response"
+    : listening
+      ? "Listening (EN / ES)"
+      : "Evaristo standby";
 
   const handleBroadcastSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -92,16 +75,15 @@ export function TopBar({
     }
     onBroadcast(trimmed);
     setBroadcastText("");
-    onQuickOpenChange(false);
   };
 
   return (
-    <>
+    <div className="top-chrome">
       {killSwitch.halted && (
         <div className="emergency-banner" role="alert">
           <div className="emergency-banner-copy">
             <span>Global kill-switch active</span>
-            <span className="emergency-banner-meta">
+            <span className="mono">
               epoch {killSwitch.epoch}
               {killSwitch.source
                 ? ` · ${HALT_SOURCE_LABELS[killSwitch.source]}`
@@ -120,176 +102,148 @@ export function TopBar({
 
       <header className="topbar">
         <div className="topbar-inner">
-          <div className="brand-group">
-            <div className="brand-mark">
-              <IconBrand size={16} />
+          <div className="brand-lockup">
+            <span className="brand-title">
+              autarky<span> central</span>
+            </span>
+            <div className="meta-row topbar-status">
+              <span className="mono" title={`Active fleet namespace: ${fleetId}`}>
+                {fleetId}
+              </span>
+              <span
+                className="state"
+                data-tone={connection.tone}
+                title="Transport status"
+              >
+                {connection.label}
+              </span>
+              <span className="hide-narrow">
+                Cloudflare One Mesh <span className="mono">100.96.0.0/12</span>
+              </span>
             </div>
-            <span className="brand-title">AUTARKY CENTRAL</span>
-            <span
-              className="fleet-pill"
-              data-named={fleetId !== "default"}
-              title={`Active fleet namespace: ${fleetId}`}
-            >
-              Fleet: {fleetId}
-            </span>
-            <span className="conn-pill" title="Transport status">
-              <span className="conn-dot" data-mode={mode} />
-              <span>{connectionLabel}</span>
-            </span>
           </div>
 
-          <div className="topbar-actions" ref={popoverRef}>
+          <div className="topbar-actions">
             <button
               type="button"
-              className="icon-btn"
+              className="nav-key"
               onClick={onOpenSettings}
               aria-label="Open settings"
-              title="Settings & themes (t)"
+              title="Settings and themes (t)"
             >
               <IconSliders />
+              <span>settings</span>
             </button>
 
-            <button
-              type="button"
-              className="icon-btn"
-              data-active={quickOpen || listening}
-              data-alert={killSwitch.halted}
-              onClick={() => onQuickOpenChange(!quickOpen)}
-              aria-expanded={quickOpen}
-              aria-label="Quick actions"
-              title="Quick actions"
-            >
-              <IconBolt />
-            </button>
-
-            <div className="segmented-toggle" role="group" aria-label="Layout view">
+            <div className="view-toggle" role="group" aria-label="Layout view">
               <button
                 type="button"
-                className="seg-btn"
+                className="nav-key"
                 data-active={viewMode === "grid"}
+                aria-pressed={viewMode === "grid"}
                 onClick={() => onViewModeChange("grid")}
                 aria-label="Grid view"
                 title="Grid view"
               >
                 <IconGrid />
+                <span>grid</span>
               </button>
               <button
                 type="button"
-                className="seg-btn"
+                className="nav-key"
                 data-active={viewMode === "list"}
+                aria-pressed={viewMode === "list"}
                 onClick={() => onViewModeChange("list")}
                 aria-label="List view"
                 title="List view"
               >
                 <IconList />
+                <span>list</span>
               </button>
             </div>
 
             <button
               type="button"
-              className="primary-btn"
+              className="accent-btn add-btn"
               onClick={onOpenAddDevice}
+              aria-label="Add Device"
               title="Add device (+)"
             >
               <IconPlus />
               <span>Add Device</span>
             </button>
-
-            {quickOpen && (
-              <div className="quick-popover" role="dialog" aria-label="Quick actions">
-                <h2 className="popover-title">Quick actions</h2>
-
-                <div className="popover-row">
-                  <div>
-                    <div className="popover-row-label">Evaristo live mic</div>
-                    <div className="popover-row-sub">
-                      {speaking
-                        ? "Speaking response"
-                        : listening
-                          ? "Listening (EN / ES)"
-                          : "Standby · Push-to-talk ready"}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className={listening ? "primary-btn" : "ghost-btn"}
-                    onClick={onToggleMic}
-                  >
-                    <IconMic size={14} />
-                    <span>{listening ? "Mute" : "Listen"}</span>
-                  </button>
-                </div>
-
-                <div className="broadcast-block">
-                  <form className="broadcast-form" onSubmit={handleBroadcastSubmit}>
-                    <input
-                      type="text"
-                      className="text-input"
-                      value={broadcastText}
-                      onChange={(event) => setBroadcastText(event.target.value)}
-                      placeholder="node 1 check tests, node 2 inspect logs, node 3 triage screen..."
-                      aria-label="Broadcast command"
-                    />
-                    <button type="submit" className="ghost-btn">
-                      Send
-                    </button>
-                  </form>
-                  {detectedTargets.length > 0 && (
-                    <div
-                      className="target-preview-strip"
-                      aria-label="Detected target nodes"
-                    >
-                      <span className="target-preview-label">Targets:</span>
-                      {detectedTargets.map((target) => (
-                        <span
-                          key={target.id}
-                          className="target-chip"
-                          data-online={target.online}
-                        >
-                          <span
-                            className="status-dot"
-                            data-online={target.online}
-                          />
-                          <span>
-                            {target.ordinal !== null ? `#${target.ordinal} ` : ""}
-                            {target.id}
-                          </span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="popover-row">
-                  <div>
-                    <div className="popover-row-label">Kill-switch (&lt;10ms)</div>
-                    <div className="popover-row-sub">
-                      {killSwitch.halted
-                        ? "All spokes halted"
-                        : "Halt input, voice & watcher"}
-                    </div>
-                  </div>
-                  <div className="halt-action-group">
-                    {!killSwitch.halted && (
-                      <span className="kbd-cap" title="Global halt shortcut when no modal is open">
-                        Esc
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="danger-btn"
-                      data-solid={killSwitch.halted}
-                      onClick={onToggleKillSwitch}
-                    >
-                      {killSwitch.halted ? "Reset" : "Halt"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
           </div>
         </div>
+
+        <div className="command-row" role="group" aria-label="Quick actions">
+          <div className="command-bar">
+            <button
+              type="button"
+              className="command-key"
+              onClick={onToggleMic}
+              aria-pressed={listening}
+              aria-label={listening ? "Mute Evaristo mic" : "Listen with Evaristo mic"}
+              title={listening ? "Mute mic" : "Listen (EN / ES)"}
+            >
+              <IconMic />
+              <span className="status-dot" data-live={listening || speaking} />
+              <span className="key-label" role="status">
+                {voiceLabel}
+              </span>
+            </button>
+
+            <form className="command-form" onSubmit={handleBroadcastSubmit}>
+              <input
+                type="text"
+                className="command-input"
+                value={broadcastText}
+                onChange={(event) => setBroadcastText(event.target.value)}
+                placeholder="node 1 check tests, node 2 inspect logs"
+                aria-label="Broadcast command"
+              />
+              <button type="submit" className="command-key">
+                Send
+              </button>
+            </form>
+
+            <button
+              type="button"
+              className="command-key"
+              data-tone="halt"
+              data-solid={killSwitch.halted}
+              onClick={onToggleKillSwitch}
+              aria-label={
+                killSwitch.halted ? "Reset kill-switch" : "Trigger kill-switch"
+              }
+              title={
+                killSwitch.halted
+                  ? "All spokes halted"
+                  : "Halt input, voice and watcher (<10ms)"
+              }
+            >
+              <span>{killSwitch.halted ? "Reset" : "Halt"}</span>
+              {!killSwitch.halted && <span className="kbd-cap">Esc</span>}
+            </button>
+          </div>
+
+          {detectedTargets.length > 0 && (
+            <div className="target-strip meta-row" aria-label="Detected target nodes">
+              <span>Targets:</span>
+              {detectedTargets.map((target) => (
+                <span
+                  key={target.id}
+                  className="target-chip mono"
+                  data-online={target.online}
+                >
+                  <span className="status-dot" data-online={target.online} />
+                  {target.ordinal !== null ? `#${target.ordinal} ` : ""}
+                  {target.id}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </header>
-    </>
+    </div>
   );
 }

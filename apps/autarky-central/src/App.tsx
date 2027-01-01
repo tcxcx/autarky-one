@@ -72,7 +72,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [tierFilter, setTierFilter] = useState<DeviceTier | "all">("all");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
+  const [sheetInstant, setSheetInstant] = useState(false);
   const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
   const [addDeviceOpen, setAddDeviceOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -114,8 +114,9 @@ export function App() {
   );
 
   const openDevice = useCallback(
-    (card: DeviceCardView) => {
+    (card: DeviceCardView, fromKeyboard = false) => {
       setOpenCardMenuId(null);
+      setSheetInstant(fromKeyboard);
       const reqSeq = detailRequestSeqRef.current + 1;
       detailRequestSeqRef.current = reqSeq;
       selectedDeviceIdRef.current = card.id;
@@ -704,8 +705,6 @@ export function App() {
           setAddDeviceOpen(false);
         } else if (settingsOpen) {
           setSettingsOpen(false);
-        } else if (quickActionsOpen) {
-          setQuickActionsOpen(false);
         } else if (
           openCardMenuId &&
           activeTab === "library" &&
@@ -757,7 +756,7 @@ export function App() {
         const target = visibleLibrary[index];
         if (target) {
           event.preventDefault();
-          openDevice(target);
+          openDevice(target, true);
         }
       }
     };
@@ -773,7 +772,6 @@ export function App() {
     dispatchCommand,
     openCardMenuId,
     openDevice,
-    quickActionsOpen,
     searchOpen,
     selectedDeviceId,
     settingsOpen,
@@ -792,8 +790,6 @@ export function App() {
         listening={client.listening}
         speaking={client.speaking}
         killSwitch={client.snapshot.killSwitch}
-        quickOpen={quickActionsOpen}
-        onQuickOpenChange={setQuickActionsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenAddDevice={() => setAddDeviceOpen(true)}
         onToggleMic={handleToggleMic}
@@ -810,7 +806,7 @@ export function App() {
 
       {toast && (
         <div
-          className="toast-bar"
+          className="toast-bar carbon"
           data-tone={toast.tone}
           role="status"
           aria-live="polite"
@@ -845,8 +841,8 @@ export function App() {
         {activeTab === "library" && (
           <section aria-label="Paired fleet devices">
             <div className="section-header">
-              <div className="section-title-block">
-                <h1>Fleet Library</h1>
+              <div>
+                <h1>Library</h1>
                 <p className="section-subtitle">
                   {onlineCount} of {client.snapshot.library.length} devices online ·{" "}
                   {client.snapshot.securityBadge}
@@ -862,12 +858,12 @@ export function App() {
                   type="button"
                   role="tab"
                   aria-selected={tierFilter === "all"}
-                  className="filter-pill"
+                  className="filter-tab"
                   data-active={tierFilter === "all"}
                   onClick={() => handleSelectTierFilter("all")}
                 >
                   <span>All</span>
-                  <span className="pill-count">
+                  <span className="count">
                     {client.snapshot.library.length}
                   </span>
                 </button>
@@ -881,12 +877,12 @@ export function App() {
                       type="button"
                       role="tab"
                       aria-selected={tierFilter === tier}
-                      className="filter-pill"
+                      className="filter-tab"
                       data-active={tierFilter === tier}
                       onClick={() => handleSelectTierFilter(tier)}
                     >
                       <span>{TIER_META[tier].label}</span>
-                      <span className="pill-count">{count}</span>
+                      <span className="count">{count}</span>
                     </button>
                   );
                 })}
@@ -894,13 +890,9 @@ export function App() {
             </div>
 
             {visibleLibrary.length === 0 ? (
-              <div className="panel">
-                <div className="empty-state">
-                  <strong>No devices in this tier yet.</strong>
-                  <span>
-                    Click + Add Device or check Nearby to pair hardware in one click.
-                  </span>
-                </div>
+              <div className="empty-state" data-framed="true">
+                <strong>No devices in this tier yet.</strong>
+                <span>Use Add Device, or pair hardware from Nearby.</span>
               </div>
             ) : (
               <div className={viewMode === "grid" ? "device-grid" : "device-list"}>
@@ -1053,6 +1045,7 @@ export function App() {
           detail={activeDeviceDetail}
           batchTargets={batchTargetCards}
           halted={client.snapshot.killSwitch.halted}
+          instant={sheetInstant}
           onClose={closeDevice}
           onSwitchNode={openDeviceById}
           onSetRoute={handleSetRoute}
@@ -1100,7 +1093,7 @@ export function App() {
           sessions={client.snapshot.sessions}
           listening={client.listening}
           halted={client.snapshot.killSwitch.halted}
-          onOpenDevice={openDevice}
+          onOpenDevice={(card) => openDevice(card, true)}
           onJumpNearby={() => handleSelectTab("nearby")}
           onJumpSessions={() => handleSelectTab("sessions")}
           onToggleMic={handleToggleMic}
