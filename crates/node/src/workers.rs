@@ -109,94 +109,235 @@ pub(crate) struct WorkerExecutionDeps {
 }
 
 #[derive(Default)]
+struct DesktopTaskRegistryInner {
+    controls: BTreeMap<(SpokeId, TaskId), TaskControlHandle>,
+    restored: BTreeMap<(SpokeId, TaskId), TaskCheckpoint>,
+    inflight_resumes: BTreeSet<(SpokeId, TaskId)>,
+}
+
+enum ResumeClaim {
+    ActiveControl(TaskControlHandle),
+    AlreadyInflight,
+    Claimed(TaskCheckpoint),
+    Missing,
+}
+
+enum SteerPrepareResult {
+    ActiveControl(TaskControlHandle),
+    InflightResume,
+    SteeredRestored(TaskCheckpoint),
+    Missing,
+}
+
+enum CancelDesktopResult {
+    Control(TaskControlHandle),
+    Restored(TaskCheckpoint),
+    InflightResume,
+    None,
+}
+
+#[derive(Default)]
 struct DesktopTaskRegistry {
-    controls: Mutex<BTreeMap<(SpokeId, TaskId), TaskControlHandle>>,
-    restored: Mutex<BTreeMap<(SpokeId, TaskId), TaskCheckpoint>>,
+    inner: Mutex<DesktopTaskRegistryInner>,
 }
 
 impl DesktopTaskRegistry {
-    fn actionable_task_ids_for(&self, spoke_id: &SpokeId) -> BTreeSet<TaskId> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DesktopTaskRegistryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn actionable_ids_in_inner(
+        inner: &DesktopTaskRegistryInner,
+        spoke_id: &SpokeId,
+    ) -> BTreeSet<TaskId> {
         let mut ids = BTreeSet::new();
-        if let Ok(map) = self.controls.lock() {
-            for (sid, tid) in map.keys() {
-                if sid == spoke_id {
-                    ids.insert(*tid);
-                }
+        for (sid, tid) in inner.controls.keys() {
+            if sid == spoke_id {
+                ids.insert(*tid);
             }
         }
-        if let Ok(map) = self.restored.lock() {
-            for (sid, tid) in map.keys() {
-                if sid == spoke_id {
-                    ids.insert(*tid);
-                }
+        for (sid, tid) in inner.restored.keys() {
+            if sid == spoke_id {
+                ids.insert(*tid);
+            }
+        }
+        for (sid, tid) in &inner.inflight_resumes {
+            if sid == spoke_id {
+                ids.insert(*tid);
             }
         }
         ids
     }
 
+    fn actionable_task_ids_for(&self, spoke_id: &SpokeId) -> BTreeSet<TaskId> {
+        let inner = self.lock();
+        Self::actionable_ids_in_inner(&inner, spoke_id)
+    }
+
     fn insert_control(&self, spoke_id: SpokeId, task_id: TaskId, handle: TaskControlHandle) {
-        if let Ok(mut map) = self.controls.lock() {
-            map.insert((spoke_id, task_id), handle);
+        let mut inner = self.lock();
+        inner.controls.insert((spoke_id, task_id), handle);
+    }
+
+    fn claim_resume(&self, spoke_id: &SpokeId, task_id: TaskId) -> ResumeClaim {
+        let key = (spoke_id.clone(), task_id);
+        let mut inner = self.lock();
+        if let Some(handle) = inner.controls.get(&key) {
+            return ResumeClaim::ActiveControl(handle.clone());
         }
+        if inner.inflight_resumes.contains(&key) {
+            return ResumeClaim::AlreadyInflight;
+        }
+        if let Some(cp) = inner.restored.remove(&key) {
+            inner.inflight_resumes.insert(key);
+            return ResumeClaim::Claimed(cp);
+        }
+        ResumeClaim::Missing
+    }
+
+    fn release_failed_resume(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        checkpoint: TaskCheckpoint,
+    ) -> bool {
+        let key = (spoke_id.clone(), task_id);
+        let mut inner = self.lock();
+        if inner.inflight_resumes.remove(&key) {
+            inner.restored.insert(key, checkpoint);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete_resume(
+        &self,
+        spoke_id: SpokeId,
+        task_id: TaskId,
+        handle: TaskControlHandle,
+    ) -> bool {
+        let key = (spoke_id, task_id);
+        let mut inner = self.lock();
+        if !inner.inflight_resumes.remove(&key) {
+            return false;
+        }
+        inner.controls.insert(key, handle);
+        true
+    }
+
+    fn prepare_steer(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        scrubbed: ScrubbedText,
+        now_ms: u64,
+    ) -> SteerPrepareResult {
+        let key = (spoke_id.clone(), task_id);
+        let mut inner = self.lock();
+        if let Some(handle) = inner.controls.get(&key) {
+            return SteerPrepareResult::ActiveControl(handle.clone());
+        }
+        if inner.inflight_resumes.contains(&key) {
+            return SteerPrepareResult::InflightResume;
+        }
+        if let Some(cp) = inner.restored.get_mut(&key) {
+            cp.corrections.push(TaskCorrection {
+                text: scrubbed,
+                at_ms: now_ms,
+            });
+            cp.updated_at_ms = now_ms;
+            return SteerPrepareResult::SteeredRestored(cp.clone());
+        }
+        SteerPrepareResult::Missing
+    }
+
+    fn emit_restored_view_if_present(
+        &self,
+        snapshot_tx: &watch::Sender<Arc<NodeWorkerSnapshot>>,
+        events_tx: &broadcast::Sender<UiEvent>,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        updated_task: &NodeTaskView,
+    ) -> bool {
+        let key = (spoke_id.clone(), task_id);
+        let emitted_summary = {
+            let inner = self.lock();
+            if !inner.restored.contains_key(&key) {
+                return false;
+            }
+            let actionable = Self::actionable_ids_in_inner(&inner, spoke_id);
+            let mut summary_out = None;
+            snapshot_tx.send_modify(|arc| {
+                let next_snapshot = Arc::make_mut(arc);
+                summary_out = Some(insert_recent_task_and_recompute_summary(
+                    next_snapshot,
+                    updated_task,
+                    &actionable,
+                    None,
+                ));
+            });
+            summary_out
+        };
+        if let Some(summary) = emitted_summary {
+            let _ = events_tx.send(UiEvent::NodeTaskUpdated {
+                spoke_id: spoke_id.clone(),
+                summary: Box::new(summary),
+                task: updated_task.clone(),
+            });
+        }
+        true
+    }
+
+    fn cancel_desktop(&self, spoke_id: &SpokeId, task_id: TaskId) -> CancelDesktopResult {
+        let key = (spoke_id.clone(), task_id);
+        let mut inner = self.lock();
+        if let Some(handle) = inner.controls.get(&key) {
+            return CancelDesktopResult::Control(handle.clone());
+        }
+        if let Some(cp) = inner.restored.remove(&key) {
+            inner.inflight_resumes.remove(&key);
+            return CancelDesktopResult::Restored(cp);
+        }
+        if inner.inflight_resumes.remove(&key) {
+            return CancelDesktopResult::InflightResume;
+        }
+        CancelDesktopResult::None
     }
 
     fn get_control(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskControlHandle> {
-        self.controls
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
+        let inner = self.lock();
+        inner.controls.get(&(spoke_id.clone(), task_id)).cloned()
     }
 
     fn remove_control(&self, spoke_id: &SpokeId, task_id: TaskId) {
-        if let Ok(mut map) = self.controls.lock() {
-            map.remove(&(spoke_id.clone(), task_id));
-        }
+        let mut inner = self.lock();
+        inner.controls.remove(&(spoke_id.clone(), task_id));
     }
 
     fn controls_for_spoke(&self, spoke_id: &SpokeId) -> Vec<TaskControlHandle> {
-        self.controls
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|((sid, _), _)| sid == spoke_id)
-                    .map(|(_, h)| h.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        let inner = self.lock();
+        inner
+            .controls
+            .iter()
+            .filter(|((sid, _), _)| sid == spoke_id)
+            .map(|(_, h)| h.clone())
+            .collect()
     }
 
     fn all_controls(&self) -> Vec<TaskControlHandle> {
-        self.controls
-            .lock()
-            .map(|map| map.values().cloned().collect())
-            .unwrap_or_default()
+        let inner = self.lock();
+        inner.controls.values().cloned().collect()
     }
 
     fn latest_control_key(&self) -> Option<(SpokeId, TaskId)> {
-        self.controls
-            .lock()
-            .ok()
-            .and_then(|map| map.keys().next_back().cloned())
+        let inner = self.lock();
+        inner.controls.keys().next_back().cloned()
     }
 
     fn insert_restored(&self, spoke_id: SpokeId, task_id: TaskId, checkpoint: TaskCheckpoint) {
-        if let Ok(mut map) = self.restored.lock() {
-            map.insert((spoke_id, task_id), checkpoint);
-        }
-    }
-
-    fn get_restored_clone(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskCheckpoint> {
-        self.restored
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
-    }
-
-    fn remove_restored(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskCheckpoint> {
-        self.restored
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&(spoke_id.clone(), task_id)))
+        let mut inner = self.lock();
+        inner.restored.insert((spoke_id, task_id), checkpoint);
     }
 }
 
@@ -212,7 +353,6 @@ struct DesktopLoopLaunch {
     is_local: bool,
     executor: Arc<dyn DesktopExecutor>,
     entry: DesktopLoopEntry,
-    remove_restored_after_register: bool,
 }
 
 #[derive(Clone)]
@@ -488,7 +628,7 @@ impl NodeWorkerPool {
         Ok((is_local, executor))
     }
 
-    fn spawn_desktop_loop(&self, launch: DesktopLoopLaunch) -> NodeTaskView {
+    fn spawn_desktop_loop(&self, launch: DesktopLoopLaunch) -> Result<NodeTaskView, String> {
         let DesktopLoopLaunch {
             task_id,
             target,
@@ -496,7 +636,6 @@ impl NodeWorkerPool {
             is_local,
             executor,
             entry,
-            remove_restored_after_register,
         } = launch;
         let handle = self.ensure_worker(target.spoke_id.clone());
         let now_ms = now_epoch_ms();
@@ -550,13 +689,45 @@ impl NodeWorkerPool {
         };
 
         let (control_handle, control_rx) = TaskControlChannel::pair(32);
-        self.desktop_registry
-            .insert_control(target.spoke_id.clone(), task_id, control_handle);
-        if remove_restored_after_register {
-            let _ = self
-                .desktop_registry
-                .remove_restored(&target.spoke_id, task_id);
-        }
+        let entry = match entry {
+            DesktopLoopEntry::Resume(mut cp) => {
+                if !self.desktop_registry.complete_resume(
+                    target.spoke_id.clone(),
+                    task_id,
+                    control_handle,
+                ) {
+                    cp.status = NodeTaskStatus::Cancelled;
+                    cp.updated_at_ms = now_ms;
+                    if let Some(store) = self.deps.checkpoint_store.as_ref() {
+                        let _ = store.save(&cp);
+                    }
+                    let mut cancelled_view = view;
+                    cancelled_view.status = NodeTaskStatus::Cancelled;
+                    cancelled_view.summary = Some(self.deps.redactor.scrub("cancelled by user"));
+                    cancelled_view.pending_consent = None;
+                    cancelled_view.updated_at_ms = now_ms;
+                    update_snapshot_and_emit(
+                        &handle.snapshot_tx,
+                        &self.deps.events_tx,
+                        &self.desktop_registry,
+                        &target.spoke_id,
+                        &cancelled_view,
+                        None,
+                    );
+                    return Err(format!(
+                        "desktop task #{} on {} was cancelled while resuming",
+                        task_id.0,
+                        target.spoke_id.as_str()
+                    ));
+                }
+                DesktopLoopEntry::Resume(cp)
+            }
+            DesktopLoopEntry::Fresh(goal) => {
+                self.desktop_registry
+                    .insert_control(target.spoke_id.clone(), task_id, control_handle);
+                DesktopLoopEntry::Fresh(goal)
+            }
+        };
         update_snapshot_and_emit(
             &handle.snapshot_tx,
             &self.deps.events_tx,
@@ -668,7 +839,7 @@ impl NodeWorkerPool {
             tasks.push(join);
         }
 
-        view
+        Ok(view)
     }
 
     pub fn start_desktop_task(
@@ -682,15 +853,14 @@ impl NodeWorkerPool {
         }
         let (is_local, executor) = self.resolve_desktop_executor(&target)?;
         let task_id = self.alloc_task_id();
-        Ok(self.spawn_desktop_loop(DesktopLoopLaunch {
+        self.spawn_desktop_loop(DesktopLoopLaunch {
             task_id,
             target,
             origin,
             is_local,
             executor,
             entry: DesktopLoopEntry::Fresh(instruction),
-            remove_restored_after_register: false,
-        }))
+        })
     }
 
     pub fn resume_desktop_task(
@@ -701,28 +871,52 @@ impl NodeWorkerPool {
         if self.deps.kill_switch.is_halted() {
             return Err("fleet is halted; reset kill-switch before resuming".to_string());
         }
-        if self.send_desktop_control(spoke_id, task_id, TaskControlCmd::Resume) {
-            return Ok(());
-        }
-        let Some(checkpoint) = self.desktop_registry.get_restored_clone(spoke_id, task_id) else {
-            return Err(format!(
-                "no active desktop task #{} on {}",
-                task_id.0,
-                spoke_id.as_str()
-            ));
+        let checkpoint = match self.desktop_registry.claim_resume(spoke_id, task_id) {
+            ResumeClaim::ActiveControl(handle) => {
+                return handle.try_send(TaskControlCmd::Resume).map_err(|err| {
+                    format!("failed to resume desktop task #{}: {err}", task_id.0)
+                });
+            }
+            ResumeClaim::AlreadyInflight => {
+                return Err(format!(
+                    "desktop task #{} resume already in progress",
+                    task_id.0
+                ));
+            }
+            ResumeClaim::Missing => {
+                return Err(format!(
+                    "no active desktop task #{} on {}",
+                    task_id.0,
+                    spoke_id.as_str()
+                ));
+            }
+            ResumeClaim::Claimed(cp) => cp,
         };
-        let (is_local, executor) = self.resolve_desktop_executor(&checkpoint.target)?;
+        if self.deps.kill_switch.is_halted() {
+            let _ = self
+                .desktop_registry
+                .release_failed_resume(spoke_id, task_id, checkpoint);
+            return Err("fleet is halted; reset kill-switch before resuming".to_string());
+        }
+        let (is_local, executor) = match self.resolve_desktop_executor(&checkpoint.target) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = self
+                    .desktop_registry
+                    .release_failed_resume(spoke_id, task_id, checkpoint);
+                return Err(err);
+            }
+        };
         let target = checkpoint.target.clone();
-        let _ = self.spawn_desktop_loop(DesktopLoopLaunch {
+        self.spawn_desktop_loop(DesktopLoopLaunch {
             task_id: checkpoint.task_id,
             target,
             origin: TaskOrigin::DeviceSheet,
             is_local,
             executor,
             entry: DesktopLoopEntry::Resume(Box::new(checkpoint)),
-            remove_restored_after_register: true,
-        });
-        Ok(())
+        })
+        .map(|_| ())
     }
 
     pub fn steer_desktop_task(
@@ -731,49 +925,56 @@ impl NodeWorkerPool {
         task_id: TaskId,
         correction: String,
     ) -> Result<(), String> {
-        if self.send_desktop_control(
-            spoke_id,
-            task_id,
-            TaskControlCmd::Steer {
-                correction: correction.clone(),
-            },
-        ) {
-            return Ok(());
-        }
-        let Some(mut checkpoint) = self.desktop_registry.get_restored_clone(spoke_id, task_id)
-        else {
-            return Err(format!(
-                "no active desktop task #{} on {}",
-                task_id.0,
-                spoke_id.as_str()
-            ));
-        };
         let now_ms = now_epoch_ms();
         let scrubbed = self.deps.redactor.scrub(&correction);
-        checkpoint.corrections.push(TaskCorrection {
-            text: scrubbed,
-            at_ms: now_ms,
-        });
-        checkpoint.updated_at_ms = now_ms;
+        let checkpoint = match self
+            .desktop_registry
+            .prepare_steer(spoke_id, task_id, scrubbed, now_ms)
+        {
+            SteerPrepareResult::ActiveControl(handle) => {
+                return handle
+                    .try_send(TaskControlCmd::Steer { correction })
+                    .map_err(|err| {
+                        format!("failed to steer desktop task #{}: {err}", task_id.0)
+                    });
+            }
+            SteerPrepareResult::InflightResume => {
+                return Err(format!(
+                    "desktop task #{} resume already in progress",
+                    task_id.0
+                ));
+            }
+            SteerPrepareResult::Missing => {
+                return Err(format!(
+                    "no active desktop task #{} on {}",
+                    task_id.0,
+                    spoke_id.as_str()
+                ));
+            }
+            SteerPrepareResult::SteeredRestored(cp) => cp,
+        };
         if let Some(store) = self.deps.checkpoint_store.as_ref() {
             store
                 .save(&checkpoint)
                 .map_err(|err| format!("failed to persist steered checkpoint: {err}"))?;
         }
-        self.desktop_registry
-            .insert_restored(spoke_id.clone(), task_id, checkpoint.clone());
         let handle = self.ensure_worker(spoke_id.clone());
         let mut view = self.view_for_restored_checkpoint(spoke_id, &checkpoint, &handle);
         view.updated_at_ms = now_ms;
         view.summary = Some(self.deps.redactor.scrub("steered restored checkpoint"));
-        update_snapshot_and_emit(
+        if !self.desktop_registry.emit_restored_view_if_present(
             &handle.snapshot_tx,
             &self.deps.events_tx,
-            &self.desktop_registry,
             spoke_id,
+            task_id,
             &view,
-            None,
-        );
+        ) {
+            return Err(format!(
+                "desktop task #{} on {} is no longer paused",
+                task_id.0,
+                spoke_id.as_str()
+            ));
+        }
         Ok(())
     }
 
@@ -898,43 +1099,38 @@ impl NodeWorkerPool {
     }
 
     pub fn cancel(&self, spoke_id: &SpokeId, task_id: TaskId) -> bool {
-        let desktop_signalled = self
-            .desktop_registry
-            .get_control(spoke_id, task_id)
-            .is_some_and(|handle| {
-                handle.cancel();
-                true
-            });
-
-        let restored_cancelled = if !desktop_signalled {
-            if let Some(mut cp) = self.desktop_registry.remove_restored(spoke_id, task_id) {
-                let now_ms = now_epoch_ms();
-                cp.status = NodeTaskStatus::Cancelled;
-                cp.updated_at_ms = now_ms;
-                if let Some(store) = self.deps.checkpoint_store.as_ref() {
-                    let _ = store.save(&cp);
+        let (desktop_signalled, restored_cancelled) =
+            match self.desktop_registry.cancel_desktop(spoke_id, task_id) {
+                CancelDesktopResult::Control(handle) => {
+                    handle.cancel();
+                    (true, false)
                 }
-                let handle = self.ensure_worker(spoke_id.clone());
-                let mut view = self.view_for_restored_checkpoint(spoke_id, &cp, &handle);
-                view.status = NodeTaskStatus::Cancelled;
-                view.summary = Some(self.deps.redactor.scrub("cancelled by user"));
-                view.pending_consent = None;
-                view.updated_at_ms = now_ms;
-                update_snapshot_and_emit(
-                    &handle.snapshot_tx,
-                    &self.deps.events_tx,
-                    &self.desktop_registry,
-                    spoke_id,
-                    &view,
-                    None,
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+                CancelDesktopResult::Restored(mut cp) => {
+                    let now_ms = now_epoch_ms();
+                    cp.status = NodeTaskStatus::Cancelled;
+                    cp.updated_at_ms = now_ms;
+                    if let Some(store) = self.deps.checkpoint_store.as_ref() {
+                        let _ = store.save(&cp);
+                    }
+                    let handle = self.ensure_worker(spoke_id.clone());
+                    let mut view = self.view_for_restored_checkpoint(spoke_id, &cp, &handle);
+                    view.status = NodeTaskStatus::Cancelled;
+                    view.summary = Some(self.deps.redactor.scrub("cancelled by user"));
+                    view.pending_consent = None;
+                    view.updated_at_ms = now_ms;
+                    update_snapshot_and_emit(
+                        &handle.snapshot_tx,
+                        &self.deps.events_tx,
+                        &self.desktop_registry,
+                        spoke_id,
+                        &view,
+                        None,
+                    );
+                    (false, true)
+                }
+                CancelDesktopResult::InflightResume => (false, true),
+                CancelDesktopResult::None => (false, false),
+            };
 
         let handle = self
             .workers
@@ -2498,5 +2694,309 @@ mod tests {
         runtime.shutdown().await;
         assert!(runtime.workers.deps.vlm_client_slot.lock().await.is_none());
         server_task.abort();
+    }
+
+    struct CountingDoneVlm {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl autarky_runtime::vision_agent::VisionToolModel for CountingDoneVlm {
+        fn next_action<'a>(
+            &'a self,
+            _request: &'a autarky_runtime::vision_agent::VisionStepRequest,
+        ) -> autarky_runtime::vision_agent::VisionFuture<
+            'a,
+            Result<
+                autarky_runtime::vision_agent::VisionStepResponse,
+                autarky_runtime::vision_agent::VisionAgentError,
+            >,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Box::pin(async {
+                Ok(autarky_runtime::vision_agent::VisionStepResponse {
+                    call: autarky_runtime::vision_agent::VlmToolCall::Done {
+                        summary: "ok".to_string(),
+                    },
+                    raw_tool_name: "done".to_string(),
+                    cached_tokens: Some(0),
+                    prompt_tokens: Some(1),
+                })
+            })
+        }
+    }
+
+    fn write_paused_checkpoint_fixture(dir: &std::path::Path, task_id: u64, boot_id: &str) {
+        let cp_dir = dir.join("checkpoints");
+        std::fs::create_dir_all(&cp_dir).expect("create checkpoints dir");
+        let sha = "b".repeat(64);
+        let body = format!(
+            r#"{{
+  "taskId": {task_id},
+  "target": {{
+    "spokeId": "node1-mac",
+    "displayId": 1,
+    "sessionBootId": "{boot_id}"
+  }},
+  "goal": "Race test checkpoint {task_id}",
+  "status": "paused",
+  "completedSteps": [
+    {{
+      "stepIdx": 0,
+      "actionSummary": "step zero",
+      "fingerprintHex": "aabbccdd",
+      "verified": true,
+      "postFrameSha256Hex": "{sha}",
+      "executedAtMs": 1700000000000
+    }}
+  ],
+  "corrections": [],
+  "updatedAtMs": 1700000001000
+}}"#
+        );
+        std::fs::write(cp_dir.join(format!("task-{task_id}.json")), body).expect("write cp");
+    }
+
+    fn temp_worker_test_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "autarky-worker-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    async fn wait_for_local_caps(
+        events_rx: &mut tokio::sync::broadcast::Receiver<UiEvent>,
+        spoke: &SpokeId,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if spoke_id == *spoke {
+                    return;
+                }
+            }
+        }
+        panic!("timed out waiting for local CapabilitiesUpdated");
+    }
+
+    #[tokio::test]
+    async fn concurrent_double_resume_of_restored_checkpoint_spawns_only_once() {
+        let base = temp_worker_test_dir("double-resume");
+        write_paused_checkpoint_fixture(&base, 7001, "boot-race-01");
+        let manifest = autarky_core::AutarkyManifest::parse_json(include_str!(
+            "../../core/tests/fixtures/autarky.manifest.json"
+        ))
+        .expect("fixture manifest");
+        let host = Arc::new(FakeDesktopHost::new());
+        let session = Arc::new(SpokeDesktopSession::with_boot_id(
+            host.clone(),
+            host.clone(),
+            host,
+            SessionBootId::parse("boot-race-01").expect("boot"),
+            KillSwitchLatch::new(),
+            autarky_core::BlockedAppSet::security_defaults(),
+            Arc::new(SecretRedactor::with_default_blocklist()),
+        ));
+        let spoke = SpokeId::parse("node1-mac").expect("spoke");
+        let vlm = Arc::new(CountingDoneVlm {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let runtime = BrainRuntime::spawn(BrainConfig {
+            manifest: Some(manifest),
+            state_dir: Some(base.clone()),
+            local_spoke_id: spoke.clone(),
+            local_desktop_session: Some(session),
+            vlm_model: Some(vlm.clone()),
+            ..BrainConfig::default()
+        });
+        let mut events_rx = runtime.subscribe_events();
+        wait_for_local_caps(&mut events_rx, &spoke).await;
+
+        let workers_a = runtime.workers.clone();
+        let workers_b = runtime.workers.clone();
+        let spoke_a = spoke.clone();
+        let spoke_b = spoke.clone();
+        let (res_a, res_b) = tokio::join!(
+            tokio::spawn(async move { workers_a.resume_desktop_task(&spoke_a, TaskId(7001)) }),
+            tokio::spawn(async move { workers_b.resume_desktop_task(&spoke_b, TaskId(7001)) }),
+        );
+        let outcomes = [
+            res_a.expect("join a"),
+            res_b.expect("join b"),
+        ];
+        assert!(
+            outcomes.iter().any(Result::is_ok),
+            "at least one resume must succeed: {outcomes:?}"
+        );
+
+        let mut succeeded = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !succeeded && Instant::now() < deadline {
+            if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if spoke_id == spoke
+                    && task.task_id == TaskId(7001)
+                    && task.status == NodeTaskStatus::Succeeded
+                {
+                    succeeded = true;
+                }
+            }
+        }
+        assert!(succeeded, "resumed task 7001 must succeed");
+        assert_eq!(
+            vlm.calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "exactly one desktop loop must execute VLM calls"
+        );
+        assert_eq!(
+            runtime.workers.desktop_tasks.lock().expect("desktop tasks lock").len(),
+            1,
+            "concurrent double resume must spawn exactly one desktop loop task"
+        );
+        let summary = runtime.workers.summary_for(&spoke);
+        assert!(!summary.busy);
+        assert!(summary.active_task.is_none());
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn concurrent_steer_and_cancel_never_relatches_paused_checkpoint() {
+        let base = temp_worker_test_dir("steer-cancel");
+        let manifest = autarky_core::AutarkyManifest::parse_json(include_str!(
+            "../../core/tests/fixtures/autarky.manifest.json"
+        ))
+        .expect("fixture manifest");
+        let spoke = SpokeId::parse("node1-mac").expect("spoke");
+        for iter in 0..25u64 {
+            let task_id = TaskId(8000 + iter);
+            let iter_dir = base.join(format!("iter-{iter}"));
+            write_paused_checkpoint_fixture(&iter_dir, task_id.0, "boot-steer-01");
+            let runtime = BrainRuntime::spawn(BrainConfig {
+                manifest: Some(manifest.clone()),
+                state_dir: Some(iter_dir),
+                local_spoke_id: spoke.clone(),
+                ..BrainConfig::default()
+            });
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let w_steer = runtime.workers.clone();
+            let w_cancel = runtime.workers.clone();
+            let s_steer = spoke.clone();
+            let s_cancel = spoke.clone();
+            let b_steer = Arc::clone(&barrier);
+            let b_cancel = Arc::clone(&barrier);
+
+            let (steer_res, cancel_res) = std::thread::scope(|scope| {
+                let steer_h = scope.spawn(move || {
+                    b_steer.wait();
+                    w_steer.steer_desktop_task(&s_steer, task_id, "steer race".to_string())
+                });
+                let cancel_h = scope.spawn(move || {
+                    b_cancel.wait();
+                    w_cancel.cancel(&s_cancel, task_id)
+                });
+                (steer_h.join().expect("steer thread"), cancel_h.join().expect("cancel thread"))
+            });
+            assert!(cancel_res, "cancel must succeed on iter {iter} (steer={steer_res:?})");
+            let summary = runtime.workers.summary_for(&spoke);
+            assert!(
+                !summary.busy,
+                "iter {iter}: cancelled task must never stay busy (steer={steer_res:?})"
+            );
+            assert!(
+                summary.active_task.is_none(),
+                "iter {iter}: cancelled task must clear active_task (steer={steer_res:?})"
+            );
+            let status = runtime
+                .workers
+                .recent_tasks_for(&spoke)
+                .into_iter()
+                .find(|t| t.task_id == task_id)
+                .map(|t| t.status);
+            assert_eq!(
+                status,
+                Some(NodeTaskStatus::Cancelled),
+                "iter {iter}: cancelled task must never be overwritten as paused"
+            );
+            runtime.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bidirectional_exclusive_swap_evicts_cached_vlm_on_constrained_host() {
+        use autarky_runtime::vision_agent::{
+            VlmHostResources, VlmResidencyMode, DEFAULT_VLM_PEAK_GIB_8B,
+        };
+
+        let vlm = Arc::new(CountingDoneVlm {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let baseline = Arc::strong_count(&vlm);
+        let auto_runtime = BrainRuntime::spawn(BrainConfig {
+            vlm_model: Some(vlm.clone()),
+            vlm_config: Some(VlmRuntimeConfig {
+                residency_mode: VlmResidencyMode::Auto,
+                ..VlmRuntimeConfig::default()
+            }),
+            ..BrainConfig::default()
+        });
+        assert!(auto_runtime.workers.deps.vlm_client_slot.lock().await.is_some());
+        assert!(Arc::strong_count(&vlm) > baseline);
+
+        let room = VlmHostResources::node1_m4_pro_48gib(true, DEFAULT_VLM_PEAK_GIB_8B);
+        assert_eq!(
+            auto_runtime
+                .screen_watcher
+                .maybe_evict_vlm_for_resources(room)
+                .await,
+            Ok(false)
+        );
+        assert!(auto_runtime.workers.deps.vlm_client_slot.lock().await.is_some());
+
+        let constrained = VlmHostResources::discrete_gpu(63.7, 8.0, true, DEFAULT_VLM_PEAK_GIB_8B);
+        assert_eq!(
+            auto_runtime
+                .screen_watcher
+                .maybe_evict_vlm_for_resources(constrained)
+                .await,
+            Ok(true)
+        );
+        assert!(auto_runtime.workers.deps.vlm_client_slot.lock().await.is_none());
+        assert_eq!(Arc::strong_count(&vlm), baseline);
+        auto_runtime.shutdown().await;
+
+        let vlm_ex = Arc::new(CountingDoneVlm {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let baseline_ex = Arc::strong_count(&vlm_ex);
+        let ex_runtime = BrainRuntime::spawn(BrainConfig {
+            vlm_model: Some(vlm_ex.clone()),
+            vlm_config: Some(VlmRuntimeConfig {
+                residency_mode: VlmResidencyMode::ExclusiveSwap,
+                ..VlmRuntimeConfig::default()
+            }),
+            ..BrainConfig::default()
+        });
+        assert_eq!(
+            ex_runtime
+                .screen_watcher
+                .maybe_evict_vlm_for_resources(room)
+                .await,
+            Ok(true)
+        );
+        assert!(ex_runtime.workers.deps.vlm_client_slot.lock().await.is_none());
+        assert_eq!(Arc::strong_count(&vlm_ex), baseline_ex);
+        ex_runtime.shutdown().await;
     }
 }

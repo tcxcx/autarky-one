@@ -25,6 +25,7 @@ extern "C" {
     fn autarky_macos_app_init_accessory();
     fn autarky_macos_app_run();
     fn autarky_macos_app_stop();
+    fn autarky_macos_display_config_gen() -> u64;
     fn autarky_macos_free_str(ptr: *mut u8, len: usize);
     fn autarky_macos_is_secure_event_input_enabled() -> bool;
     fn autarky_macos_probe_permissions_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> bool;
@@ -89,6 +90,10 @@ pub fn run_app_loop() {
 
 pub fn stop_app_loop() {
     unsafe { autarky_macos_app_stop() }
+}
+
+pub fn display_config_generation() -> u64 {
+    unsafe { autarky_macos_display_config_gen() }
 }
 
 struct OwnedSwiftString {

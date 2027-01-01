@@ -766,6 +766,8 @@ where
         let ks = kill_switch.clone();
         let remote_halt_epoch = Arc::clone(&last_remote_halt_epoch);
         let mut last_local_halt_epoch = ks.snapshot().epoch;
+        let mut last_display_gen = autarky_runtime::desktop::display_config_generation();
+        let mut pending_display_reprobe_at: Option<tokio::time::Instant> = None;
         let tx_mon = tx.clone();
         tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_millis(5));
@@ -778,6 +780,22 @@ where
                     let _ = session_clone.release_all_held_now();
                     if tx_mon.send_user_takeover(unix_time_ms()).await.is_err() {
                         break;
+                    }
+                }
+                let current_display_gen = autarky_runtime::desktop::display_config_generation();
+                if current_display_gen != last_display_gen {
+                    last_display_gen = current_display_gen;
+                    pending_display_reprobe_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                }
+                if let Some(deadline) = pending_display_reprobe_at {
+                    if tokio::time::Instant::now() >= deadline {
+                        pending_display_reprobe_at = None;
+                        let caps =
+                            probe_mesh_capabilities_async(device_tier, Some(&session_clone)).await;
+                        if tx_mon.send_capabilities_updated(caps).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 let snap = ks.snapshot();

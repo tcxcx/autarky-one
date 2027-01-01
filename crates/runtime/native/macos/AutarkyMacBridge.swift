@@ -104,6 +104,7 @@ private final class BridgeState: @unchecked Sendable {
     var cachedContent: SCShareableContent?
     var reconfigRegistered = false
     var appInitialized = false
+    var displayConfigGen: UInt64 = 0
     var overlayWindowIds = Set<CGWindowID>()
     var overlayPanels: [String: NSPanel] = [:]
     var overlayItems: [String: OverlayItemDTO] = [:]
@@ -121,6 +122,20 @@ private final class BridgeState: @unchecked Sendable {
         if need {
             CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
         }
+    }
+
+    func bumpDisplayConfigGen() {
+        lock.lock()
+        displayConfigGen &+= 1
+        lock.unlock()
+        invalidateContentCache()
+    }
+
+    func currentDisplayConfigGen() -> UInt64 {
+        ensureReconfigCallback()
+        lock.lock()
+        defer { lock.unlock() }
+        return displayConfigGen
     }
 
     func invalidateContentCache() {
@@ -175,7 +190,11 @@ private func displayReconfigCallback(
     flags: CGDisplayChangeSummaryFlags,
     userInfo: UnsafeMutableRawPointer?
 ) {
-    BridgeState.shared.invalidateContentCache()
+    if !flags.contains(.beginConfigurationFlag) {
+        BridgeState.shared.bumpDisplayConfigGen()
+    } else {
+        BridgeState.shared.invalidateContentCache()
+    }
 }
 
 private final class SingleFireCaptureCallback: @unchecked Sendable {
@@ -618,6 +637,12 @@ public func autarky_macos_app_init_accessory() {
     BridgeState.shared.lock.lock()
     BridgeState.shared.appInitialized = true
     BridgeState.shared.lock.unlock()
+    BridgeState.shared.ensureReconfigCallback()
+}
+
+@_cdecl("autarky_macos_display_config_gen")
+public func autarky_macos_display_config_gen() -> UInt64 {
+    return BridgeState.shared.currentDisplayConfigGen()
 }
 
 @_cdecl("autarky_macos_app_run")
@@ -675,6 +700,7 @@ public func autarky_macos_list_displays_json(
     _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
     _ outLen: UnsafeMutablePointer<Int>
 ) -> Bool {
+    BridgeState.shared.ensureReconfigCallback()
     var count: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &count)
     var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))

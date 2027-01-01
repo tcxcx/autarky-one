@@ -771,10 +771,13 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     });
 
     let takeover_poll_task = {
+        let runtime_for_caps = runtime.clone();
         let workers = runtime.workers.clone();
         let session = Arc::clone(&local_desktop_session);
         let takeover_gen = session.takeover_counter();
         let mut last_gen = takeover_gen.load(std::sync::atomic::Ordering::Acquire);
+        let mut last_display_gen = autarky_runtime::desktop::display_config_generation();
+        let mut pending_display_reprobe_at: Option<tokio::time::Instant> = None;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -785,6 +788,36 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
                     last_gen = current;
                     let _ = session.release_all_held_now();
                     workers.notify_user_takeover(&local_spoke_for_takeover);
+                }
+                let current_display_gen = autarky_runtime::desktop::display_config_generation();
+                if current_display_gen != last_display_gen {
+                    last_display_gen = current_display_gen;
+                    pending_display_reprobe_at =
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_millis(150));
+                }
+                if let Some(deadline) = pending_display_reprobe_at {
+                    if tokio::time::Instant::now() >= deadline {
+                        pending_display_reprobe_at = None;
+                        let session_probe = Arc::clone(&session);
+                        if let Ok(snap) =
+                            tokio::task::spawn_blocking(move || session_probe.probe_capabilities())
+                                .await
+                        {
+                            let caps = autarky_runtime::mesh::MeshCapabilities {
+                                tier: DeviceTier::TierACompute,
+                                profile: autarky_runtime::enabled_profile().to_string(),
+                                window_system: snap.window_system,
+                                session_boot_id: snap.session_boot_id,
+                                displays: snap.displays,
+                                can_capture_screen: snap.can_capture_screen,
+                                can_inject_input: snap.can_inject_input,
+                                can_render_overlay: snap.can_render_overlay,
+                                keyboard_layout: snap.keyboard_layout,
+                                permissions: snap.permissions,
+                            };
+                            runtime_for_caps.update_local_capabilities(caps).await;
+                        }
+                    }
                 }
             }
         })

@@ -27,7 +27,9 @@ use autarky_runtime::screen::{
     ScreenCaptureError, ScreenTriageBackend, TriageOutcome, TriageTrigger, WindowInspector,
 };
 use autarky_runtime::secrets::{EndpointAuth, SecretVault};
-use autarky_runtime::vision_agent::VisionToolModel;
+use autarky_runtime::vision_agent::{
+    VisionToolModel, VlmHostResources, VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode,
+};
 use autarky_runtime::voice::{
     CpalOutputHandle, MicCaptureStream, VadAction, VadConfig, VadUtteranceDetector, VoiceEvent,
     VoiceHandle, VoiceRuntime, ZeroizingPcm,
@@ -2353,6 +2355,8 @@ struct ScreenWatcherInit {
     clef_endpoint: Option<String>,
     clef_auth: EndpointAuth,
     secret_vault: Arc<Mutex<Option<Arc<SecretVault>>>>,
+    vlm_client_slot: Arc<AsyncMutex<Option<Arc<dyn VisionToolModel>>>>,
+    vlm_residency_mode: VlmResidencyMode,
     poll_interval: Duration,
     kill_switch: KillSwitchLatch,
     redactor: SecretRedactor,
@@ -2438,6 +2442,26 @@ impl ScreenWatcherActor {
         if *shutdown_rx.borrow() {
             return Err("Screen watcher shutting down".to_string());
         }
+        {
+            let guard = tokio::select! {
+                g = self.triage_backend_slot.lock() => g,
+                _ = shutdown_rx.changed() => {
+                    return Err("Screen watcher shutting down".to_string());
+                }
+            };
+            if *shutdown_rx.borrow() {
+                return Err("Screen watcher shutting down".to_string());
+            }
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        if self.init.triage_backend.is_none() && self.init.clef_endpoint.is_none() {
+            let res = crate::workers::probe_host_vlm_resources(true);
+            let _ = self.maybe_evict_vlm_for_resources(res).await?;
+        }
+
         let mut slot = tokio::select! {
             guard = self.triage_backend_slot.lock() => guard,
             _ = shutdown_rx.changed() => {
@@ -2500,6 +2524,23 @@ impl ScreenWatcherActor {
         if *shutdown_rx.borrow() {
             return Err("Screen watcher shutting down".to_string());
         }
+        {
+            let guard = tokio::select! {
+                g = self.pipeline_slot.lock() => g,
+                _ = shutdown_rx.changed() => {
+                    return Err("Screen watcher shutting down".to_string());
+                }
+            };
+            if *shutdown_rx.borrow() {
+                return Err("Screen watcher shutting down".to_string());
+            }
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let triage_backend = self.ensure_triage_backend().await?;
+
         let mut slot = tokio::select! {
             guard = self.pipeline_slot.lock() => guard,
             _ = shutdown_rx.changed() => {
@@ -2523,7 +2564,6 @@ impl ScreenWatcherActor {
             .capturer
             .clone()
             .unwrap_or_else(|| Arc::new(MacOsScreenCapturer));
-        let triage_backend = self.ensure_triage_backend().await?;
 
         let pipeline = Arc::new(PrivacyGatedScreenPipeline::new(
             inspector,
@@ -2795,6 +2835,34 @@ impl ScreenWatcherActor {
 
     pub async fn is_clef_resident(&self) -> bool {
         self.triage_backend_slot.lock().await.is_some()
+    }
+
+    pub async fn unload_vlm_client(&self) {
+        let mut vlm_slot = self.init.vlm_client_slot.lock().await;
+        vlm_slot.take();
+    }
+
+    pub async fn maybe_evict_vlm_for_resources(
+        &self,
+        res: VlmHostResources,
+    ) -> Result<bool, String> {
+        let mut vlm_slot = self.init.vlm_client_slot.lock().await;
+        if vlm_slot.is_none() {
+            return Ok(false);
+        }
+        match VlmPlacementPolicy::evaluate(self.init.vlm_residency_mode, res) {
+            VlmPlacementDecision::ExclusiveSwapRequired { .. } => {
+                vlm_slot.take();
+                Ok(true)
+            }
+            VlmPlacementDecision::InsufficientMemory {
+                required_gib,
+                available_gib,
+            } => Err(format!(
+                "insufficient memory for Clef-Flash with resident VLM: required {required_gib:.2} GiB, budget {available_gib:.2} GiB"
+            )),
+            VlmPlacementDecision::CoResidentAllowed { .. } => Ok(false),
+        }
     }
 
     pub async fn unload_clef_backend(&self) {
@@ -3173,6 +3241,7 @@ impl Default for BrainConfig {
 #[derive(Clone)]
 pub struct BrainRuntime {
     fleet_id: FleetId,
+    local_spoke_id: SpokeId,
     pub kill_switch: KillSwitchLatch,
     pub registry: FleetRegistryActor,
     pub discovery: DiscoveryActor,
@@ -3239,6 +3308,12 @@ impl BrainRuntime {
             .state_dir
             .as_ref()
             .map(|dir| Arc::new(TaskCheckpointStore::new(dir.clone())));
+        let vlm_client_slot = Arc::new(AsyncMutex::new(config.vlm_model));
+        let vlm_residency_mode = config
+            .vlm_config
+            .as_ref()
+            .map(|c| c.residency_mode)
+            .unwrap_or(VlmResidencyMode::Auto);
         let screen_watcher = ScreenWatcherActor::spawn(
             ScreenWatcherInit {
                 local_spoke_id: Some(config.local_spoke_id.clone()),
@@ -3250,6 +3325,8 @@ impl BrainRuntime {
                 clef_endpoint: config.clef_endpoint,
                 clef_auth: config.clef_auth.unwrap_or_default(),
                 secret_vault: Arc::clone(&shared_vault_slot),
+                vlm_client_slot: Arc::clone(&vlm_client_slot),
+                vlm_residency_mode,
                 poll_interval: config.screen_poll_interval,
                 kill_switch: kill_switch.clone(),
                 redactor: config.redactor.clone(),
@@ -3293,7 +3370,7 @@ impl BrainRuntime {
             mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
             checkpoint_store,
             local_desktop_session: config.local_desktop_session,
-            vlm_client_slot: Arc::new(AsyncMutex::new(config.vlm_model)),
+            vlm_client_slot,
             vlm_config: config.vlm_config,
             secret_vault: Arc::clone(&shared_vault_slot),
             redactor: config.redactor.clone(),
@@ -3460,8 +3537,10 @@ impl BrainRuntime {
             None
         };
 
+        let local_spoke_id = config.local_spoke_id;
         Self {
             fleet_id,
+            local_spoke_id,
             kill_switch,
             registry,
             discovery,
@@ -3489,6 +3568,19 @@ impl BrainRuntime {
 
     pub fn publish_event(&self, event: UiEvent) {
         let _ = self.events_tx.send(event);
+    }
+
+    pub async fn update_local_capabilities(&self, capabilities: MeshCapabilities) {
+        if let Some(detail) = self
+            .registry
+            .update_capabilities(self.local_spoke_id.clone(), capabilities)
+            .await
+        {
+            let _ = self.events_tx.send(UiEvent::CapabilitiesUpdated {
+                spoke_id: self.local_spoke_id.clone(),
+                detail: Box::new(detail),
+            });
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -4102,6 +4194,8 @@ mod tests {
                 clef_endpoint: Some("http://127.0.0.1:9".to_string()),
                 clef_auth: EndpointAuth::None,
                 secret_vault: Arc::new(Mutex::new(None)),
+                vlm_client_slot: Arc::new(AsyncMutex::new(None)),
+                vlm_residency_mode: VlmResidencyMode::Auto,
                 poll_interval: Duration::from_secs(60),
                 kill_switch: KillSwitchLatch::new(),
                 redactor: SecretRedactor::with_default_blocklist(),
@@ -4168,6 +4262,8 @@ mod tests {
                 clef_endpoint: Some("http://127.0.0.1:9".to_string()),
                 clef_auth: EndpointAuth::None,
                 secret_vault: Arc::new(Mutex::new(None)),
+                vlm_client_slot: Arc::new(AsyncMutex::new(None)),
+                vlm_residency_mode: VlmResidencyMode::Auto,
                 poll_interval: Duration::from_millis(50),
                 kill_switch: KillSwitchLatch::new(),
                 redactor: SecretRedactor::with_default_blocklist(),

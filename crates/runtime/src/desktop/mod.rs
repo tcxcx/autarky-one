@@ -189,6 +189,17 @@ pub fn stop_macos_app_loop() {
     macos::stop_app_loop();
 }
 
+pub fn display_config_generation() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display_config_generation()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 pub fn default_platform_stack() -> (
     Arc<dyn DesktopObserver>,
     Arc<dyn DesktopActuator>,
@@ -335,5 +346,17 @@ impl DesktopOverlay for UnsupportedOverlay {
         Err(ActionError::Platform {
             message: "unsupported platform".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_config_generation;
+
+    #[test]
+    fn display_config_generation_is_monotonic_and_callable() {
+        let first = display_config_generation();
+        let second = display_config_generation();
+        assert!(second >= first);
     }
 }
