@@ -16,6 +16,7 @@ import {
   applyUiEvent,
   buildPreviewInvite,
   connectBrainClient,
+  isEvaristoSummaryNewer,
   isSnapshot,
   isUiEvent,
   loadStoredTheme,
@@ -858,5 +859,49 @@ describe("mergeRecentTasks", () => {
     const merged = mergeRecentTasks([], incoming);
     expect(merged).toHaveLength(MAX_RECENT_NODE_TASKS);
     expect(merged[0]?.taskId).toBe(MAX_RECENT_NODE_TASKS + 5);
+  });
+
+  test("advances same-millisecond task status monotonically and ignores stale HTTP ties", () => {
+    const afterRunning = mergeRecentTasks(
+      [makeTask(1, 1000, "queued")],
+      [makeTask(1, 1000, "running")],
+    );
+    expect(afterRunning[0]?.status).toBe("running");
+
+    const afterFailed = mergeRecentTasks(afterRunning, [
+      makeTask(1, 1000, "failed"),
+    ]);
+    expect(afterFailed[0]?.status).toBe("failed");
+
+    const afterStaleHttpQueued = mergeRecentTasks(afterFailed, [
+      makeTask(1, 1000, "queued"),
+    ]);
+    expect(afterStaleHttpQueued[0]?.status).toBe("failed");
+
+    const afterSameRankIncoming = mergeRecentTasks(
+      [{ ...makeTask(1, 1000, "failed"), summary: "old" }],
+      [{ ...makeTask(1, 1000, "failed"), summary: "new" }],
+    );
+    expect(afterSameRankIncoming[0]?.summary).toBe("new");
+  });
+
+  test("compares evaristo summary progress using max timestamp and status rank", () => {
+    const liveCompleted = {
+      busy: false,
+      queuedCount: 0,
+      activeTask: makeTask(2, 900, "queued"),
+      lastCompletedTask: makeTask(1, 1000, "failed"),
+      lastScreenVerdict: null,
+    };
+    const staleHttpQueued = {
+      busy: true,
+      queuedCount: 1,
+      activeTask: makeTask(1, 1000, "queued"),
+      lastCompletedTask: null,
+      lastScreenVerdict: null,
+    };
+    expect(isEvaristoSummaryNewer(liveCompleted, staleHttpQueued)).toBe(true);
+    expect(isEvaristoSummaryNewer(staleHttpQueued, liveCompleted)).toBe(false);
+    expect(isEvaristoSummaryNewer(liveCompleted, liveCompleted)).toBe(false);
   });
 });

@@ -244,15 +244,7 @@ impl NodeWorkerPool {
             let task_ids: Vec<TaskId> = handle
                 .active_cancels
                 .lock()
-                .map(|cancels| {
-                    cancels
-                        .iter()
-                        .map(|(id, tx)| {
-                            let _ = tx.send(true);
-                            *id
-                        })
-                        .collect()
-                })
+                .map(|cancels| cancels.keys().copied().collect())
                 .unwrap_or_default();
             if spoke_id != self.deps.local_spoke_id {
                 if let Some(mesh) = self.deps.mesh_handle.as_ref().and_then(Weak::upgrade) {
@@ -583,6 +575,17 @@ async fn execute_local_task(
         FleetIntent::ScreenTriageActionable => {
             let fut = deps.screen_watcher.triage_once_for_spoke(Some(&spec.spoke_id));
             tokio::select! {
+                biased;
+                _ = wait_for_halt(halt_rx, &deps.kill_switch) => (
+                    NodeTaskStatus::Halted,
+                    Some(deps.redactor.scrub("halted by kill switch")),
+                    None,
+                ),
+                _ = wait_for_cancel(cancel_rx) => (
+                    NodeTaskStatus::Cancelled,
+                    Some(deps.redactor.scrub("cancelled")),
+                    None,
+                ),
                 status = fut => {
                     let verdict = status.last_verdict.clone();
                     let _ = deps.events_tx.send(UiEvent::ScreenWatcherUpdated { status: status.clone() });
@@ -609,16 +612,6 @@ async fn execute_local_task(
                         )
                     }
                 }
-                _ = wait_for_cancel(cancel_rx) => (
-                    NodeTaskStatus::Cancelled,
-                    Some(deps.redactor.scrub("cancelled")),
-                    None,
-                ),
-                _ = wait_for_halt(halt_rx, &deps.kill_switch) => (
-                    NodeTaskStatus::Halted,
-                    Some(deps.redactor.scrub("halted by kill switch")),
-                    None,
-                ),
             }
         }
         FleetIntent::CheckTests | FleetIntent::InspectLogs | FleetIntent::StatusSummary => {
@@ -636,6 +629,17 @@ async fn execute_local_task(
             };
             let fut = orca.execute_intent(spec.intent, Some(&spec.spoke_id), &spec.instruction);
             tokio::select! {
+                biased;
+                _ = wait_for_halt(halt_rx, &deps.kill_switch) => (
+                    NodeTaskStatus::Halted,
+                    Some(deps.redactor.scrub("halted by kill switch")),
+                    None,
+                ),
+                _ = wait_for_cancel(cancel_rx) => (
+                    NodeTaskStatus::Cancelled,
+                    Some(deps.redactor.scrub("cancelled")),
+                    None,
+                ),
                 res = fut => match res {
                     Ok(summary) => (NodeTaskStatus::Succeeded, Some(summary), None),
                     Err(err) => {
@@ -656,16 +660,6 @@ async fn execute_local_task(
                         }
                     }
                 },
-                _ = wait_for_cancel(cancel_rx) => (
-                    NodeTaskStatus::Cancelled,
-                    Some(deps.redactor.scrub("cancelled")),
-                    None,
-                ),
-                _ = wait_for_halt(halt_rx, &deps.kill_switch) => (
-                    NodeTaskStatus::Halted,
-                    Some(deps.redactor.scrub("halted by kill switch")),
-                    None,
-                ),
             }
         }
     }
@@ -721,15 +715,7 @@ async fn execute_remote_task(
     );
 
     let outcome = tokio::select! {
-        res = dispatch_fut => res,
-        _ = wait_for_cancel(cancel_rx) => {
-            let _ = mesh.cancel_task(&spec.spoke_id, spec.task_id, "cancelled");
-            return (
-                NodeTaskStatus::Cancelled,
-                Some(deps.redactor.scrub("cancelled")),
-                None,
-            );
-        }
+        biased;
         _ = wait_for_halt(halt_rx, &deps.kill_switch) => {
             let _ = mesh.cancel_task(&spec.spoke_id, spec.task_id, "halted");
             return (
@@ -738,6 +724,15 @@ async fn execute_remote_task(
                 None,
             );
         }
+        _ = wait_for_cancel(cancel_rx) => {
+            let _ = mesh.cancel_task(&spec.spoke_id, spec.task_id, "cancelled");
+            return (
+                NodeTaskStatus::Cancelled,
+                Some(deps.redactor.scrub("cancelled")),
+                None,
+            );
+        }
+        res = dispatch_fut => res,
     };
 
     match outcome {
@@ -847,14 +842,7 @@ async fn execute_remote_task(
                         .screen_watcher
                         .triage_remote_frame(&spec.spoke_id, &app_name, frame, &state_prefix);
                     let status = tokio::select! {
-                        status = triage_fut => status,
-                        _ = wait_for_cancel(cancel_rx) => {
-                            return (
-                                NodeTaskStatus::Cancelled,
-                                Some(deps.redactor.scrub("cancelled")),
-                                None,
-                            );
-                        }
+                        biased;
                         _ = wait_for_halt(halt_rx, &deps.kill_switch) => {
                             return (
                                 NodeTaskStatus::Halted,
@@ -862,6 +850,14 @@ async fn execute_remote_task(
                                 None,
                             );
                         }
+                        _ = wait_for_cancel(cancel_rx) => {
+                            return (
+                                NodeTaskStatus::Cancelled,
+                                Some(deps.redactor.scrub("cancelled")),
+                                None,
+                            );
+                        }
+                        status = triage_fut => status,
                     };
                     let verdict = status.last_verdict.clone();
                     let _ = deps

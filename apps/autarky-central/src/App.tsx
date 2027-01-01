@@ -26,6 +26,7 @@ import {
   connectBrainClient,
   createInitialClientState,
   fetchDeviceDetail,
+  isEvaristoSummaryNewer,
   loadStoredTheme,
   mergeRecentTasks,
   saveStoredTheme,
@@ -152,17 +153,13 @@ export function App() {
               prev.recentTasks,
               detail.recentTasks,
             );
-            const newestExistingCard =
-              prev.card.evaristo.activeTask?.updatedAtMs ??
-              prev.card.evaristo.lastCompletedTask?.updatedAtMs ??
-              -1;
-            const newestDetailCard =
-              detail.card.evaristo.activeTask?.updatedAtMs ??
-              detail.card.evaristo.lastCompletedTask?.updatedAtMs ??
-              -1;
+            const keepPrevCard = isEvaristoSummaryNewer(
+              prev.card.evaristo,
+              detail.card.evaristo,
+            );
             return {
               ...detail,
-              card: newestExistingCard > newestDetailCard ? prev.card : detail.card,
+              card: keepPrevCard ? prev.card : detail.card,
               recentTasks: mergedRecentTasks,
             };
           });

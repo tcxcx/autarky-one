@@ -40,6 +40,64 @@ export type ConnectionMode = "connecting" | "live" | "preview";
 export const MAX_RECENT_TURNS = 25;
 export const MAX_RECENT_NODE_TASKS = 20;
 
+function taskStatusRank(status: NodeTaskStatus): number {
+  switch (status) {
+    case "queued":
+      return 0;
+    case "running":
+      return 1;
+    case "succeeded":
+    case "failed":
+    case "cancelled":
+    case "halted":
+      return 2;
+  }
+}
+
+function isTaskStrictlyNewer(
+  candidate: NodeTaskView,
+  baseline: NodeTaskView,
+): boolean {
+  if (candidate.updatedAtMs !== baseline.updatedAtMs) {
+    return candidate.updatedAtMs > baseline.updatedAtMs;
+  }
+  return taskStatusRank(candidate.status) > taskStatusRank(baseline.status);
+}
+
+function evaristoProgress(summary: NodeEvaristoSummary): {
+  updatedAtMs: number;
+  statusRank: number;
+} {
+  let bestUpdatedAtMs = -1;
+  let bestRank = -1;
+  for (const task of [summary.activeTask, summary.lastCompletedTask]) {
+    if (!task) {
+      continue;
+    }
+    const rank = taskStatusRank(task.status);
+    if (
+      task.updatedAtMs > bestUpdatedAtMs ||
+      (task.updatedAtMs === bestUpdatedAtMs && rank > bestRank)
+    ) {
+      bestUpdatedAtMs = task.updatedAtMs;
+      bestRank = rank;
+    }
+  }
+  return { updatedAtMs: bestUpdatedAtMs, statusRank: bestRank };
+}
+
+export function isEvaristoSummaryNewer(
+  candidate: NodeEvaristoSummary,
+  baseline: NodeEvaristoSummary,
+): boolean {
+  const c = evaristoProgress(candidate);
+  const b = evaristoProgress(baseline);
+  if (c.updatedAtMs !== b.updatedAtMs) {
+    return c.updatedAtMs > b.updatedAtMs;
+  }
+  return c.statusRank > b.statusRank;
+}
+
 export function mergeRecentTasks(
   existing: readonly NodeTaskView[],
   incoming: readonly NodeTaskView[],
@@ -51,12 +109,17 @@ export function mergeRecentTasks(
   }
   for (const task of existing) {
     const current = byId.get(task.taskId);
-    if (!current || task.updatedAtMs >= current.updatedAtMs) {
+    if (!current || isTaskStrictlyNewer(task, current)) {
       byId.set(task.taskId, task);
     }
   }
   return Array.from(byId.values())
-    .sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.taskId - a.taskId)
+    .sort(
+      (a, b) =>
+        b.updatedAtMs - a.updatedAtMs ||
+        taskStatusRank(b.status) - taskStatusRank(a.status) ||
+        b.taskId - a.taskId,
+    )
     .slice(0, maxCount);
 }
 const PREVIEW_BRAIN_MESH_ADDR = "100.96.0.2:7421";
