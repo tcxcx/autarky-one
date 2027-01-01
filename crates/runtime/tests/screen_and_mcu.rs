@@ -11,8 +11,9 @@ use autarky_runtime::decisions::{
 };
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuError, McuTelemetry, MAX_MCU_FRAME_BYTES};
 use autarky_runtime::screen::{
-    parse_jpeg_dimensions, CapturedFrame, FrameCapturer, PrivacyGatedScreenPipeline,
-    ScreenCaptureError, ScreenFuture, WindowCaptureMetadata, WindowInspector,
+    is_private_window_title, parse_jpeg_dimensions, CapturedFrame, FrameCapturer,
+    PrivacyGatedScreenPipeline, ScreenCaptureError, ScreenFuture, WindowCaptureMetadata,
+    WindowInspector,
 };
 use autarky_runtime::secrets::{
     LeaseTarget, LeaseTtl, ResolveFuture, SecretResolverBackend, SecretVault, SecretsError,
@@ -295,6 +296,22 @@ async fn spawn_clef_rejects_missing_model_and_mmproj() {
     .await
     .expect_err("missing model must fail");
     assert!(matches!(err, DecisionRuntimeError::ModelNotFound(_)));
+
+    let dummy_model = std::env::temp_dir().join(format!(
+        "autarky-dummy-model-{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&dummy_model, b"dummy").expect("write dummy model");
+    let mmproj_err = LlamaServerSupervisor::spawn_clef(
+        Some(Path::new("/usr/bin/true")),
+        &dummy_model,
+        Path::new("/nonexistent/mmproj.gguf"),
+        Duration::from_secs(1),
+    )
+    .await
+    .expect_err("missing mmproj must fail");
+    let _ = std::fs::remove_file(&dummy_model);
+    assert!(matches!(mmproj_err, DecisionRuntimeError::MmprojNotFound(_)));
 }
 
 #[tokio::test]
@@ -319,6 +336,12 @@ async fn privacy_pipeline_blocks_sensitive_windows_and_halt_before_capture() {
             bundle_id: Some("com.apple.Safari".to_string()),
             window_title: "Private Browsing — Docs".to_string(),
             private_browsing: true,
+        },
+        WindowCaptureMetadata {
+            app_name: "Acceso a Llaveros".to_string(),
+            bundle_id: Some("com.apple.keychainaccess".to_string()),
+            window_title: "inicio de sesión".to_string(),
+            private_browsing: false,
         },
     ];
 
@@ -514,6 +537,20 @@ fn jpeg_dimension_parser_reads_sof_and_rejects_garbage() {
     assert_eq!(parse_jpeg_dimensions(&synthetic_jpeg(0, 360)), None);
     assert_eq!(parse_jpeg_dimensions(b"not-a-jpeg"), None);
     assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0]), None);
+    assert_eq!(
+        parse_jpeg_dimensions(&[0xFF, 0xD8, 0x00, 0xC0, 0x00, 0x07, 0x08, 0x01, 0x68, 0x02, 0x80]),
+        None
+    );
+}
+
+#[test]
+fn private_window_title_matches_modes_without_blocking_private_repos() {
+    assert!(!is_private_window_title("private-repo — Ghostty"));
+    assert!(!is_private_window_title("feat/private-notes — Editor"));
+    assert!(is_private_window_title("Private Browsing — Docs"));
+    assert!(is_private_window_title("New Private Window"));
+    assert!(is_private_window_title("InPrivate — Edge"));
+    assert!(is_private_window_title("Incognito — Chrome"));
 }
 
 struct InMemoryLeaseBackend {
@@ -699,6 +736,134 @@ async fn mcu_duplex_transport_round_trips_commands_lease_oversize_and_timeout() 
     .await
     .expect_err("missing serial port must error");
     assert!(matches!(open_err, McuError::Io(_)));
+}
+
+#[cfg(unix)]
+fn open_pty_pair() -> (std::fs::File, std::fs::File, SerialPortPath) {
+    use std::ffi::CStr;
+    use std::os::unix::io::FromRawFd;
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut name_buf = [0 as libc::c_char; 128];
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            name_buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+    let slave_path_str = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+        .to_str()
+        .expect("utf8 pty path")
+        .to_string();
+    let master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let slave_keepalive = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let port = SerialPortPath::parse(&slave_path_str).expect("valid pty SerialPortPath");
+    (master_file, slave_keepalive, port)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcu_send_command_to_port_uses_raw_pty_without_crlf_or_echo() {
+    use std::io::{Read, Write};
+
+    let (mut master, _slave_keepalive, port) = open_pty_pair();
+    let peer = tokio::task::spawn_blocking(move || {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = master.read(&mut buf).expect("pty master read");
+            assert!(n > 0, "unexpected EOF on pty master");
+            received.extend_from_slice(&buf[..n]);
+            if received.contains(&b'\n') {
+                break;
+            }
+        }
+        assert!(
+            !received.contains(&b'\r'),
+            "raw mode must not translate LF to CRLF: {received:?}"
+        );
+        let cmd: Value = serde_json::from_slice(&received).expect("valid command json");
+        assert_eq!(cmd["cmd"], "ping");
+
+        master
+            .write_all(b"{\"event\":\"pong\"}\n")
+            .expect("pty master write");
+        master.flush().expect("pty master flush");
+
+        let mut flags = unsafe { libc::fcntl(std::os::unix::io::AsRawFd::as_raw_fd(&master), libc::F_GETFL) };
+        assert!(flags >= 0);
+        flags |= libc::O_NONBLOCK;
+        assert_eq!(
+            unsafe { libc::fcntl(std::os::unix::io::AsRawFd::as_raw_fd(&master), libc::F_SETFL, flags) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let mut echo_buf = [0u8; 256];
+        match master.read(&mut echo_buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected zero echoed bytes, got {:?}", &echo_buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("unexpected master read error: {err}"),
+        }
+    });
+
+    let reply = McuBridge::send_command_to_port(&port, &McuCommand::Ping, Duration::from_secs(2))
+        .await
+        .expect("pty ping/pong succeeds");
+    assert_eq!(reply, McuTelemetry::Pong);
+    peer.await.expect("pty peer join");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcu_send_command_to_port_timeout_closes_cleanly_without_stealing_next_reply() {
+    use std::io::{Read, Write};
+
+    let (mut master, _slave_keepalive, port) = open_pty_pair();
+    let timeout_start = std::time::Instant::now();
+    let err = McuBridge::send_command_to_port(&port, &McuCommand::Ping, Duration::from_millis(80))
+        .await
+        .expect_err("quiet pty must time out");
+    assert!(matches!(err, McuError::Timeout(_)));
+    assert!(
+        timeout_start.elapsed() < Duration::from_millis(500),
+        "pty timeout exceeded budget: {:?}",
+        timeout_start.elapsed()
+    );
+
+    let mut drain_buf = [0u8; 512];
+    let n = master.read(&mut drain_buf).expect("drain first ping");
+    assert!(n > 0);
+    assert!(drain_buf[..n].contains(&b'\n'));
+
+    let peer = tokio::task::spawn_blocking(move || {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let read_n = master.read(&mut buf).expect("read second ping");
+            assert!(read_n > 0);
+            received.extend_from_slice(&buf[..read_n]);
+            if received.contains(&b'\n') {
+                break;
+            }
+        }
+        master
+            .write_all(b"{\"event\":\"pong\"}\n")
+            .expect("write second pong");
+        master.flush().expect("flush second pong");
+        master
+    });
+
+    let second = McuBridge::send_command_to_port(&port, &McuCommand::Ping, Duration::from_secs(2))
+        .await
+        .expect("subsequent call after timeout must receive its reply without stolen bytes");
+    assert_eq!(second, McuTelemetry::Pong);
+    let _master = peer.await.expect("second pty peer join");
 }
 
 #[tokio::test]

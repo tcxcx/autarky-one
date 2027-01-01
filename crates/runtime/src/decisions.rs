@@ -66,10 +66,10 @@ pub fn resolve_clef_model_paths() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn generate_ephemeral_api_key() -> Zeroizing<String> {
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *raw);
     let mut out = Zeroizing::new(String::with_capacity(64));
-    for byte in raw {
+    for byte in raw.iter() {
         out.push(HEX_CHARS[(byte >> 4) as usize]);
         out.push(HEX_CHARS[(byte & 0x0f) as usize]);
     }
@@ -135,13 +135,23 @@ fn find_free_loopback_port() -> Result<u16, DecisionRuntimeError> {
         .map_err(DecisionRuntimeError::PortAllocation)
 }
 
-#[derive(Debug)]
 pub struct LlamaServerSupervisor {
     child: Option<Child>,
     pid: u32,
     port: u16,
     base_url: String,
     api_key: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for LlamaServerSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlamaServerSupervisor")
+            .field("pid", &self.pid)
+            .field("port", &self.port)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl LlamaServerSupervisor {
@@ -922,5 +932,39 @@ impl DecisionEngine {
 
     pub fn system_prefix(&self) -> &CompiledSystemPrefix {
         &self.system_prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llama_supervisor_debug_redacts_api_key() {
+        let key = generate_ephemeral_api_key();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let with_key = LlamaServerSupervisor {
+            child: None,
+            pid: 4242,
+            port: 8080,
+            base_url: "http://127.0.0.1:8080".to_string(),
+            api_key: Some(Zeroizing::new(key.to_string())),
+        };
+        let formatted = format!("{with_key:?}");
+        assert!(!formatted.contains(key.as_str()));
+        assert!(formatted.contains("[REDACTED]"));
+
+        let without_key = LlamaServerSupervisor {
+            child: None,
+            pid: 4243,
+            port: 8081,
+            base_url: "http://127.0.0.1:8081".to_string(),
+            api_key: None,
+        };
+        let formatted_none = format!("{without_key:?}");
+        assert!(formatted_none.contains("None"));
+        assert!(!formatted_none.contains("[REDACTED]"));
     }
 }

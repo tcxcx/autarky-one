@@ -90,7 +90,10 @@ impl ScreenTriageBackend for ClefSystemOneClient {
 
 pub fn is_private_window_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
-    lower.contains("private") || lower.contains("incognito") || lower.contains("inprivate")
+    lower.contains("private browsing")
+        || lower.contains("private window")
+        || lower.contains("inprivate")
+        || lower.contains("incognito")
 }
 
 pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -99,6 +102,9 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let mut i = 2usize;
     while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
         while i < bytes.len() && bytes[i] == 0xFF {
             i += 1;
         }
@@ -198,34 +204,44 @@ end tell
 #[derive(Debug, Default)]
 pub struct MacOsScreenCapturer;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 struct TempCaptureGuard {
+    dir: std::path::PathBuf,
     path: std::path::PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl TempCaptureGuard {
     fn create() -> Result<Self, std::io::Error> {
         use rand_core::{OsRng, RngCore};
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!(".autarky-capture-{hex}.jpg"));
-        let _file = std::fs::OpenOptions::new()
+        let dir = std::env::temp_dir().join(format!(".autarky-capture-{hex}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)?;
+        let path = dir.join("capture.jpg");
+        if let Err(err) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
-        Ok(Self { path })
+            .open(&path)
+        {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(err);
+        }
+        Ok(Self { dir, path })
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for TempCaptureGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
@@ -351,12 +367,13 @@ impl PrivacyGatedScreenPipeline {
         let meta = self.inspector.active_window().await?;
         let now_ms = unix_time_ms();
 
-        if meta.private_browsing
-            || is_private_window_title(&meta.window_title)
-            || self.blocked_apps.matches_window(&meta.app_name, &meta.window_title)
-        {
+        if is_window_blocked(&self.blocked_apps, &meta) {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
             return Ok(blocked_privacy_verdict(&meta.app_name, now_ms, &self.redactor));
+        }
+
+        if self.kill_switch.is_halted() {
+            return Err(ScreenCaptureError::Halted);
         }
 
         let frame = self.capturer.capture_jpeg().await?;
@@ -404,6 +421,16 @@ impl PrivacyGatedScreenPipeline {
     }
 }
 
+fn is_window_blocked(blocked_apps: &BlockedAppSet, meta: &WindowCaptureMetadata) -> bool {
+    meta.private_browsing
+        || is_private_window_title(&meta.window_title)
+        || blocked_apps.matches_window(&meta.app_name, &meta.window_title)
+        || meta.bundle_id.as_deref().is_some_and(|bid| {
+            blocked_apps.matches_window(bid, &meta.window_title)
+                || blocked_apps.matches_window(bid, bid)
+        })
+}
+
 fn unix_time_ms() -> u64 {
     u64::try_from(
         SystemTime::now()
@@ -412,4 +439,26 @@ fn unix_time_ms() -> u64 {
             .as_millis(),
     )
     .unwrap_or(u64::MAX)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn temp_capture_guard_creates_0700_dir_0600_file_and_cleans_up_on_drop() {
+        let guard = TempCaptureGuard::create().expect("create capture guard");
+        let dir = guard.dir.clone();
+        let path = guard.path.clone();
+
+        let dir_mode = std::fs::metadata(&dir).expect("dir meta").permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&path).expect("file meta").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        drop(guard);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
 }

@@ -192,7 +192,7 @@ impl McuBridge {
                     expires_at_ms: lease.expires_at_ms,
                     secret: plaintext,
                 };
-                let mut buf = Zeroizing::new(Vec::new());
+                let mut buf = Zeroizing::new(Vec::with_capacity(MAX_MCU_FRAME_BYTES));
                 serde_json::to_writer(&mut *buf, &payload)?;
                 buf.push(b'\n');
                 if buf.len() > MAX_MCU_FRAME_BYTES {
@@ -223,21 +223,136 @@ impl McuBridge {
         command: &McuCommand,
         io_timeout: Duration,
     ) -> Result<McuTelemetry, McuError> {
-        let deadline = tokio::time::Instant::now() + io_timeout;
-        let mut file = tokio::time::timeout(
-            io_timeout,
-            tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(port.as_str()),
-        )
-        .await
-        .map_err(|_| McuError::Timeout(io_timeout))??;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(McuError::Timeout(io_timeout));
+        #[cfg(unix)]
+        {
+            let file = open_serial_port_raw(Path::new(port.as_str()))?;
+            let mut async_file = AsyncSerialFile::new(file)?;
+            Self::send_command_io(&mut async_file, command, io_timeout).await
         }
-        Self::send_command_io(&mut file, command, remaining).await
+        #[cfg(not(unix))]
+        {
+            let _ = (port, command, io_timeout);
+            Err(McuError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "POSIX serial port transport requires unix",
+            )))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, std::io::Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+
+    let fd = file.as_raw_fd();
+    if unsafe { libc::isatty(fd) } == 1 {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { libc::cfmakeraw(&mut termios) };
+        termios.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        termios.c_oflag &= !libc::OPOST;
+        termios.c_cflag &= !(libc::CSIZE | libc::PARENB);
+        termios.c_cflag |= libc::CS8 | libc::CREAD | libc::CLOCAL;
+        termios.c_cc[libc::VMIN] = 1;
+        termios.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::cfsetispeed(&mut termios, libc::B115200) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::cfsetospeed(&mut termios, libc::B115200) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    Ok(file)
+}
+
+#[cfg(unix)]
+struct AsyncSerialFile(tokio::io::unix::AsyncFd<std::fs::File>);
+
+#[cfg(unix)]
+impl AsyncSerialFile {
+    fn new(file: std::fs::File) -> Result<Self, std::io::Error> {
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(file)? };
+        Ok(Self(fd))
+    }
+}
+
+#[cfg(unix)]
+impl AsyncRead for AsyncSerialFile {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::io::Read;
+        use std::task::Poll;
+
+        loop {
+            let mut guard = match self.0.poll_read_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let unfilled = buf.initialize_unfilled();
+            match guard.try_io(|inner| inner.get_ref().read(unfilled)) {
+                Ok(Ok(n)) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(Err(err)) => return Poll::Ready(Err(err)),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for AsyncSerialFile {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::io::Write;
+        use std::task::Poll;
+
+        loop {
+            let mut guard = match self.0.poll_write_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                Ok(result) => return Poll::Ready(result),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }
 

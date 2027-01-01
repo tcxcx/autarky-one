@@ -33,6 +33,7 @@ mesh = [
 ]
 test-support = []
 mcu = [
+    "dep:libc",
     "dep:serde",
     "dep:serde_json",
     "dep:tokio",
@@ -80,12 +81,18 @@ tokio-tungstenite = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dev-dependencies]
 autarky-runtime = { path = ".", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 serde_json.workspace = true
 x25519-dalek.workspace = true
 rand_core.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [[test]]
 name = "secrets_and_mesh"

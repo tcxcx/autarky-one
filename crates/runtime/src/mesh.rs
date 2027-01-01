@@ -31,6 +31,7 @@ use crate::secrets::EncryptedEphemeralLease;
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-client";
 const SERVER_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-server";
 
@@ -846,20 +847,29 @@ async fn handle_server_connection(
             halt_msg = halt_rx.recv() => {
                 match halt_msg {
                     Ok((source, epoch)) => {
-                        send_json(&mut ws, &WireRpcResponse::HaltBroadcast { source, epoch }).await?;
+                        timeout(
+                            WRITE_TIMEOUT,
+                            send_json(&mut ws, &WireRpcResponse::HaltBroadcast { source, epoch }),
+                        )
+                        .await
+                        .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let snap = latch.snapshot();
                         if snap.halted {
                             if let Some(source) = snap.source {
-                                send_json(
-                                    &mut ws,
-                                    &WireRpcResponse::HaltBroadcast {
-                                        source,
-                                        epoch: snap.epoch,
-                                    },
+                                timeout(
+                                    WRITE_TIMEOUT,
+                                    send_json(
+                                        &mut ws,
+                                        &WireRpcResponse::HaltBroadcast {
+                                            source,
+                                            epoch: snap.epoch,
+                                        },
+                                    ),
                                 )
-                                .await?;
+                                .await
+                                .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
                             }
                         }
                         continue;
@@ -940,7 +950,9 @@ async fn handle_server_connection(
                         WireRpcResponse::LeaseAck { accepted }
                     }
                 };
-                send_json(&mut ws, &response).await?;
+                timeout(WRITE_TIMEOUT, send_json(&mut ws, &response))
+                    .await
+                    .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
             }
         }
     }
