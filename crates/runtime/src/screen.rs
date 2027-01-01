@@ -213,13 +213,19 @@ end tell
 #[derive(Debug, Default)]
 pub struct MacOsScreenCapturer;
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(
+    all(target_os = "macos", not(feature = "desktop-control")),
+    all(test, unix)
+))]
 struct TempCaptureGuard {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(
+    all(target_os = "macos", not(feature = "desktop-control")),
+    all(test, unix)
+))]
 impl TempCaptureGuard {
     fn create() -> Result<Self, std::io::Error> {
         use rand_core::{OsRng, RngCore};
@@ -246,7 +252,10 @@ impl TempCaptureGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(
+    all(target_os = "macos", not(feature = "desktop-control")),
+    all(test, unix)
+))]
 impl Drop for TempCaptureGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -257,7 +266,79 @@ impl Drop for TempCaptureGuard {
 impl FrameCapturer for MacOsScreenCapturer {
     fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
         Box::pin(async move {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "desktop-control"))]
+            {
+                use crate::desktop::macos::{capture_display_in_memory, MacOsDesktopObserver};
+                use crate::desktop::DesktopObserver;
+                use autarky_core::desktop::{compute_redaction_plan, CapturePixelRect, FrameTransform};
+
+                let observer = MacOsDesktopObserver;
+                let displays = observer
+                    .list_displays()
+                    .map_err(|e| ScreenCaptureError::CommandFailed(e.to_string()))?;
+                let display = displays
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .or_else(|| displays.first())
+                    .ok_or_else(|| {
+                        ScreenCaptureError::CommandFailed("no active display found".to_string())
+                    })?;
+                let native_w = (display.bounds.width * display.scale_factor.max(1.0)).max(1.0);
+                let native_h = (display.bounds.height * display.scale_factor.max(1.0)).max(1.0);
+                let fit = (f64::from(RedactedFrame::MAX_WIDTH) / native_w)
+                    .min(f64::from(RedactedFrame::MAX_HEIGHT) / native_h)
+                    .min(1.0);
+                let out_w = (native_w * fit)
+                    .round()
+                    .clamp(1.0, f64::from(RedactedFrame::MAX_WIDTH)) as u32;
+                let out_h = (native_h * fit)
+                    .round()
+                    .clamp(1.0, f64::from(RedactedFrame::MAX_HEIGHT)) as u32;
+                let tf = FrameTransform::for_letterboxed_overview(
+                    display.bounds,
+                    out_w,
+                    out_h,
+                    display.scale_factor.max(1.0),
+                )
+                .map_err(|e| ScreenCaptureError::CommandFailed(e.to_string()))?;
+                let windows = observer
+                    .visible_windows()
+                    .map_err(|e| ScreenCaptureError::CommandFailed(e.to_string()))?;
+                let focused = windows.iter().find(|w| w.is_frontmost);
+                let plan = compute_redaction_plan(
+                    &tf,
+                    focused,
+                    &windows,
+                    &BlockedAppSet::security_defaults(),
+                );
+                if plan.whole_frame_blocked {
+                    return Err(ScreenCaptureError::CommandFailed(format!(
+                        "capture blocked: {}",
+                        plan.blocking_rule.unwrap_or_else(|| "blocked".to_string())
+                    )));
+                }
+                let black_boxes: Vec<CapturePixelRect> =
+                    plan.regions.iter().map(|r| r.rect).collect();
+                let mut captured = capture_display_in_memory(
+                    display.display_id,
+                    None,
+                    out_w,
+                    out_h,
+                    0.80,
+                    &black_boxes,
+                )
+                .await
+                .map_err(|e| ScreenCaptureError::CommandFailed(e.to_string()))?;
+                let bytes = std::mem::take(&mut *captured.jpeg_bytes);
+                let (width, height) =
+                    parse_jpeg_dimensions(&bytes).unwrap_or((captured.width, captured.height));
+                Ok(CapturedFrame {
+                    jpeg_bytes: bytes,
+                    width,
+                    height,
+                })
+            }
+            #[cfg(all(target_os = "macos", not(feature = "desktop-control")))]
             {
                 let guard = TempCaptureGuard::create()?;
                 let timeout_dur = Duration::from_secs(5);

@@ -5,6 +5,11 @@ use autarky_core::fleet::{
 };
 #[cfg(feature = "mcu")]
 use autarky_core::fleet::SerialPortPath;
+use autarky_core::desktop::{
+    DesktopAction, DesktopActionResult, DesktopTarget, DisplayDescriptor, FocusedElementInfo,
+    GlobalCgRect, ObservationMeta, OverlayCommand, PermissionPosture, SessionBootId,
+    VisibleWindowInfo, WindowSystem,
+};
 use autarky_core::secrecy::RedactedFrame;
 use autarky_core::tasks::TaskId;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -38,6 +43,7 @@ use crate::secrets::EncryptedEphemeralLease;
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 pub const MAX_SCREEN_FRAME_WIRE_BYTES: usize = 1_048_576;
 const MAX_SCREEN_FRAME_BASE64_LEN: usize = MAX_SCREEN_FRAME_WIRE_BYTES.div_ceil(3) * 4;
+const MAX_DESKTOP_FRAME_BASE64_LEN: usize = RedactedFrame::MAX_BYTES.div_ceil(3) * 4;
 const PEER_COMMAND_QUEUE_CAPACITY: usize = 64;
 const CLIENT_TX_QUEUE_CAPACITY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -324,7 +330,7 @@ impl PairTokenLedger {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MeshEvent {
     PeerPaired {
         spoke_id: SpokeId,
@@ -348,9 +354,17 @@ pub enum MeshEvent {
         epoch: u64,
         source: HaltSource,
     },
+    PeerCapabilitiesUpdated {
+        spoke_id: SpokeId,
+        capabilities: MeshCapabilities,
+    },
+    PeerUserTakeover {
+        spoke_id: SpokeId,
+        at_ms: u64,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RemoteTaskRequest {
     ExecuteIntent {
         intent: FleetIntent,
@@ -362,6 +376,24 @@ pub enum RemoteTaskRequest {
         port: SerialPortPath,
         command: crate::mcu::McuCommand,
     },
+    ProbeCapabilities,
+    ObserveDisplay {
+        target: DesktopTarget,
+        crop: Option<GlobalCgRect>,
+        max_width: u32,
+        max_height: u32,
+    },
+    InspectFocus {
+        target: DesktopTarget,
+    },
+    ExecuteDesktopAction {
+        target: DesktopTarget,
+        action: DesktopAction,
+    },
+    UpdateOverlay {
+        target: DesktopTarget,
+        command: OverlayCommand,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,7 +402,7 @@ pub enum RemoteTaskProgress {
     Status(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RemoteTaskOutcome {
     Summary {
         text: String,
@@ -391,6 +423,22 @@ pub enum RemoteTaskOutcome {
         matched_rule: String,
         captured_at_ms: u64,
     },
+    CapabilitiesProbed {
+        capabilities: MeshCapabilities,
+    },
+    DesktopObserved {
+        meta: Box<ObservationMeta>,
+        jpeg_base64: String,
+        visible_windows: Vec<VisibleWindowInfo>,
+        focused_private_browsing: bool,
+    },
+    FocusInspected {
+        focused: FocusedElementInfo,
+    },
+    DesktopActionCompleted {
+        result: DesktopActionResult,
+    },
+    OverlayUpdated,
     Unsupported {
         reason: String,
     },
@@ -401,7 +449,7 @@ pub enum RemoteTaskOutcome {
     Halted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MeshClientFrame {
     Pong {
         seq: u64,
@@ -437,10 +485,43 @@ pub enum MeshClientFrame {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshCapabilities {
     pub tier: DeviceTier,
     pub profile: String,
+    #[serde(default)]
+    pub window_system: Option<WindowSystem>,
+    #[serde(default)]
+    pub session_boot_id: Option<SessionBootId>,
+    #[serde(default)]
+    pub displays: Vec<DisplayDescriptor>,
+    #[serde(default)]
+    pub can_capture_screen: bool,
+    #[serde(default)]
+    pub can_inject_input: bool,
+    #[serde(default)]
+    pub can_render_overlay: bool,
+    #[serde(default)]
+    pub keyboard_layout: Option<String>,
+    #[serde(default)]
+    pub permissions: PermissionPosture,
+}
+
+impl MeshCapabilities {
+    pub fn basic(tier: DeviceTier, profile: String) -> Self {
+        Self {
+            tier,
+            profile,
+            window_system: None,
+            session_boot_id: None,
+            displays: Vec::new(),
+            can_capture_screen: false,
+            can_inject_input: false,
+            can_render_overlay: false,
+            keyboard_layout: None,
+            permissions: PermissionPosture::default(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -455,6 +536,24 @@ enum WireTaskRequest {
     McuCommand {
         port: SerialPortPath,
         command: crate::mcu::McuCommand,
+    },
+    ProbeCapabilities,
+    ObserveDisplay {
+        target: DesktopTarget,
+        crop: Option<GlobalCgRect>,
+        max_width: u32,
+        max_height: u32,
+    },
+    InspectFocus {
+        target: DesktopTarget,
+    },
+    ExecuteDesktopAction {
+        target: DesktopTarget,
+        action: DesktopAction,
+    },
+    UpdateOverlay {
+        target: DesktopTarget,
+        command: OverlayCommand,
     },
 }
 
@@ -487,6 +586,22 @@ enum WireTaskOutcome {
         matched_rule: String,
         captured_at_ms: u64,
     },
+    CapabilitiesProbed {
+        capabilities: MeshCapabilities,
+    },
+    DesktopObserved {
+        meta: Box<ObservationMeta>,
+        jpeg_base64: String,
+        visible_windows: Vec<VisibleWindowInfo>,
+        focused_private_browsing: bool,
+    },
+    FocusInspected {
+        focused: FocusedElementInfo,
+    },
+    DesktopActionCompleted {
+        result: DesktopActionResult,
+    },
+    OverlayUpdated,
     Unsupported {
         reason: String,
     },
@@ -510,6 +625,25 @@ impl From<RemoteTaskRequest> for WireTaskRequest {
             RemoteTaskRequest::CaptureScreenForTriage => Self::CaptureScreenForTriage,
             #[cfg(feature = "mcu")]
             RemoteTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
+            RemoteTaskRequest::ProbeCapabilities => Self::ProbeCapabilities,
+            RemoteTaskRequest::ObserveDisplay {
+                target,
+                crop,
+                max_width,
+                max_height,
+            } => Self::ObserveDisplay {
+                target,
+                crop,
+                max_width,
+                max_height,
+            },
+            RemoteTaskRequest::InspectFocus { target } => Self::InspectFocus { target },
+            RemoteTaskRequest::ExecuteDesktopAction { target, action } => {
+                Self::ExecuteDesktopAction { target, action }
+            }
+            RemoteTaskRequest::UpdateOverlay { target, command } => {
+                Self::UpdateOverlay { target, command }
+            }
         }
     }
 }
@@ -527,6 +661,25 @@ impl From<WireTaskRequest> for RemoteTaskRequest {
             WireTaskRequest::CaptureScreenForTriage => Self::CaptureScreenForTriage,
             #[cfg(feature = "mcu")]
             WireTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
+            WireTaskRequest::ProbeCapabilities => Self::ProbeCapabilities,
+            WireTaskRequest::ObserveDisplay {
+                target,
+                crop,
+                max_width,
+                max_height,
+            } => Self::ObserveDisplay {
+                target,
+                crop,
+                max_width,
+                max_height,
+            },
+            WireTaskRequest::InspectFocus { target } => Self::InspectFocus { target },
+            WireTaskRequest::ExecuteDesktopAction { target, action } => {
+                Self::ExecuteDesktopAction { target, action }
+            }
+            WireTaskRequest::UpdateOverlay { target, command } => {
+                Self::UpdateOverlay { target, command }
+            }
         }
     }
 }
@@ -617,6 +770,35 @@ fn encode_wire_task_outcome(outcome: RemoteTaskOutcome) -> Result<WireTaskOutcom
             matched_rule,
             captured_at_ms,
         }),
+        RemoteTaskOutcome::CapabilitiesProbed { capabilities } => {
+            Ok(WireTaskOutcome::CapabilitiesProbed { capabilities })
+        }
+        RemoteTaskOutcome::DesktopObserved {
+            meta,
+            jpeg_base64,
+            visible_windows,
+            focused_private_browsing,
+        } => {
+            if jpeg_base64.len() > MAX_DESKTOP_FRAME_BASE64_LEN {
+                return Err(MeshError::FrameTooLarge {
+                    size: (jpeg_base64.len() / 4).saturating_mul(3),
+                    max: RedactedFrame::MAX_BYTES,
+                });
+            }
+            Ok(WireTaskOutcome::DesktopObserved {
+                meta,
+                jpeg_base64,
+                visible_windows,
+                focused_private_browsing,
+            })
+        }
+        RemoteTaskOutcome::FocusInspected { focused } => {
+            Ok(WireTaskOutcome::FocusInspected { focused })
+        }
+        RemoteTaskOutcome::DesktopActionCompleted { result } => {
+            Ok(WireTaskOutcome::DesktopActionCompleted { result })
+        }
+        RemoteTaskOutcome::OverlayUpdated => Ok(WireTaskOutcome::OverlayUpdated),
         RemoteTaskOutcome::Unsupported { reason } => Ok(WireTaskOutcome::Unsupported { reason }),
         RemoteTaskOutcome::Failed { error } => Ok(WireTaskOutcome::Failed { error }),
         RemoteTaskOutcome::Cancelled => Ok(WireTaskOutcome::Cancelled),
@@ -671,6 +853,35 @@ fn decode_wire_task_outcome(wire: WireTaskOutcome) -> Result<RemoteTaskOutcome, 
             matched_rule,
             captured_at_ms,
         }),
+        WireTaskOutcome::CapabilitiesProbed { capabilities } => {
+            Ok(RemoteTaskOutcome::CapabilitiesProbed { capabilities })
+        }
+        WireTaskOutcome::DesktopObserved {
+            meta,
+            jpeg_base64,
+            visible_windows,
+            focused_private_browsing,
+        } => {
+            if jpeg_base64.len() > MAX_DESKTOP_FRAME_BASE64_LEN {
+                return Err(MeshError::FrameTooLarge {
+                    size: (jpeg_base64.len() / 4).saturating_mul(3),
+                    max: RedactedFrame::MAX_BYTES,
+                });
+            }
+            Ok(RemoteTaskOutcome::DesktopObserved {
+                meta,
+                jpeg_base64,
+                visible_windows,
+                focused_private_browsing,
+            })
+        }
+        WireTaskOutcome::FocusInspected { focused } => {
+            Ok(RemoteTaskOutcome::FocusInspected { focused })
+        }
+        WireTaskOutcome::DesktopActionCompleted { result } => {
+            Ok(RemoteTaskOutcome::DesktopActionCompleted { result })
+        }
+        WireTaskOutcome::OverlayUpdated => Ok(RemoteTaskOutcome::OverlayUpdated),
         WireTaskOutcome::Unsupported { reason } => Ok(RemoteTaskOutcome::Unsupported { reason }),
         WireTaskOutcome::Failed { error } => Ok(RemoteTaskOutcome::Failed { error }),
         WireTaskOutcome::Cancelled => Ok(RemoteTaskOutcome::Cancelled),
@@ -720,6 +931,12 @@ enum WireRpcRequest {
         epoch: u64,
     },
     GetCapabilities,
+    CapabilitiesUpdated {
+        capabilities: MeshCapabilities,
+    },
+    UserTakeoverDetected {
+        at_ms: u64,
+    },
     #[cfg(feature = "secrets")]
     DeliverMcuLease {
         lease: EncryptedEphemeralLease,
@@ -730,7 +947,7 @@ enum WireRpcRequest {
     },
     TaskResult {
         task_id: TaskId,
-        outcome: WireTaskOutcome,
+        outcome: Box<WireTaskOutcome>,
     },
 }
 
@@ -1507,11 +1724,25 @@ async fn handle_server_connection(
                         WireRpcResponse::HaltAck { state }
                     }
                     WireRpcRequest::GetCapabilities => WireRpcResponse::Capabilities {
-                        capabilities: MeshCapabilities {
-                            tier: *tier,
-                            profile: crate::enabled_profile().to_string(),
-                        },
+                        capabilities: MeshCapabilities::basic(
+                            *tier,
+                            crate::enabled_profile().to_string(),
+                        ),
                     },
+                    WireRpcRequest::CapabilitiesUpdated { capabilities } => {
+                        let _ = events_tx.send(MeshEvent::PeerCapabilitiesUpdated {
+                            spoke_id: authenticated_spoke_id.clone(),
+                            capabilities,
+                        });
+                        continue;
+                    }
+                    WireRpcRequest::UserTakeoverDetected { at_ms } => {
+                        let _ = events_tx.send(MeshEvent::PeerUserTakeover {
+                            spoke_id: authenticated_spoke_id.clone(),
+                            at_ms,
+                        });
+                        continue;
+                    }
                     #[cfg(feature = "secrets")]
                     WireRpcRequest::DeliverMcuLease { lease } => {
                         let now = unix_time_ms();
@@ -1528,7 +1759,7 @@ async fn handle_server_connection(
                     }
                     WireRpcRequest::TaskResult { task_id, outcome } => {
                         if let Some(slot) = pending_tasks.slots.remove(&task_id) {
-                            let decoded = decode_wire_task_outcome(outcome);
+                            let decoded = decode_wire_task_outcome(*outcome);
                             let _ = slot.reply_tx.send(decoded);
                         }
                         continue;
@@ -1598,6 +1829,19 @@ impl MeshClientTx {
             .await
     }
 
+    pub async fn send_capabilities_updated(
+        &self,
+        capabilities: MeshCapabilities,
+    ) -> Result<(), MeshError> {
+        self.send_request(WireRpcRequest::CapabilitiesUpdated { capabilities })
+            .await
+    }
+
+    pub async fn send_user_takeover(&self, at_ms: u64) -> Result<(), MeshError> {
+        self.send_request(WireRpcRequest::UserTakeoverDetected { at_ms })
+            .await
+    }
+
     pub async fn send_task_progress(
         &self,
         task_id: TaskId,
@@ -1618,7 +1862,7 @@ impl MeshClientTx {
         let encoded = encode_wire_task_outcome(outcome)?;
         self.send_request(WireRpcRequest::TaskResult {
             task_id,
-            outcome: encoded,
+            outcome: Box::new(encoded),
         })
         .await
     }
@@ -1907,7 +2151,7 @@ impl MeshClient {
             &mut self.ws,
             &WireRpcRequest::TaskResult {
                 task_id,
-                outcome: encoded,
+                outcome: Box::new(encoded),
             },
         )
         .await

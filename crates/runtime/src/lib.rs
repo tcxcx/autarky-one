@@ -34,5 +34,8 @@ pub mod decisions;
 #[cfg(feature = "screen-capture")]
 pub mod screen;
 
+#[cfg(feature = "desktop-control")]
+pub mod desktop;
+
 #[cfg(feature = "voice")]
 pub mod voice;

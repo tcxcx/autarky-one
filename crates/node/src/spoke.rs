@@ -542,6 +542,13 @@ async fn execute_spoke_task(
                 },
             }
         }
+        RemoteTaskRequest::ProbeCapabilities
+        | RemoteTaskRequest::ObserveDisplay { .. }
+        | RemoteTaskRequest::InspectFocus { .. }
+        | RemoteTaskRequest::ExecuteDesktopAction { .. }
+        | RemoteTaskRequest::UpdateOverlay { .. } => RemoteTaskOutcome::Unsupported {
+            reason: "desktop control RPC handled in P4-5".to_string(),
+        },
     }
 }
 

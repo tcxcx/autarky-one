@@ -7,11 +7,22 @@ license.workspace = true
 [features]
 default = ["brain-full"]
 brain-full = ["spoke", "decisions", "voice"]
-spoke = ["edge", "orca", "screen-capture"]
+spoke = ["edge", "orca", "screen-capture", "desktop-control"]
 edge = ["secrets", "mesh", "mcu"]
 screen-capture = [
     "dep:rand_core",
     "dep:tokio",
+]
+desktop-overlay = [
+    "dep:tokio",
+]
+desktop-control = [
+    "screen-capture",
+    "desktop-overlay",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:zeroize",
+    "dep:rand_core",
 ]
 secrets = [
     "dep:chacha20poly1305",
@@ -120,3 +131,7 @@ required-features = ["voice"]
 [[test]]
 name = "screen_and_mcu"
 required-features = ["decisions", "mcu", "secrets"]
+
+[[test]]
+name = "desktop_runtime"
+required-features = ["desktop-control", "mesh", "test-support"]

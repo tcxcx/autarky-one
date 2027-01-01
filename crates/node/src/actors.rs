@@ -3150,6 +3150,8 @@ impl BrainRuntime {
                                     .send(UiEvent::ScreenWatcherUpdated { status });
                             }
                         }
+                        Ok(MeshEvent::PeerCapabilitiesUpdated { .. })
+                        | Ok(MeshEvent::PeerUserTakeover { .. }) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
                     }

@@ -923,6 +923,17 @@ async fn execute_remote_task(
             Some(deps.redactor.scrub(&err.to_string())),
             None,
         ),
+        Ok(
+            RemoteTaskOutcome::CapabilitiesProbed { .. }
+            | RemoteTaskOutcome::DesktopObserved { .. }
+            | RemoteTaskOutcome::FocusInspected { .. }
+            | RemoteTaskOutcome::DesktopActionCompleted { .. }
+            | RemoteTaskOutcome::OverlayUpdated,
+        ) => (
+            NodeTaskStatus::Failed,
+            Some(deps.redactor.scrub("desktop rpc handled by desktop executor")),
+            None,
+        ),
     }
 }
 
