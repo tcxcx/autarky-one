@@ -1,6 +1,6 @@
 use crate::workers::{
-    default_remote_task_timeout, FleetDispatcher, NodeWorkerPool, VlmRuntimeConfig,
-    WorkerExecutionDeps,
+    default_remote_task_timeout, CachedVlmClient, FleetDispatcher, NodeWorkerPool,
+    VlmRuntimeConfig, WorkerExecutionDeps,
 };
 use anyhow::{Context, Result};
 use autarky_core::{
@@ -2355,7 +2355,7 @@ struct ScreenWatcherInit {
     clef_endpoint: Option<String>,
     clef_auth: EndpointAuth,
     secret_vault: Arc<Mutex<Option<Arc<SecretVault>>>>,
-    vlm_client_slot: Arc<AsyncMutex<Option<Arc<dyn VisionToolModel>>>>,
+    vlm_client_slot: Arc<AsyncMutex<Option<CachedVlmClient>>>,
     vlm_residency_mode: VlmResidencyMode,
     poll_interval: Duration,
     kill_switch: KillSwitchLatch,
@@ -2457,10 +2457,32 @@ impl ScreenWatcherActor {
             }
         }
 
-        if self.init.triage_backend.is_none() && self.init.clef_endpoint.is_none() {
+        let local_clef_paths = if self.init.triage_backend.is_none()
+            && self.init.clef_endpoint.is_none()
+        {
+            let (model_path, mmproj_path) = match (
+                self.init.clef_model_path.clone(),
+                self.init.clef_mmproj_path.clone(),
+            ) {
+                (Some(model), Some(mmproj)) => (model, mmproj),
+                _ => resolve_clef_model_paths().ok_or_else(|| {
+                    "Clef-Flash model files not found; pass --clef-model and --clef-mmproj"
+                        .to_string()
+                })?,
+            };
+            if !model_path.is_file() || !mmproj_path.is_file() {
+                return Err(format!(
+                    "Clef-Flash model files not found: {}, {}",
+                    model_path.display(),
+                    mmproj_path.display()
+                ));
+            }
             let res = crate::workers::probe_host_vlm_resources(true);
             let _ = self.maybe_evict_vlm_for_resources(res).await?;
-        }
+            Some((model_path, mmproj_path))
+        } else {
+            None
+        };
 
         let mut slot = tokio::select! {
             guard = self.triage_backend_slot.lock() => guard,
@@ -2490,16 +2512,10 @@ impl ScreenWatcherActor {
                 .map_err(|err| err.to_string())?;
                 Arc::new(client)
             } else {
-                let (model_path, mmproj_path) = match (
-                    self.init.clef_model_path.clone(),
-                    self.init.clef_mmproj_path.clone(),
-                ) {
-                    (Some(model), Some(mmproj)) => (model, mmproj),
-                    _ => resolve_clef_model_paths().ok_or_else(|| {
-                        "Clef-Flash model files not found; pass --clef-model and --clef-mmproj"
-                            .to_string()
-                    })?,
-                };
+                let (model_path, mmproj_path) = local_clef_paths.ok_or_else(|| {
+                    "Clef-Flash model files not found; pass --clef-model and --clef-mmproj"
+                        .to_string()
+                })?;
                 let client = tokio::select! {
                     res = ClefSystemOneClient::start_with_llama(
                         &model_path,
@@ -2847,7 +2863,10 @@ impl ScreenWatcherActor {
         res: VlmHostResources,
     ) -> Result<bool, String> {
         let mut vlm_slot = self.init.vlm_client_slot.lock().await;
-        if vlm_slot.is_none() {
+        let Some(cached) = vlm_slot.as_ref() else {
+            return Ok(false);
+        };
+        if !cached.uses_local_vram {
             return Ok(false);
         }
         match VlmPlacementPolicy::evaluate(self.init.vlm_residency_mode, res) {
@@ -3308,7 +3327,16 @@ impl BrainRuntime {
             .state_dir
             .as_ref()
             .map(|dir| Arc::new(TaskCheckpointStore::new(dir.clone())));
-        let vlm_client_slot = Arc::new(AsyncMutex::new(config.vlm_model));
+        let vlm_uses_local_vram = config
+            .vlm_config
+            .as_ref()
+            .is_none_or(|c| c.endpoint.is_none());
+        let vlm_client_slot = Arc::new(AsyncMutex::new(config.vlm_model.map(|client| {
+            CachedVlmClient {
+                client,
+                uses_local_vram: vlm_uses_local_vram,
+            }
+        })));
         let vlm_residency_mode = config
             .vlm_config
             .as_ref()
