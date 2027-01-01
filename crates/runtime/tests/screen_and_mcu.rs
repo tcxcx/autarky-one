@@ -11,9 +11,9 @@ use autarky_runtime::decisions::{
 };
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuError, McuTelemetry, MAX_MCU_FRAME_BYTES};
 use autarky_runtime::screen::{
-    is_private_window_title, parse_jpeg_dimensions, CapturedFrame, FrameCapturer,
-    PrivacyGatedScreenPipeline, ScreenCaptureError, ScreenFuture, WindowCaptureMetadata,
-    WindowInspector,
+    capture_redacted_local_frame, is_private_window_title, parse_jpeg_dimensions, CapturedFrame,
+    FrameCapturer, LocalScreenCaptureOutcome, PrivacyGatedScreenPipeline, ScreenCaptureError,
+    ScreenFuture, TriageOutcome, TriageTrigger, WindowCaptureMetadata, WindowInspector,
 };
 use autarky_runtime::secrets::{
     LeaseTarget, LeaseTtl, ResolveFuture, SecretResolverBackend, SecretVault, SecretsError,
@@ -889,9 +889,9 @@ async fn live_clef_flash_metal_triage_and_clean_drop() {
     let frame = match redactor.redact_window_capture(
         "Ghostty",
         "cargo test",
-        640,
-        360,
-        synthetic_jpeg(640, 360),
+        960,
+        540,
+        synthetic_jpeg(960, 540),
         1_750_000_000_000,
     ) {
         CaptureRedactionOutcome::Allowed(frame) => frame,
@@ -922,4 +922,197 @@ async fn live_clef_flash_metal_triage_and_clean_drop() {
         .map(|s| s.success())
         .unwrap_or(false);
     assert!(!still_alive, "Clef llama-server pid {pid} survived drop");
+}
+
+struct SwappableCapturer {
+    frame: Mutex<CapturedFrame>,
+    calls: AtomicUsize,
+}
+
+impl FrameCapturer for SwappableCapturer {
+    fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let frame = self.frame.lock().expect("frame lock").clone();
+        Box::pin(async move { Ok(frame) })
+    }
+}
+
+#[tokio::test]
+async fn screen_pipeline_background_tick_skips_unchanged_hash_and_attaches_spoke_id() {
+    let (base_url, captured, server) =
+        spawn_mock_systemone(sample_triage_response(), Duration::ZERO, None).await;
+    let kill_switch = KillSwitchLatch::new();
+    let client = Arc::new(
+        ClefSystemOneClient::with_endpoint(
+            &base_url,
+            None,
+            Duration::from_secs(5),
+            kill_switch.clone(),
+        )
+        .expect("client"),
+    );
+    let redactor = Arc::new(SecretRedactor::with_default_blocklist());
+    let capturer = Arc::new(SwappableCapturer {
+        frame: Mutex::new(CapturedFrame {
+            jpeg_bytes: synthetic_jpeg(960, 540),
+            width: 960,
+            height: 540,
+        }),
+        calls: AtomicUsize::new(0),
+    });
+    let spoke_id = SpokeId::parse("node2-mac").expect("spoke id");
+
+    let pipeline = PrivacyGatedScreenPipeline::new(
+        Arc::new(StubInspector {
+            meta: WindowCaptureMetadata {
+                app_name: "Ghostty".to_string(),
+                bundle_id: Some("com.mitchellh.ghostty".to_string()),
+                window_title: "cargo test".to_string(),
+                private_browsing: false,
+            },
+        }),
+        capturer.clone(),
+        client,
+        BlockedAppSet::security_defaults(),
+        kill_switch,
+        redactor,
+    );
+
+    let first = pipeline
+        .capture_and_triage_with_trigger("node2", TriageTrigger::BackgroundTick, Some(&spoke_id))
+        .await
+        .expect("first background tick evaluates");
+    match first {
+        TriageOutcome::Evaluated(ref view) => assert_eq!(view.spoke_id.as_ref(), Some(&spoke_id)),
+        other => panic!("expected Evaluated, got {other:?}"),
+    }
+    assert_eq!(captured.lock().expect("cap lock").len(), 1);
+
+    let skipped = pipeline
+        .capture_and_triage_with_trigger("node2", TriageTrigger::BackgroundTick, Some(&spoke_id))
+        .await
+        .expect("second identical background tick skips");
+    match skipped {
+        TriageOutcome::UnchangedSkipped { ref cached } => {
+            assert_eq!(cached.spoke_id.as_ref(), Some(&spoke_id));
+        }
+        other => panic!("expected UnchangedSkipped, got {other:?}"),
+    }
+    assert_eq!(captured.lock().expect("cap lock").len(), 1);
+
+    let explicit = pipeline
+        .capture_and_triage_with_trigger(
+            "node2",
+            TriageTrigger::ExplicitUserRequest,
+            Some(&spoke_id),
+        )
+        .await
+        .expect("explicit request always evaluates");
+    assert!(matches!(explicit, TriageOutcome::Evaluated(_)));
+    assert_eq!(captured.lock().expect("cap lock").len(), 2);
+
+    let mut changed_bytes = synthetic_jpeg(960, 540);
+    changed_bytes.push(0x42);
+    *capturer.frame.lock().expect("frame lock") = CapturedFrame {
+        jpeg_bytes: changed_bytes,
+        width: 960,
+        height: 540,
+    };
+    let changed = pipeline
+        .capture_and_triage_with_trigger("node2", TriageTrigger::BackgroundTick, Some(&spoke_id))
+        .await
+        .expect("changed bytes re-evaluate");
+    assert!(matches!(changed, TriageOutcome::Evaluated(_)));
+    assert_eq!(captured.lock().expect("cap lock").len(), 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn capture_redacted_local_frame_accepts_960x540_and_rejects_961x540() {
+    let inspector = StubInspector {
+        meta: WindowCaptureMetadata {
+            app_name: "Ghostty".to_string(),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+            window_title: "editor".to_string(),
+            private_browsing: false,
+        },
+    };
+    let blocked = BlockedAppSet::security_defaults();
+    let ks = KillSwitchLatch::new();
+    let redactor = SecretRedactor::with_default_blocklist();
+
+    let ok_capturer = CountingCapturer {
+        calls: Arc::new(AtomicUsize::new(0)),
+        frame: CapturedFrame {
+            jpeg_bytes: synthetic_jpeg(960, 540),
+            width: 960,
+            height: 540,
+        },
+    };
+    let ok = capture_redacted_local_frame(&inspector, &ok_capturer, &blocked, &ks, &redactor)
+        .await
+        .expect("960x540 must succeed");
+    assert!(matches!(ok, LocalScreenCaptureOutcome::Allowed { .. }));
+
+    let wide_capturer = CountingCapturer {
+        calls: Arc::new(AtomicUsize::new(0)),
+        frame: CapturedFrame {
+            jpeg_bytes: synthetic_jpeg(961, 540),
+            width: 961,
+            height: 540,
+        },
+    };
+    let err = capture_redacted_local_frame(&inspector, &wide_capturer, &blocked, &ks, &redactor)
+        .await
+        .expect_err("961x540 must fail closed");
+    assert!(matches!(
+        err,
+        ScreenCaptureError::OversizedFrame {
+            width: 961,
+            height: 540,
+            max_width: 960,
+            max_height: 540,
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcu_concurrent_calls_on_same_pty_serialize_cleanly() {
+    use std::io::{Read, Write};
+
+    let (mut master, _slave_keepalive, port) = open_pty_pair();
+    let peer = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 512];
+        let mut pending = Vec::new();
+        let mut served = 0usize;
+        while served < 2 {
+            let n = master.read(&mut buf).expect("pty master read");
+            assert!(n > 0, "unexpected EOF after {served} commands");
+            pending.extend_from_slice(&buf[..n]);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=pos).collect();
+                let cmd: Value = serde_json::from_slice(&line).expect("uncorrupted json command");
+                assert_eq!(cmd["cmd"], "ping");
+                std::thread::sleep(Duration::from_millis(25));
+                master
+                    .write_all(b"{\"event\":\"pong\"}\n")
+                    .expect("write pong");
+                master.flush().expect("flush pong");
+                served += 1;
+            }
+        }
+        master
+    });
+
+    let port_a = port.clone();
+    let port_b = port;
+    let (res_a, res_b) = tokio::join!(
+        McuBridge::send_command_to_port(&port_a, &McuCommand::Ping, Duration::from_secs(2)),
+        McuBridge::send_command_to_port(&port_b, &McuCommand::Ping, Duration::from_secs(2)),
+    );
+    assert_eq!(res_a.expect("first concurrent ping"), McuTelemetry::Pong);
+    assert_eq!(res_b.expect("second concurrent ping"), McuTelemetry::Pong);
+    let _master = peer.await.expect("pty peer join");
 }

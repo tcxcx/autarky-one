@@ -1,24 +1,30 @@
+use autarky_core::decisions::FleetIntent;
 use autarky_core::fleet::{
-    resolve_route, DeviceTier, HaltSource, KillSwitchLatch, KillSwitchState, MeshBindAddr,
-    MeshIpAddr, PairInviteUri, PairTokenId, ResolvedRoute, RoutePolicy, RouteProbeState, SpokeId,
+    resolve_route, DeviceTier, FleetId, HaltSource, KillSwitchLatch, KillSwitchState, MeshBindAddr,
+    MeshIpAddr, PairInviteUri, PairTokenId, ResolvedRoute, RoutePolicy, RouteProbeState,
+    SerialPortPath, SpokeId,
 };
+use autarky_core::secrecy::RedactedFrame;
+use autarky_core::tasks::TaskId;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 #[cfg(any(test, feature = "test-support"))]
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -29,6 +35,10 @@ use zeroize::Zeroizing;
 use crate::secrets::EncryptedEphemeralLease;
 
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
+pub const MAX_SCREEN_FRAME_WIRE_BYTES: usize = 1_048_576;
+const MAX_SCREEN_FRAME_BASE64_LEN: usize = MAX_SCREEN_FRAME_WIRE_BYTES.div_ceil(3) * 4;
+const PEER_COMMAND_QUEUE_CAPACITY: usize = 64;
+const CLIENT_TX_QUEUE_CAPACITY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +63,12 @@ pub enum MeshError {
     Protocol(&'static str),
     #[error("remote rpc error: {0}")]
     RemoteError(String),
+    #[error("peer {} is not connected", .0.as_str())]
+    PeerDisconnected(SpokeId),
+    #[error("task {0:?} timed out after {1:?}")]
+    TaskTimeout(TaskId, Duration),
+    #[error("screen frame payload {size} bytes exceeds maximum {max} bytes")]
+    FrameTooLarge { size: usize, max: usize },
     #[error("handshake timed out")]
     HandshakeTimeout,
 }
@@ -229,6 +245,18 @@ impl PairTokenLedger {
         ttl: Duration,
         now_ms: u64,
     ) -> PairInviteUri {
+        self.mint_for_fleet(brain_addr, brain_pubkey, tier, ttl, now_ms, None)
+    }
+
+    pub fn mint_for_fleet(
+        &self,
+        brain_addr: MeshBindAddr,
+        brain_pubkey: [u8; 32],
+        tier: DeviceTier,
+        ttl: Duration,
+        now_ms: u64,
+        fleet: Option<FleetId>,
+    ) -> PairInviteUri {
         let mut raw = [0u8; 24];
         OsRng.fill_bytes(&mut raw);
         let token_str = format!("pk_{}", URL_SAFE_NO_PAD.encode(raw));
@@ -252,7 +280,7 @@ impl PairTokenLedger {
             expires_at_ms,
             tier,
             brain_pubkey,
-            fleet: None,
+            fleet,
         }
     }
 
@@ -321,6 +349,59 @@ pub enum MeshEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteTaskRequest {
+    ExecuteIntent {
+        intent: FleetIntent,
+        instruction: String,
+    },
+    CaptureScreenForTriage {
+        state_prefix: String,
+    },
+    #[cfg(feature = "mcu")]
+    McuCommand {
+        port: SerialPortPath,
+        command: crate::mcu::McuCommand,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteTaskProgress {
+    Started,
+    Status(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteTaskOutcome {
+    Summary {
+        text: String,
+        latency_ms: u32,
+    },
+    ScreenCaptured {
+        app_name: String,
+        bundle_id: Option<String>,
+        window_title: String,
+        width: u32,
+        height: u32,
+        jpeg_bytes: Vec<u8>,
+        frame_sha256: [u8; 32],
+        captured_at_ms: u64,
+    },
+    ScreenBlocked {
+        app_name: String,
+        matched_rule: String,
+        captured_at_ms: u64,
+    },
+    Unsupported {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
+    Cancelled,
+    Halted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshClientFrame {
     Pong {
@@ -336,6 +417,14 @@ pub enum MeshClientFrame {
     HaltImmediate {
         source: HaltSource,
         epoch: u64,
+    },
+    TaskDispatch {
+        task_id: TaskId,
+        request: RemoteTaskRequest,
+    },
+    TaskCancel {
+        task_id: TaskId,
+        reason: String,
     },
     Capabilities {
         capabilities: MeshCapabilities,
@@ -353,6 +442,247 @@ pub enum MeshClientFrame {
 pub struct MeshCapabilities {
     pub tier: DeviceTier,
     pub profile: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireTaskRequest {
+    ExecuteIntent {
+        intent: FleetIntent,
+        instruction: String,
+    },
+    CaptureScreenForTriage {
+        state_prefix: String,
+    },
+    #[cfg(feature = "mcu")]
+    McuCommand {
+        port: SerialPortPath,
+        command: crate::mcu::McuCommand,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireTaskProgress {
+    Started,
+    Status { message: String },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireTaskOutcome {
+    Summary {
+        text: String,
+        latency_ms: u32,
+    },
+    ScreenCaptured {
+        app_name: String,
+        bundle_id: Option<String>,
+        window_title: String,
+        width: u32,
+        height: u32,
+        jpeg_b64: String,
+        frame_sha256_hex: String,
+        captured_at_ms: u64,
+    },
+    ScreenBlocked {
+        app_name: String,
+        matched_rule: String,
+        captured_at_ms: u64,
+    },
+    Unsupported {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
+    Cancelled,
+    Halted,
+}
+
+impl From<RemoteTaskRequest> for WireTaskRequest {
+    fn from(value: RemoteTaskRequest) -> Self {
+        match value {
+            RemoteTaskRequest::ExecuteIntent {
+                intent,
+                instruction,
+            } => Self::ExecuteIntent {
+                intent,
+                instruction,
+            },
+            RemoteTaskRequest::CaptureScreenForTriage { state_prefix } => {
+                Self::CaptureScreenForTriage { state_prefix }
+            }
+            #[cfg(feature = "mcu")]
+            RemoteTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
+        }
+    }
+}
+
+impl From<WireTaskRequest> for RemoteTaskRequest {
+    fn from(value: WireTaskRequest) -> Self {
+        match value {
+            WireTaskRequest::ExecuteIntent {
+                intent,
+                instruction,
+            } => Self::ExecuteIntent {
+                intent,
+                instruction,
+            },
+            WireTaskRequest::CaptureScreenForTriage { state_prefix } => {
+                Self::CaptureScreenForTriage { state_prefix }
+            }
+            #[cfg(feature = "mcu")]
+            WireTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
+        }
+    }
+}
+
+impl From<RemoteTaskProgress> for WireTaskProgress {
+    fn from(value: RemoteTaskProgress) -> Self {
+        match value {
+            RemoteTaskProgress::Started => Self::Started,
+            RemoteTaskProgress::Status(message) => Self::Status { message },
+        }
+    }
+}
+
+impl From<WireTaskProgress> for RemoteTaskProgress {
+    fn from(value: WireTaskProgress) -> Self {
+        match value {
+            WireTaskProgress::Started => Self::Started,
+            WireTaskProgress::Status { message } => Self::Status(message),
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn validate_screen_frame(
+    width: u32,
+    height: u32,
+    jpeg_bytes: &[u8],
+    frame_sha256: &[u8; 32],
+) -> Result<(), MeshError> {
+    if jpeg_bytes.len() > MAX_SCREEN_FRAME_WIRE_BYTES {
+        return Err(MeshError::FrameTooLarge {
+            size: jpeg_bytes.len(),
+            max: MAX_SCREEN_FRAME_WIRE_BYTES,
+        });
+    }
+    if width == 0
+        || height == 0
+        || width > RedactedFrame::MAX_WIDTH
+        || height > RedactedFrame::MAX_HEIGHT
+    {
+        return Err(MeshError::Protocol("screen frame dimensions out of bounds"));
+    }
+    if &sha256_bytes(jpeg_bytes) != frame_sha256 {
+        return Err(MeshError::Protocol("screen frame sha256 mismatch"));
+    }
+    Ok(())
+}
+
+fn encode_wire_task_outcome(outcome: RemoteTaskOutcome) -> Result<WireTaskOutcome, MeshError> {
+    match outcome {
+        RemoteTaskOutcome::Summary { text, latency_ms } => {
+            Ok(WireTaskOutcome::Summary { text, latency_ms })
+        }
+        RemoteTaskOutcome::ScreenCaptured {
+            app_name,
+            bundle_id,
+            window_title,
+            width,
+            height,
+            jpeg_bytes,
+            frame_sha256,
+            captured_at_ms,
+        } => {
+            validate_screen_frame(width, height, &jpeg_bytes, &frame_sha256)?;
+            Ok(WireTaskOutcome::ScreenCaptured {
+                app_name,
+                bundle_id,
+                window_title,
+                width,
+                height,
+                jpeg_b64: STANDARD.encode(&jpeg_bytes),
+                frame_sha256_hex: encode_hex(&frame_sha256),
+                captured_at_ms,
+            })
+        }
+        RemoteTaskOutcome::ScreenBlocked {
+            app_name,
+            matched_rule,
+            captured_at_ms,
+        } => Ok(WireTaskOutcome::ScreenBlocked {
+            app_name,
+            matched_rule,
+            captured_at_ms,
+        }),
+        RemoteTaskOutcome::Unsupported { reason } => Ok(WireTaskOutcome::Unsupported { reason }),
+        RemoteTaskOutcome::Failed { error } => Ok(WireTaskOutcome::Failed { error }),
+        RemoteTaskOutcome::Cancelled => Ok(WireTaskOutcome::Cancelled),
+        RemoteTaskOutcome::Halted => Ok(WireTaskOutcome::Halted),
+    }
+}
+
+fn decode_wire_task_outcome(wire: WireTaskOutcome) -> Result<RemoteTaskOutcome, MeshError> {
+    match wire {
+        WireTaskOutcome::Summary { text, latency_ms } => {
+            Ok(RemoteTaskOutcome::Summary { text, latency_ms })
+        }
+        WireTaskOutcome::ScreenCaptured {
+            app_name,
+            bundle_id,
+            window_title,
+            width,
+            height,
+            jpeg_b64,
+            frame_sha256_hex,
+            captured_at_ms,
+        } => {
+            if jpeg_b64.len() > MAX_SCREEN_FRAME_BASE64_LEN {
+                return Err(MeshError::FrameTooLarge {
+                    size: (jpeg_b64.len() / 4).saturating_mul(3),
+                    max: MAX_SCREEN_FRAME_WIRE_BYTES,
+                });
+            }
+            let jpeg_bytes = STANDARD
+                .decode(&jpeg_b64)
+                .map_err(|_| MeshError::Protocol("invalid screen frame base64"))?;
+            let frame_sha256 = decode_hex_32(&frame_sha256_hex)
+                .map_err(|_| MeshError::Protocol("invalid screen frame sha256 hex"))?;
+            validate_screen_frame(width, height, &jpeg_bytes, &frame_sha256)?;
+            Ok(RemoteTaskOutcome::ScreenCaptured {
+                app_name,
+                bundle_id,
+                window_title,
+                width,
+                height,
+                jpeg_bytes,
+                frame_sha256,
+                captured_at_ms,
+            })
+        }
+        WireTaskOutcome::ScreenBlocked {
+            app_name,
+            matched_rule,
+            captured_at_ms,
+        } => Ok(RemoteTaskOutcome::ScreenBlocked {
+            app_name,
+            matched_rule,
+            captured_at_ms,
+        }),
+        WireTaskOutcome::Unsupported { reason } => Ok(RemoteTaskOutcome::Unsupported { reason }),
+        WireTaskOutcome::Failed { error } => Ok(RemoteTaskOutcome::Failed { error }),
+        WireTaskOutcome::Cancelled => Ok(RemoteTaskOutcome::Cancelled),
+        WireTaskOutcome::Halted => Ok(RemoteTaskOutcome::Halted),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -401,6 +731,14 @@ enum WireRpcRequest {
     DeliverMcuLease {
         lease: EncryptedEphemeralLease,
     },
+    TaskProgress {
+        task_id: TaskId,
+        progress: WireTaskProgress,
+    },
+    TaskResult {
+        task_id: TaskId,
+        outcome: WireTaskOutcome,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -420,6 +758,14 @@ enum WireRpcResponse {
         source: HaltSource,
         epoch: u64,
     },
+    TaskDispatch {
+        task_id: TaskId,
+        request: WireTaskRequest,
+    },
+    TaskCancel {
+        task_id: TaskId,
+        reason: String,
+    },
     Capabilities {
         capabilities: MeshCapabilities,
     },
@@ -432,10 +778,105 @@ enum WireRpcResponse {
     },
 }
 
+enum PeerCommand {
+    DispatchTask {
+        task_id: TaskId,
+        request: WireTaskRequest,
+        progress_tx: Option<mpsc::Sender<RemoteTaskProgress>>,
+        reply_tx: oneshot::Sender<Result<RemoteTaskOutcome, MeshError>>,
+    },
+    CancelTask {
+        task_id: TaskId,
+        reason: String,
+    },
+}
+
+struct PeerRouteEntry {
+    conn_id: u64,
+    tx: mpsc::Sender<PeerCommand>,
+}
+
+#[derive(Clone, Default)]
+struct PeerRouter {
+    next_conn_id: Arc<AtomicU64>,
+    routes: Arc<RwLock<HashMap<SpokeId, PeerRouteEntry>>>,
+}
+
+impl PeerRouter {
+    fn register(&self, spoke_id: SpokeId, tx: mpsc::Sender<PeerCommand>) -> u64 {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.routes.write() {
+            guard.insert(spoke_id, PeerRouteEntry { conn_id, tx });
+        }
+        conn_id
+    }
+
+    fn remove_if_current(&self, spoke_id: &SpokeId, conn_id: u64) {
+        if let Ok(mut guard) = self.routes.write() {
+            let matches = guard
+                .get(spoke_id)
+                .is_some_and(|entry| entry.conn_id == conn_id);
+            if matches {
+                guard.remove(spoke_id);
+            }
+        }
+    }
+
+    fn sender_for(&self, spoke_id: &SpokeId) -> Option<mpsc::Sender<PeerCommand>> {
+        self.routes
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(spoke_id).map(|entry| entry.tx.clone()))
+    }
+}
+
+struct PendingTaskSlot {
+    progress_tx: Option<mpsc::Sender<RemoteTaskProgress>>,
+    reply_tx: oneshot::Sender<Result<RemoteTaskOutcome, MeshError>>,
+}
+
+struct PendingTasksGuard {
+    spoke_id: SpokeId,
+    slots: HashMap<TaskId, PendingTaskSlot>,
+}
+
+impl Drop for PendingTasksGuard {
+    fn drop(&mut self) {
+        for (_, slot) in self.slots.drain() {
+            let _ = slot
+                .reply_tx
+                .send(Err(MeshError::PeerDisconnected(self.spoke_id.clone())));
+        }
+    }
+}
+
+struct CancelOnDrop {
+    tx: Option<mpsc::Sender<PeerCommand>>,
+    task_id: TaskId,
+}
+
+impl CancelOnDrop {
+    fn defuse(&mut self) {
+        self.tx = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(PeerCommand::CancelTask {
+                task_id: self.task_id,
+                reason: "caller dropped".to_string(),
+            });
+        }
+    }
+}
+
 pub struct MeshServerHandle {
     local_addr: SocketAddr,
     events_tx: broadcast::Sender<MeshEvent>,
     halt_tx: broadcast::Sender<(HaltSource, u64)>,
+    peer_router: PeerRouter,
     task: JoinHandle<()>,
 }
 
@@ -450,6 +891,68 @@ impl MeshServerHandle {
 
     pub fn broadcast_halt(&self, source: HaltSource, epoch: u64) -> usize {
         self.halt_tx.send((source, epoch)).unwrap_or(0)
+    }
+
+    pub fn is_peer_connected(&self, spoke_id: &SpokeId) -> bool {
+        self.peer_router.sender_for(spoke_id).is_some()
+    }
+
+    pub fn cancel_task(&self, spoke_id: &SpokeId, task_id: TaskId, reason: &str) -> bool {
+        let Some(tx) = self.peer_router.sender_for(spoke_id) else {
+            return false;
+        };
+        tx.try_send(PeerCommand::CancelTask {
+            task_id,
+            reason: reason.to_string(),
+        })
+        .is_ok()
+    }
+
+    pub async fn dispatch_task(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        request: RemoteTaskRequest,
+        progress_tx: Option<mpsc::Sender<RemoteTaskProgress>>,
+        task_timeout: Duration,
+    ) -> Result<RemoteTaskOutcome, MeshError> {
+        let tx = self
+            .peer_router
+            .sender_for(spoke_id)
+            .ok_or_else(|| MeshError::PeerDisconnected(spoke_id.clone()))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(PeerCommand::DispatchTask {
+            task_id,
+            request: request.into(),
+            progress_tx,
+            reply_tx,
+        })
+        .await
+        .map_err(|_| MeshError::PeerDisconnected(spoke_id.clone()))?;
+
+        let mut cancel_guard = CancelOnDrop {
+            tx: Some(tx.clone()),
+            task_id,
+        };
+
+        match timeout(task_timeout, reply_rx).await {
+            Ok(Ok(outcome)) => {
+                cancel_guard.defuse();
+                outcome
+            }
+            Ok(Err(_)) => {
+                cancel_guard.defuse();
+                Err(MeshError::PeerDisconnected(spoke_id.clone()))
+            }
+            Err(_) => {
+                cancel_guard.defuse();
+                let _ = tx.try_send(PeerCommand::CancelTask {
+                    task_id,
+                    reason: "timeout".to_string(),
+                });
+                Err(MeshError::TaskTimeout(task_id, task_timeout))
+            }
+        }
     }
 
     pub fn shutdown(self) {
@@ -481,19 +984,24 @@ struct MeshServerContext {
     tier: DeviceTier,
     idle_timeout: Duration,
     active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+    peer_router: PeerRouter,
     events_tx: broadcast::Sender<MeshEvent>,
 }
 
 struct ActivePeerGuard {
     spoke_id: SpokeId,
+    conn_id: u64,
     active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+    peer_router: PeerRouter,
     events_tx: broadcast::Sender<MeshEvent>,
 }
 
 impl ActivePeerGuard {
     fn acquire(
         spoke_id: SpokeId,
+        conn_id: u64,
         active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+        peer_router: PeerRouter,
         events_tx: broadcast::Sender<MeshEvent>,
         peer_mesh_ip: Option<MeshIpAddr>,
         emit_connected: bool,
@@ -514,7 +1022,9 @@ impl ActivePeerGuard {
         }
         Self {
             spoke_id,
+            conn_id,
             active_peers,
+            peer_router,
             events_tx,
         }
     }
@@ -522,6 +1032,8 @@ impl ActivePeerGuard {
 
 impl Drop for ActivePeerGuard {
     fn drop(&mut self) {
+        self.peer_router
+            .remove_if_current(&self.spoke_id, self.conn_id);
         let emit_disconnect = match self.active_peers.lock() {
             Ok(mut guard) => match guard.get_mut(&self.spoke_id) {
                 Some(count) => {
@@ -638,6 +1150,7 @@ impl MeshServer {
         let local_addr = self.local_addr()?;
         let (events_tx, _) = broadcast::channel(256);
         let (halt_tx, _) = broadcast::channel(64);
+        let peer_router = PeerRouter::default();
         let ctx = Arc::new(MeshServerContext {
             identity: self.identity,
             allowlist: self.allowlist,
@@ -646,6 +1159,7 @@ impl MeshServer {
             tier: self.tier,
             idle_timeout: self.idle_timeout,
             active_peers: Arc::new(Mutex::new(HashMap::new())),
+            peer_router: peer_router.clone(),
             events_tx: events_tx.clone(),
         });
         let halt_loop = halt_tx.clone();
@@ -665,6 +1179,7 @@ impl MeshServer {
             local_addr,
             events_tx,
             halt_tx,
+            peer_router,
             task,
         })
     }
@@ -683,6 +1198,7 @@ async fn handle_server_connection(
         tier,
         idle_timeout,
         active_peers,
+        peer_router,
         events_tx,
     } = &*ctx;
     let peer_mesh_ip = tcp.peer_addr().ok().and_then(|addr| match addr.ip() {
@@ -804,13 +1320,21 @@ async fn handle_server_connection(
         }
     };
 
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(PEER_COMMAND_QUEUE_CAPACITY);
+    let conn_id = peer_router.register(authenticated_spoke_id.clone(), cmd_tx);
     let _active_peer_guard = ActivePeerGuard::acquire(
         authenticated_spoke_id.clone(),
+        conn_id,
         Arc::clone(active_peers),
+        peer_router.clone(),
         events_tx.clone(),
         peer_mesh_ip,
         !freshly_paired,
     );
+    let mut pending_tasks = PendingTasksGuard {
+        spoke_id: authenticated_spoke_id.clone(),
+        slots: HashMap::new(),
+    };
 
     let server_digest = server_auth_digest(
         &client_nonce,
@@ -844,6 +1368,50 @@ async fn handle_server_connection(
         tokio::select! {
             () = &mut idle_deadline => {
                 break;
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                idle_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + *idle_timeout);
+                match cmd {
+                    PeerCommand::DispatchTask {
+                        task_id,
+                        request,
+                        progress_tx,
+                        reply_tx,
+                    } => {
+                        if pending_tasks.slots.contains_key(&task_id) {
+                            let _ = reply_tx.send(Err(MeshError::Protocol("duplicate task_id")));
+                            continue;
+                        }
+                        let frame = WireRpcResponse::TaskDispatch { task_id, request };
+                        match timeout(WRITE_TIMEOUT, send_json(&mut ws, &frame)).await {
+                            Ok(Ok(())) => {
+                                pending_tasks.slots.insert(
+                                    task_id,
+                                    PendingTaskSlot {
+                                        progress_tx,
+                                        reply_tx,
+                                    },
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                let _ = reply_tx.send(Err(err));
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = reply_tx.send(Err(MeshError::Ws("write timed out".to_string())));
+                                break;
+                            }
+                        }
+                    }
+                    PeerCommand::CancelTask { task_id, reason } => {
+                        let frame = WireRpcResponse::TaskCancel { task_id, reason };
+                        timeout(WRITE_TIMEOUT, send_json(&mut ws, &frame))
+                            .await
+                            .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
+                    }
+                }
             }
             halt_msg = halt_rx.recv() => {
                 match halt_msg {
@@ -951,6 +1519,21 @@ async fn handle_server_connection(
                         let accepted = lease.has_valid_window() && !lease.is_expired_at(now);
                         WireRpcResponse::LeaseAck { accepted }
                     }
+                    WireRpcRequest::TaskProgress { task_id, progress } => {
+                        if let Some(slot) = pending_tasks.slots.get(&task_id) {
+                            if let Some(tx) = &slot.progress_tx {
+                                let _ = tx.try_send(progress.into());
+                            }
+                        }
+                        continue;
+                    }
+                    WireRpcRequest::TaskResult { task_id, outcome } => {
+                        if let Some(slot) = pending_tasks.slots.remove(&task_id) {
+                            let decoded = decode_wire_task_outcome(outcome);
+                            let _ = slot.reply_tx.send(decoded);
+                        }
+                        continue;
+                    }
                 };
                 timeout(WRITE_TIMEOUT, send_json(&mut ws, &response))
                     .await
@@ -962,10 +1545,97 @@ async fn handle_server_connection(
     Ok(())
 }
 
+pub struct MeshClientReader {
+    ws: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    spoke_id: SpokeId,
+    pending_frames: VecDeque<MeshClientFrame>,
+}
+
+impl MeshClientReader {
+    pub fn spoke_id(&self) -> &SpokeId {
+        &self.spoke_id
+    }
+
+    pub async fn recv_frame(&mut self) -> Result<MeshClientFrame, MeshError> {
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
+        }
+        let resp: WireRpcResponse = recv_json(&mut self.ws).await?;
+        Ok(wire_response_to_frame(resp))
+    }
+}
+
+#[derive(Clone)]
+pub struct MeshClientTx {
+    spoke_id: SpokeId,
+    tx: mpsc::Sender<WireRpcRequest>,
+}
+
+impl MeshClientTx {
+    pub fn spoke_id(&self) -> &SpokeId {
+        &self.spoke_id
+    }
+
+    pub async fn send_heartbeat(
+        &self,
+        spoke_id: SpokeId,
+        uptime_ms: u64,
+        halted: bool,
+    ) -> Result<(), MeshError> {
+        self.send_request(WireRpcRequest::Heartbeat {
+            spoke_id,
+            uptime_ms,
+            halted,
+        })
+        .await
+    }
+
+    pub async fn send_halt_immediate(
+        &self,
+        source: HaltSource,
+        epoch: u64,
+    ) -> Result<(), MeshError> {
+        self.send_request(WireRpcRequest::HaltImmediate { source, epoch })
+            .await
+    }
+
+    pub async fn send_task_progress(
+        &self,
+        task_id: TaskId,
+        progress: RemoteTaskProgress,
+    ) -> Result<(), MeshError> {
+        self.send_request(WireRpcRequest::TaskProgress {
+            task_id,
+            progress: progress.into(),
+        })
+        .await
+    }
+
+    pub async fn send_task_result(
+        &self,
+        task_id: TaskId,
+        outcome: RemoteTaskOutcome,
+    ) -> Result<(), MeshError> {
+        let encoded = encode_wire_task_outcome(outcome)?;
+        self.send_request(WireRpcRequest::TaskResult {
+            task_id,
+            outcome: encoded,
+        })
+        .await
+    }
+
+    async fn send_request(&self, req: WireRpcRequest) -> Result<(), MeshError> {
+        self.tx
+            .send(req)
+            .await
+            .map_err(|_| MeshError::Ws("outbound writer closed".to_string()))
+    }
+}
+
 pub struct MeshClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     spoke_id: SpokeId,
-    pending_halt: Option<(u64, HaltSource)>,
+    pending_frames: VecDeque<MeshClientFrame>,
 }
 
 impl MeshClient {
@@ -1156,7 +1826,7 @@ impl MeshClient {
             Self {
                 ws,
                 spoke_id,
-                pending_halt: None,
+                pending_frames: VecDeque::new(),
             },
             server_pubkey,
         ))
@@ -1164,6 +1834,31 @@ impl MeshClient {
 
     pub fn spoke_id(&self) -> &SpokeId {
         &self.spoke_id
+    }
+
+    pub fn split(self) -> (MeshClientReader, MeshClientTx) {
+        let (mut sink, stream) = self.ws.split();
+        let (tx, mut rx) = mpsc::channel::<WireRpcRequest>(CLIENT_TX_QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                let sent = timeout(WRITE_TIMEOUT, send_json(&mut sink, &req)).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+        (
+            MeshClientReader {
+                ws: stream,
+                spoke_id: self.spoke_id.clone(),
+                pending_frames: self.pending_frames,
+            },
+            MeshClientTx {
+                spoke_id: self.spoke_id,
+                tx,
+            },
+        )
     }
 
     pub async fn send_heartbeat(
@@ -1183,9 +1878,40 @@ impl MeshClient {
         .await
     }
 
+    pub async fn send_task_progress(
+        &mut self,
+        task_id: TaskId,
+        progress: RemoteTaskProgress,
+    ) -> Result<(), MeshError> {
+        send_json(
+            &mut self.ws,
+            &WireRpcRequest::TaskProgress {
+                task_id,
+                progress: progress.into(),
+            },
+        )
+        .await
+    }
+
+    pub async fn send_task_result(
+        &mut self,
+        task_id: TaskId,
+        outcome: RemoteTaskOutcome,
+    ) -> Result<(), MeshError> {
+        let encoded = encode_wire_task_outcome(outcome)?;
+        send_json(
+            &mut self.ws,
+            &WireRpcRequest::TaskResult {
+                task_id,
+                outcome: encoded,
+            },
+        )
+        .await
+    }
+
     pub async fn recv_frame(&mut self) -> Result<MeshClientFrame, MeshError> {
-        if let Some((epoch, source)) = self.pending_halt.take() {
-            return Ok(MeshClientFrame::HaltImmediate { source, epoch });
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
         }
         let resp: WireRpcResponse = recv_json(&mut self.ws).await?;
         Ok(wire_response_to_frame(resp))
@@ -1196,16 +1922,13 @@ impl MeshClient {
             loop {
                 let resp: WireRpcResponse = recv_json(&mut self.ws).await?;
                 let frame = wire_response_to_frame(resp);
-                if let MeshClientFrame::HaltImmediate { source, epoch } = frame {
-                    match &mut self.pending_halt {
-                        Some((existing_epoch, existing_source)) => {
-                            if epoch >= *existing_epoch {
-                                *existing_epoch = epoch;
-                                *existing_source = source;
-                            }
-                        }
-                        None => self.pending_halt = Some((epoch, source)),
-                    }
+                if matches!(
+                    frame,
+                    MeshClientFrame::HaltImmediate { .. }
+                        | MeshClientFrame::TaskDispatch { .. }
+                        | MeshClientFrame::TaskCancel { .. }
+                ) {
+                    self.pending_frames.push_back(frame);
                     continue;
                 }
                 if let MeshClientFrame::Error { message } = frame {
@@ -1411,6 +2134,13 @@ fn wire_response_to_frame(resp: WireRpcResponse) -> MeshClientFrame {
         WireRpcResponse::HaltBroadcast { source, epoch } => {
             MeshClientFrame::HaltImmediate { source, epoch }
         }
+        WireRpcResponse::TaskDispatch { task_id, request } => MeshClientFrame::TaskDispatch {
+            task_id,
+            request: request.into(),
+        },
+        WireRpcResponse::TaskCancel { task_id, reason } => {
+            MeshClientFrame::TaskCancel { task_id, reason }
+        }
         WireRpcResponse::Capabilities { capabilities } => {
             MeshClientFrame::Capabilities { capabilities }
         }
@@ -1513,4 +2243,118 @@ fn unix_time_ms() -> u64 {
             .as_millis(),
     )
     .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_router_stale_conn_id_does_not_evict_newer_sender() {
+        let router = PeerRouter::default();
+        let spoke_id = SpokeId::parse("node2-mac").expect("spoke id");
+        let (tx_old, mut rx_old) = mpsc::channel(4);
+        let (tx_new, mut rx_new) = mpsc::channel(4);
+
+        let conn_old = router.register(spoke_id.clone(), tx_old);
+        let conn_new = router.register(spoke_id.clone(), tx_new);
+        assert!(conn_new > conn_old);
+
+        router.remove_if_current(&spoke_id, conn_old);
+        let current = router
+            .sender_for(&spoke_id)
+            .expect("newer connection must remain registered");
+        current
+            .send(PeerCommand::CancelTask {
+                task_id: TaskId(9),
+                reason: "check".to_string(),
+            })
+            .await
+            .expect("send to newer connection");
+        assert!(rx_old.try_recv().is_err());
+        assert!(matches!(
+            rx_new.try_recv(),
+            Ok(PeerCommand::CancelTask {
+                task_id: TaskId(9),
+                ..
+            })
+        ));
+
+        router.remove_if_current(&spoke_id, conn_new);
+        assert!(router.sender_for(&spoke_id).is_none());
+    }
+
+    #[test]
+    fn screen_frame_wire_codec_enforces_size_dimensions_and_sha256() {
+        let good_bytes = vec![0xffu8, 0xd8, 0xff, 0xd9];
+        let good_sha = sha256_bytes(&good_bytes);
+        let encoded = encode_wire_task_outcome(RemoteTaskOutcome::ScreenCaptured {
+            app_name: "Ghostty".to_string(),
+            bundle_id: None,
+            window_title: "term".to_string(),
+            width: RedactedFrame::MAX_WIDTH,
+            height: RedactedFrame::MAX_HEIGHT,
+            jpeg_bytes: good_bytes.clone(),
+            frame_sha256: good_sha,
+            captured_at_ms: 100,
+        })
+        .expect("valid frame encodes");
+        let decoded = decode_wire_task_outcome(encoded).expect("valid frame decodes");
+        assert!(matches!(decoded, RemoteTaskOutcome::ScreenCaptured { .. }));
+
+        let oversized_bytes = vec![0u8; MAX_SCREEN_FRAME_WIRE_BYTES + 1];
+        let oversized_sha = sha256_bytes(&oversized_bytes);
+        let err = encode_wire_task_outcome(RemoteTaskOutcome::ScreenCaptured {
+            app_name: "Ghostty".to_string(),
+            bundle_id: None,
+            window_title: "term".to_string(),
+            width: 960,
+            height: 540,
+            jpeg_bytes: oversized_bytes,
+            frame_sha256: oversized_sha,
+            captured_at_ms: 100,
+        })
+        .err()
+        .expect("oversized frame must fail encode");
+        assert!(matches!(err, MeshError::FrameTooLarge { .. }));
+
+        let bad_b64_err = decode_wire_task_outcome(WireTaskOutcome::ScreenCaptured {
+            app_name: "Ghostty".to_string(),
+            bundle_id: None,
+            window_title: "term".to_string(),
+            width: 960,
+            height: 540,
+            jpeg_b64: "A".repeat(MAX_SCREEN_FRAME_BASE64_LEN + 4),
+            frame_sha256_hex: encode_hex(&good_sha),
+            captured_at_ms: 100,
+        })
+        .expect_err("oversized base64 must fail decode");
+        assert!(matches!(bad_b64_err, MeshError::FrameTooLarge { .. }));
+
+        let bad_dims_err = decode_wire_task_outcome(WireTaskOutcome::ScreenCaptured {
+            app_name: "Ghostty".to_string(),
+            bundle_id: None,
+            window_title: "term".to_string(),
+            width: RedactedFrame::MAX_WIDTH + 1,
+            height: RedactedFrame::MAX_HEIGHT,
+            jpeg_b64: STANDARD.encode(&good_bytes),
+            frame_sha256_hex: encode_hex(&good_sha),
+            captured_at_ms: 100,
+        })
+        .expect_err("oversized dimensions must fail decode");
+        assert!(matches!(bad_dims_err, MeshError::Protocol(_)));
+
+        let bad_sha_err = decode_wire_task_outcome(WireTaskOutcome::ScreenCaptured {
+            app_name: "Ghostty".to_string(),
+            bundle_id: None,
+            window_title: "term".to_string(),
+            width: 960,
+            height: 540,
+            jpeg_b64: STANDARD.encode(&good_bytes),
+            frame_sha256_hex: encode_hex(&[0u8; 32]),
+            captured_at_ms: 100,
+        })
+        .expect_err("sha mismatch must fail decode");
+        assert!(matches!(bad_sha_err, MeshError::Protocol(_)));
+    }
 }

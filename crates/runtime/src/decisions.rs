@@ -1,8 +1,9 @@
 use autarky_core::decisions::{
-    resolve_spoken_node, CompiledSystemPrefix, ConfidenceGate, DecisionOutcome, RawLogprob,
+    plan_utterance, resolve_spoken_node, select_sheet_focus, ClauseDecision, CompiledSystemPrefix,
+    ConfidenceGate, DecisionOutcome, DecisionSource, FleetDecisionBatch, FleetIntent, RawLogprob,
     TokenLogprob,
 };
-use autarky_core::fleet::{FleetRoster, KillSwitchLatch};
+use autarky_core::fleet::{FleetRoster, KillSwitchLatch, SpokeId};
 use autarky_core::screen::{
     build_screen_triage_request, parse_screen_triage_response, ScreenError, ScreenTriageView,
     SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
@@ -10,6 +11,7 @@ use autarky_core::screen::{
 use autarky_core::secrecy::{RedactedFrame, ScrubbedText, SecretRedactor};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use futures_util::future::join_all;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,6 +86,8 @@ pub enum DecisionRuntimeError {
     ModelNotFound(PathBuf),
     #[error("mmproj file not found at {0}")]
     MmprojNotFound(PathBuf),
+    #[error("llama-server at {0} does not advertise LLAMA_API_KEY env auth support")]
+    ApiKeyEnvUnsupported(PathBuf),
     #[error("failed to bind free loopback port: {0}")]
     PortAllocation(#[source] std::io::Error),
     #[error("failed to spawn llama-server: {0}")]
@@ -154,6 +158,89 @@ impl std::fmt::Debug for LlamaServerSupervisor {
     }
 }
 
+fn ensure_llama_supports_api_key_env(binary: &Path) -> Result<(), DecisionRuntimeError> {
+    let output = Command::new(binary)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| DecisionRuntimeError::ApiKeyEnvUnsupported(binary.to_path_buf()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stdout.contains("LLAMA_API_KEY") || stderr.contains("LLAMA_API_KEY") {
+        Ok(())
+    } else {
+        Err(DecisionRuntimeError::ApiKeyEnvUnsupported(
+            binary.to_path_buf(),
+        ))
+    }
+}
+
+fn build_qwen_command(binary: &Path, model_path: &Path, port: u16, api_key: &str) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("-m")
+        .arg(model_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-np",
+            "4",
+            "-c",
+            "2048",
+            "--log-disable",
+        ])
+        .env("LLAMA_API_KEY", api_key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn build_clef_command(
+    binary: &Path,
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+    api_key: &str,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("-m")
+        .arg(model_path)
+        .arg("--mmproj")
+        .arg(mmproj_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-np",
+            "2",
+            "-c",
+            "4096",
+            "-b",
+            "2048",
+            "-ub",
+            "2048",
+            "--image-max-tokens",
+            "512",
+            "--log-disable",
+        ])
+        .env("LLAMA_API_KEY", api_key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
 impl LlamaServerSupervisor {
     pub async fn spawn(
         binary_override: Option<&Path>,
@@ -165,30 +252,12 @@ impl LlamaServerSupervisor {
         if !model_path.is_file() {
             return Err(DecisionRuntimeError::ModelNotFound(model_path.to_path_buf()));
         }
+        ensure_llama_supports_api_key_env(&binary)?;
         let port = find_free_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
+        let api_key = generate_ephemeral_api_key();
 
-        let child = Command::new(&binary)
-            .arg("-m")
-            .arg(model_path)
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "-ngl",
-                "99",
-                "-fa",
-                "on",
-                "-np",
-                "2",
-                "-c",
-                "2048",
-                "--log-disable",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let child = build_qwen_command(&binary, model_path, port, api_key.as_str())
             .spawn()
             .map_err(DecisionRuntimeError::SpawnFailed)?;
 
@@ -198,7 +267,7 @@ impl LlamaServerSupervisor {
             pid,
             port,
             base_url,
-            api_key: None,
+            api_key: Some(api_key),
         };
         supervisor.wait_until_healthy(startup_timeout).await?;
         Ok(supervisor)
@@ -218,41 +287,12 @@ impl LlamaServerSupervisor {
         if !mmproj_path.is_file() {
             return Err(DecisionRuntimeError::MmprojNotFound(mmproj_path.to_path_buf()));
         }
+        ensure_llama_supports_api_key_env(&binary)?;
         let port = find_free_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
         let api_key = generate_ephemeral_api_key();
 
-        let child = Command::new(&binary)
-            .arg("-m")
-            .arg(model_path)
-            .arg("--mmproj")
-            .arg(mmproj_path)
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "-ngl",
-                "99",
-                "-fa",
-                "on",
-                "-np",
-                "2",
-                "-c",
-                "4096",
-                "-b",
-                "2048",
-                "-ub",
-                "2048",
-                "--image-max-tokens",
-                "512",
-                "--api-key",
-                api_key.as_str(),
-                "--log-disable",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let child = build_clef_command(&binary, model_path, mmproj_path, port, api_key.as_str())
             .spawn()
             .map_err(DecisionRuntimeError::SpawnFailed)?;
 
@@ -447,10 +487,15 @@ struct LlamaChatBackend {
     client: reqwest::Client,
     base_url: String,
     completions_url: String,
+    api_key: Option<Zeroizing<String>>,
 }
 
 impl LlamaChatBackend {
-    fn new(base_url: impl Into<String>, timeout: Duration) -> Result<Self, DecisionRuntimeError> {
+    fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, DecisionRuntimeError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let completions_url = format!("{base_url}/v1/chat/completions");
         let client = reqwest::Client::builder()
@@ -461,6 +506,7 @@ impl LlamaChatBackend {
             client,
             base_url,
             completions_url,
+            api_key: api_key.map(Zeroizing::new),
         })
     }
 }
@@ -498,10 +544,11 @@ impl DecisionBackend for LlamaChatBackend {
                 top_logprobs: 16,
             };
 
-            let response = self
-                .client
-                .post(&self.completions_url)
-                .json(&payload)
+            let mut http_req = self.client.post(&self.completions_url).json(&payload);
+            if let Some(key) = self.api_key.as_deref() {
+                http_req = http_req.bearer_auth(key.as_str());
+            }
+            let response = http_req
                 .send()
                 .await
                 .map_err(DecisionRuntimeError::RequestFailed)?;
@@ -811,7 +858,8 @@ impl DecisionEngine {
         )
         .await?;
         let base_url = supervisor.base_url().to_string();
-        let backend = LlamaChatBackend::new(base_url, config.request_timeout)?;
+        let api_key = supervisor.api_key().map(str::to_string);
+        let backend = LlamaChatBackend::new(base_url, api_key, config.request_timeout)?;
         let initial_sha = config.system_prefix.sha256();
         Ok(Self {
             backend: Box::new(backend),
@@ -832,7 +880,7 @@ impl DecisionEngine {
         config: DecisionEngineConfig,
         kill_switch: KillSwitchLatch,
     ) -> Result<Self, DecisionRuntimeError> {
-        let backend = LlamaChatBackend::new(base_url, config.request_timeout)?;
+        let backend = LlamaChatBackend::new(base_url, None, config.request_timeout)?;
         let initial_sha = config.system_prefix.sha256();
         Ok(Self {
             backend: Box::new(backend),
@@ -904,6 +952,137 @@ impl DecisionEngine {
         Ok(self.confidence_gate.evaluate(&candidates, target))
     }
 
+    pub async fn decide_batch(
+        &self,
+        transcript: &ScrubbedText,
+        roster: &FleetRoster,
+        pinned_target: Option<&SpokeId>,
+    ) -> Result<FleetDecisionBatch, DecisionRuntimeError> {
+        if self.kill_switch.is_halted() {
+            return Ok(FleetDecisionBatch {
+                source: DecisionSource::LogprobModel,
+                canonical_text: String::new(),
+                all_targets: Vec::new(),
+                focus_sheet: None,
+                clauses: Vec::new(),
+            });
+        }
+
+        let plan = plan_utterance(transcript, roster, pinned_target);
+        if plan.clauses.is_empty() {
+            return Ok(FleetDecisionBatch {
+                source: DecisionSource::LogprobModel,
+                canonical_text: plan.canonical_text,
+                all_targets: plan.all_targets,
+                focus_sheet: None,
+                clauses: Vec::new(),
+            });
+        }
+
+        let started = Instant::now();
+        let raw_results = if plan.clauses.len() == 1 {
+            let user_message = format_user_message(&plan.clauses[0].canonical_text, roster);
+            vec![
+                self.backend
+                    .classify(&self.system_prefix, &user_message)
+                    .await,
+            ]
+        } else {
+            let messages: Vec<String> = plan
+                .clauses
+                .iter()
+                .map(|clause| format_user_message(&clause.canonical_text, roster))
+                .collect();
+            let futures = messages
+                .iter()
+                .map(|msg| self.backend.classify(&self.system_prefix, msg));
+            join_all(futures).await
+        };
+        let elapsed = started.elapsed();
+
+        let mut clauses = Vec::with_capacity(plan.clauses.len());
+        for (clause, result) in plan.clauses.iter().zip(raw_results) {
+            let candidates = result?;
+            let targets: Vec<SpokeId> = clause
+                .targets
+                .iter()
+                .map(|mention| mention.spoke_id.clone())
+                .collect();
+            let decision = match self.confidence_gate.evaluate(&candidates, None) {
+                DecisionOutcome::Execute {
+                    intent,
+                    top1_logprob,
+                    margin_nats,
+                    ..
+                } => ClauseDecision::Execute {
+                    intent,
+                    targets,
+                    clause_text: clause.canonical_text.clone(),
+                    top1_logprob: Some(top1_logprob),
+                    margin_nats: Some(margin_nats),
+                },
+                DecisionOutcome::Clarify {
+                    candidates,
+                    top1_logprob,
+                    margin_nats,
+                } => ClauseDecision::Clarify {
+                    candidates,
+                    targets,
+                    clause_text: clause.canonical_text.clone(),
+                    top1_logprob: Some(top1_logprob),
+                    margin_nats: Some(margin_nats),
+                },
+                DecisionOutcome::Abstain { top1_logprob } => ClauseDecision::Abstain {
+                    targets,
+                    clause_text: clause.canonical_text.clone(),
+                    top1_logprob,
+                },
+            };
+            clauses.push(decision);
+        }
+
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.last_prefix_sha256 = self.system_prefix.sha256();
+            guard.last_latency = Some(elapsed);
+            guard.request_count = guard
+                .request_count
+                .saturating_add(u64::try_from(clauses.len()).unwrap_or(u64::MAX));
+        }
+
+        if let Some(halt) = clauses.iter().find_map(|clause| match clause {
+            ClauseDecision::Execute {
+                intent: FleetIntent::HaltAutomation,
+                top1_logprob,
+                margin_nats,
+                ..
+            } => Some((*top1_logprob, *margin_nats)),
+            _ => None,
+        }) {
+            return Ok(FleetDecisionBatch {
+                source: DecisionSource::LogprobModel,
+                canonical_text: plan.canonical_text.clone(),
+                all_targets: Vec::new(),
+                focus_sheet: None,
+                clauses: vec![ClauseDecision::Execute {
+                    intent: FleetIntent::HaltAutomation,
+                    targets: Vec::new(),
+                    clause_text: plan.canonical_text,
+                    top1_logprob: halt.0,
+                    margin_nats: halt.1,
+                }],
+            });
+        }
+
+        let focus_sheet = select_sheet_focus(&clauses, &plan.all_targets);
+        Ok(FleetDecisionBatch {
+            source: DecisionSource::LogprobModel,
+            canonical_text: plan.canonical_text,
+            all_targets: plan.all_targets,
+            focus_sheet,
+            clauses,
+        })
+    }
+
     pub fn telemetry(&self) -> DecisionTelemetry {
         match self.telemetry.lock() {
             Ok(guard) => *guard,
@@ -955,5 +1134,60 @@ mod tests {
         let formatted_none = format!("{without_key:?}");
         assert!(formatted_none.contains("None"));
         assert!(!formatted_none.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn llama_supervisor_commands_use_env_api_key_and_qwen_np_4() {
+        let key = generate_ephemeral_api_key();
+        let qwen_cmd = build_qwen_command(
+            Path::new("/opt/homebrew/bin/llama-server"),
+            Path::new("/tmp/qwen.gguf"),
+            18080,
+            key.as_str(),
+        );
+        let qwen_args: Vec<String> = qwen_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!qwen_args.iter().any(|a| a == "--api-key"));
+        assert!(!qwen_args.iter().any(|a| a.contains(key.as_str())));
+        let np_idx = qwen_args
+            .iter()
+            .position(|a| a == "-np")
+            .expect("qwen -np flag");
+        assert_eq!(qwen_args.get(np_idx + 1).map(String::as_str), Some("4"));
+        let qwen_env = qwen_cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LLAMA_API_KEY")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(qwen_env.as_deref(), Some(key.as_str()));
+
+        let clef_cmd = build_clef_command(
+            Path::new("/opt/homebrew/bin/llama-server"),
+            Path::new("/tmp/clef.gguf"),
+            Path::new("/tmp/mmproj.gguf"),
+            18081,
+            key.as_str(),
+        );
+        let clef_args: Vec<String> = clef_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!clef_args.iter().any(|a| a == "--api-key"));
+        assert!(!clef_args.iter().any(|a| a.contains(key.as_str())));
+        let clef_env = clef_cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LLAMA_API_KEY")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(clef_env.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn ensure_llama_supports_api_key_env_fails_closed_when_absent() {
+        let err = ensure_llama_supports_api_key_env(Path::new("/usr/bin/true"))
+            .expect_err("binary without LLAMA_API_KEY help must fail closed");
+        assert!(matches!(err, DecisionRuntimeError::ApiKeyEnvUnsupported(_)));
     }
 }

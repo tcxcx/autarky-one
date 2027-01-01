@@ -1,12 +1,18 @@
+#[cfg(feature = "decisions")]
 use crate::decisions::{ClefSystemOneClient, DecisionRuntimeError};
 use autarky_core::fleet::KillSwitchLatch;
+#[cfg(feature = "decisions")]
+use autarky_core::fleet::SpokeId;
+#[cfg(feature = "decisions")]
 use autarky_core::screen::{blocked_privacy_verdict, ScreenTriageView};
 use autarky_core::secrecy::{
     BlockedAppSet, CaptureRedactionOutcome, RedactedFrame, SecretRedactor,
 };
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(feature = "decisions")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "decisions")]
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -34,6 +40,7 @@ pub enum ScreenCaptureError {
         max_width: u32,
         max_height: u32,
     },
+    #[cfg(feature = "decisions")]
     #[error("triage backend error: {0}")]
     Triage(#[from] DecisionRuntimeError),
 }
@@ -61,6 +68,7 @@ pub trait FrameCapturer: Send + Sync {
     fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>>;
 }
 
+#[cfg(feature = "decisions")]
 pub trait ScreenTriageBackend: Send + Sync {
     fn triage_screen<'a>(
         &'a self,
@@ -72,6 +80,7 @@ pub trait ScreenTriageBackend: Send + Sync {
     ) -> ScreenFuture<'a, Result<ScreenTriageView, DecisionRuntimeError>>;
 }
 
+#[cfg(feature = "decisions")]
 impl ScreenTriageBackend for ClefSystemOneClient {
     fn triage_screen<'a>(
         &'a self,
@@ -322,6 +331,98 @@ impl FrameCapturer for MacOsScreenCapturer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalScreenCaptureOutcome {
+    Allowed {
+        app_name: String,
+        bundle_id: Option<String>,
+        window_title: String,
+        frame: RedactedFrame,
+    },
+    Blocked {
+        app_name: String,
+        matched_rule: String,
+        captured_at_ms: u64,
+    },
+}
+
+pub async fn capture_redacted_local_frame(
+    inspector: &dyn WindowInspector,
+    capturer: &dyn FrameCapturer,
+    blocked_apps: &BlockedAppSet,
+    kill_switch: &KillSwitchLatch,
+    redactor: &SecretRedactor,
+) -> Result<LocalScreenCaptureOutcome, ScreenCaptureError> {
+    if kill_switch.is_halted() {
+        return Err(ScreenCaptureError::Halted);
+    }
+
+    let meta = inspector.active_window().await?;
+    let now_ms = unix_time_ms();
+
+    if let Some(matched_rule) = matched_block_rule(blocked_apps, &meta) {
+        return Ok(LocalScreenCaptureOutcome::Blocked {
+            app_name: meta.app_name,
+            matched_rule,
+            captured_at_ms: now_ms,
+        });
+    }
+
+    if kill_switch.is_halted() {
+        return Err(ScreenCaptureError::Halted);
+    }
+
+    let frame = capturer.capture_jpeg().await?;
+    match redactor.redact_window_capture(
+        &meta.app_name,
+        &meta.window_title,
+        frame.width,
+        frame.height,
+        frame.jpeg_bytes,
+        now_ms,
+    ) {
+        CaptureRedactionOutcome::Allowed(redacted) => Ok(LocalScreenCaptureOutcome::Allowed {
+            app_name: meta.app_name,
+            bundle_id: meta.bundle_id,
+            window_title: meta.window_title,
+            frame: redacted,
+        }),
+        CaptureRedactionOutcome::Blocked { matched_rule, .. } => {
+            Ok(LocalScreenCaptureOutcome::Blocked {
+                app_name: meta.app_name,
+                matched_rule,
+                captured_at_ms: now_ms,
+            })
+        }
+        CaptureRedactionOutcome::RejectedOversized { width, height } => {
+            Err(ScreenCaptureError::OversizedFrame {
+                width,
+                height,
+                max_width: RedactedFrame::MAX_WIDTH,
+                max_height: RedactedFrame::MAX_HEIGHT,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "decisions")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriageTrigger {
+    BackgroundTick,
+    ExplicitUserRequest,
+}
+
+#[cfg(feature = "decisions")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum TriageOutcome {
+    Evaluated(ScreenTriageView),
+    UnchangedSkipped { cached: ScreenTriageView },
+}
+
+#[cfg(feature = "decisions")]
+type CachedTriageEntry = (Option<SpokeId>, [u8; 32], ScreenTriageView);
+
+#[cfg(feature = "decisions")]
 pub struct PrivacyGatedScreenPipeline {
     inspector: Arc<dyn WindowInspector>,
     capturer: Arc<dyn FrameCapturer>,
@@ -330,8 +431,10 @@ pub struct PrivacyGatedScreenPipeline {
     kill_switch: KillSwitchLatch,
     redactor: Arc<SecretRedactor>,
     blocked_count: Arc<AtomicU64>,
+    last_triaged: std::sync::Mutex<Option<CachedTriageEntry>>,
 }
 
+#[cfg(feature = "decisions")]
 impl PrivacyGatedScreenPipeline {
     pub fn new(
         inspector: Arc<dyn WindowInspector>,
@@ -349,6 +452,7 @@ impl PrivacyGatedScreenPipeline {
             kill_switch,
             redactor,
             blocked_count: Arc::new(AtomicU64::new(0)),
+            last_triaged: std::sync::Mutex::new(None),
         }
     }
 
@@ -360,43 +464,49 @@ impl PrivacyGatedScreenPipeline {
         &self,
         state_prefix: &str,
     ) -> Result<ScreenTriageView, ScreenCaptureError> {
-        if self.kill_switch.is_halted() {
-            return Err(ScreenCaptureError::Halted);
+        match self
+            .capture_and_triage_with_trigger(state_prefix, TriageTrigger::ExplicitUserRequest, None)
+            .await?
+        {
+            TriageOutcome::Evaluated(verdict)
+            | TriageOutcome::UnchangedSkipped { cached: verdict } => Ok(verdict),
         }
+    }
 
-        let meta = self.inspector.active_window().await?;
-        let now_ms = unix_time_ms();
+    pub async fn capture_and_triage_with_trigger(
+        &self,
+        state_prefix: &str,
+        trigger: TriageTrigger,
+        spoke_id: Option<&SpokeId>,
+    ) -> Result<TriageOutcome, ScreenCaptureError> {
+        let capture = capture_redacted_local_frame(
+            self.inspector.as_ref(),
+            self.capturer.as_ref(),
+            &self.blocked_apps,
+            &self.kill_switch,
+            &self.redactor,
+        )
+        .await?;
 
-        if is_window_blocked(&self.blocked_apps, &meta) {
-            self.blocked_count.fetch_add(1, Ordering::Relaxed);
-            return Ok(blocked_privacy_verdict(&meta.app_name, now_ms, &self.redactor));
-        }
-
-        if self.kill_switch.is_halted() {
-            return Err(ScreenCaptureError::Halted);
-        }
-
-        let frame = self.capturer.capture_jpeg().await?;
-        let redacted = match self.redactor.redact_window_capture(
-            &meta.app_name,
-            &meta.window_title,
-            frame.width,
-            frame.height,
-            frame.jpeg_bytes,
-            now_ms,
-        ) {
-            CaptureRedactionOutcome::Allowed(frame) => frame,
-            CaptureRedactionOutcome::Blocked { .. } => {
+        let (app_name, redacted, captured_at_ms) = match capture {
+            LocalScreenCaptureOutcome::Blocked {
+                app_name,
+                captured_at_ms,
+                ..
+            } => {
                 self.blocked_count.fetch_add(1, Ordering::Relaxed);
-                return Ok(blocked_privacy_verdict(&meta.app_name, now_ms, &self.redactor));
+                if let Ok(mut guard) = self.last_triaged.lock() {
+                    *guard = None;
+                }
+                let verdict = blocked_privacy_verdict(&app_name, captured_at_ms, &self.redactor)
+                    .with_spoke_id(spoke_id.cloned());
+                return Ok(TriageOutcome::Evaluated(verdict));
             }
-            CaptureRedactionOutcome::RejectedOversized { width, height } => {
-                return Err(ScreenCaptureError::OversizedFrame {
-                    width,
-                    height,
-                    max_width: RedactedFrame::MAX_WIDTH,
-                    max_height: RedactedFrame::MAX_HEIGHT,
-                });
+            LocalScreenCaptureOutcome::Allowed {
+                app_name, frame, ..
+            } => {
+                let ts = frame.captured_at_ms();
+                (app_name, frame, ts)
             }
         };
 
@@ -404,8 +514,28 @@ impl PrivacyGatedScreenPipeline {
             return Err(ScreenCaptureError::Halted);
         }
 
+        let frame_hash = redacted.sha256();
+        if trigger == TriageTrigger::BackgroundTick {
+            let cached = self
+                .last_triaged
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    guard.as_ref().and_then(|(cached_spoke, cached_hash, view)| {
+                        if *cached_hash == frame_hash && cached_spoke.as_ref() == spoke_id {
+                            Some(view.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if let Some(view) = cached {
+                return Ok(TriageOutcome::UnchangedSkipped { cached: view });
+            }
+        }
+
         let scrubbed_prefix = self.redactor.scrub(state_prefix);
-        let scrubbed_app = self.redactor.scrub(&meta.app_name);
+        let scrubbed_app = self.redactor.scrub(&app_name);
         let state_summary = if scrubbed_app.as_str().trim().is_empty() {
             scrubbed_prefix.as_str().to_string()
         } else {
@@ -414,21 +544,37 @@ impl PrivacyGatedScreenPipeline {
 
         let verdict = self
             .triage_backend
-            .triage_screen(&state_summary, &meta.app_name, &redacted, now_ms, &self.redactor)
-            .await?;
+            .triage_screen(
+                &state_summary,
+                &app_name,
+                &redacted,
+                captured_at_ms,
+                &self.redactor,
+            )
+            .await?
+            .with_spoke_id(spoke_id.cloned());
 
-        Ok(verdict)
+        if let Ok(mut guard) = self.last_triaged.lock() {
+            *guard = Some((spoke_id.cloned(), frame_hash, verdict.clone()));
+        }
+
+        Ok(TriageOutcome::Evaluated(verdict))
     }
 }
 
-fn is_window_blocked(blocked_apps: &BlockedAppSet, meta: &WindowCaptureMetadata) -> bool {
-    meta.private_browsing
-        || is_private_window_title(&meta.window_title)
-        || blocked_apps.matches_window_with_bundle(
-            &meta.app_name,
-            meta.bundle_id.as_deref(),
-            &meta.window_title,
-        )
+fn matched_block_rule(blocked_apps: &BlockedAppSet, meta: &WindowCaptureMetadata) -> Option<String> {
+    if meta.private_browsing || is_private_window_title(&meta.window_title) {
+        return Some("private_window".to_string());
+    }
+    blocked_apps.matched_rule_with_bundle(
+        &meta.app_name,
+        meta.bundle_id.as_deref(),
+        &meta.window_title,
+    )
+}
+
+pub fn is_window_blocked(blocked_apps: &BlockedAppSet, meta: &WindowCaptureMetadata) -> bool {
+    matched_block_rule(blocked_apps, meta).is_some()
 }
 
 fn unix_time_ms() -> u64 {
