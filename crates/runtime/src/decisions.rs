@@ -3,8 +3,16 @@ use autarky_core::decisions::{
     TokenLogprob,
 };
 use autarky_core::fleet::{FleetRoster, KillSwitchLatch};
-use autarky_core::secrecy::ScrubbedText;
+use autarky_core::screen::{
+    build_screen_triage_request, parse_screen_triage_response, ScreenError, ScreenTriageView,
+    SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
+};
+use autarky_core::secrecy::{RedactedFrame, ScrubbedText, SecretRedactor};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -13,8 +21,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const MODEL_RELATIVE_PATH: &str = ".cache/autarky-one/models/llm/Qwen3-1.7B-Q4_K_M.gguf";
+const CLEF_MODEL_RELATIVE_PATH: &str = ".cache/autarky-one/models/clef/Clef-Flash-Q4_K_M.gguf";
+const CLEF_MMPROJ_RELATIVE_PATH: &str = ".cache/autarky-one/models/clef/mmproj-Clef-Flash-Q8_0.gguf";
+const HEX_CHARS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
 pub const HOMEBREW_LLAMA_SERVER_PATH: &str = "/opt/homebrew/bin/llama-server";
 
 pub fn default_qwen3_model_path() -> PathBuf {
@@ -31,12 +45,45 @@ pub fn default_qwen3_model_path() -> PathBuf {
     PathBuf::from(MODEL_RELATIVE_PATH)
 }
 
+pub fn resolve_clef_model_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let model = std::env::var_os("AUTARKY_CLEF_MODEL")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(CLEF_MODEL_RELATIVE_PATH)))?;
+    let mmproj = std::env::var_os("AUTARKY_CLEF_MMPROJ")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(CLEF_MMPROJ_RELATIVE_PATH)))?;
+    if model.is_file() && mmproj.is_file() {
+        Some((model, mmproj))
+    } else {
+        None
+    }
+}
+
+fn generate_ephemeral_api_key() -> Zeroizing<String> {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for byte in raw {
+        out.push(HEX_CHARS[(byte >> 4) as usize]);
+        out.push(HEX_CHARS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
 #[derive(Debug, Error)]
 pub enum DecisionRuntimeError {
     #[error("llama-server binary not found")]
     BinaryNotFound,
     #[error("model file not found at {0}")]
     ModelNotFound(PathBuf),
+    #[error("mmproj file not found at {0}")]
+    MmprojNotFound(PathBuf),
     #[error("failed to bind free loopback port: {0}")]
     PortAllocation(#[source] std::io::Error),
     #[error("failed to spawn llama-server: {0}")]
@@ -55,6 +102,10 @@ pub enum DecisionRuntimeError {
     InvalidResponse(String),
     #[error("decision backend unavailable: {0}")]
     BackendUnavailable(&'static str),
+    #[error("decision runtime halted by kill switch")]
+    Halted,
+    #[error("screen triage contract error: {0}")]
+    ScreenContract(#[from] ScreenError),
 }
 
 pub fn locate_llama_server(override_path: Option<&Path>) -> Option<PathBuf> {
@@ -90,6 +141,7 @@ pub struct LlamaServerSupervisor {
     pid: u32,
     port: u16,
     base_url: String,
+    api_key: Option<Zeroizing<String>>,
 }
 
 impl LlamaServerSupervisor {
@@ -136,6 +188,71 @@ impl LlamaServerSupervisor {
             pid,
             port,
             base_url,
+            api_key: None,
+        };
+        supervisor.wait_until_healthy(startup_timeout).await?;
+        Ok(supervisor)
+    }
+
+    pub async fn spawn_clef(
+        llama_server_bin: Option<&Path>,
+        model_path: &Path,
+        mmproj_path: &Path,
+        startup_timeout: Duration,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let binary = locate_llama_server(llama_server_bin)
+            .ok_or(DecisionRuntimeError::BinaryNotFound)?;
+        if !model_path.is_file() {
+            return Err(DecisionRuntimeError::ModelNotFound(model_path.to_path_buf()));
+        }
+        if !mmproj_path.is_file() {
+            return Err(DecisionRuntimeError::MmprojNotFound(mmproj_path.to_path_buf()));
+        }
+        let port = find_free_loopback_port()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let api_key = generate_ephemeral_api_key();
+
+        let child = Command::new(&binary)
+            .arg("-m")
+            .arg(model_path)
+            .arg("--mmproj")
+            .arg(mmproj_path)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "-ngl",
+                "99",
+                "-fa",
+                "on",
+                "-np",
+                "2",
+                "-c",
+                "4096",
+                "-b",
+                "2048",
+                "-ub",
+                "2048",
+                "--image-max-tokens",
+                "512",
+                "--api-key",
+                api_key.as_str(),
+                "--log-disable",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(DecisionRuntimeError::SpawnFailed)?;
+
+        let pid = child.id();
+        let mut supervisor = Self {
+            child: Some(child),
+            pid,
+            port,
+            base_url,
+            api_key: Some(api_key),
         };
         supervisor.wait_until_healthy(startup_timeout).await?;
         Ok(supervisor)
@@ -155,7 +272,11 @@ impl LlamaServerSupervisor {
                     return Err(DecisionRuntimeError::ExitedPrematurely(status.code()));
                 }
             }
-            if let Ok(resp) = client.get(&health_url).send().await {
+            let mut req = client.get(&health_url);
+            if let Some(key) = self.api_key.as_deref() {
+                req = req.bearer_auth(key.as_str());
+            }
+            if let Ok(resp) = req.send().await {
                 if resp.status().is_success() {
                     return Ok(());
                 }
@@ -175,6 +296,10 @@ impl LlamaServerSupervisor {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref().map(String::as_str)
     }
 }
 
@@ -418,22 +543,223 @@ fn parse_top_logprobs(
         .collect())
 }
 
-struct ClefSystemOneStub;
+pub struct ClefSystemOneClient {
+    client: reqwest::Client,
+    base_url: String,
+    systemone_url: String,
+    api_key: Option<Zeroizing<String>>,
+    supervisor: Option<LlamaServerSupervisor>,
+    kill_switch: KillSwitchLatch,
+}
 
-impl DecisionBackend for ClefSystemOneStub {
+impl ClefSystemOneClient {
+    pub async fn start_with_llama(
+        model_path: &Path,
+        mmproj_path: &Path,
+        startup_timeout: Duration,
+        request_timeout: Duration,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let supervisor =
+            LlamaServerSupervisor::spawn_clef(None, model_path, mmproj_path, startup_timeout)
+                .await?;
+        let base_url = supervisor.base_url().to_string();
+        let api_key = supervisor.api_key().map(|k| Zeroizing::new(k.to_string()));
+        let systemone_url = format!("{base_url}/v1/systemone");
+        let client = reqwest::Client::builder()
+            .timeout(request_timeout)
+            .build()
+            .map_err(DecisionRuntimeError::ClientInit)?;
+        Ok(Self {
+            client,
+            base_url,
+            systemone_url,
+            api_key,
+            supervisor: Some(supervisor),
+            kill_switch,
+        })
+    }
+
+    pub fn with_endpoint(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        request_timeout: Duration,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let systemone_url = format!("{base_url}/v1/systemone");
+        let client = reqwest::Client::builder()
+            .timeout(request_timeout)
+            .build()
+            .map_err(DecisionRuntimeError::ClientInit)?;
+        Ok(Self {
+            client,
+            base_url,
+            systemone_url,
+            api_key: api_key.map(Zeroizing::new),
+            supervisor: None,
+            kill_switch,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn supervisor_pid(&self) -> Option<u32> {
+        self.supervisor.as_ref().map(LlamaServerSupervisor::pid)
+    }
+
+    pub async fn evaluate(
+        &self,
+        request: &SystemOneRequest,
+    ) -> Result<SystemOneResponse, DecisionRuntimeError> {
+        if self.kill_switch.is_halted() {
+            return Err(DecisionRuntimeError::Halted);
+        }
+        request.validate()?;
+
+        let mut http_req = self.client.post(&self.systemone_url).json(request);
+        if let Some(key) = self.api_key.as_deref() {
+            http_req = http_req.bearer_auth(key.as_str());
+        }
+
+        let response = http_req
+            .send()
+            .await
+            .map_err(DecisionRuntimeError::RequestFailed)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(DecisionRuntimeError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let parsed: SystemOneResponse = response
+            .json()
+            .await
+            .map_err(|err| DecisionRuntimeError::InvalidResponse(err.to_string()))?;
+
+        if self.kill_switch.is_halted() {
+            return Err(DecisionRuntimeError::Halted);
+        }
+
+        Ok(parsed)
+    }
+
+    pub async fn triage_screen(
+        &self,
+        state_summary: &str,
+        frame: &RedactedFrame,
+        captured_at_ms: u64,
+        redactor: &SecretRedactor,
+    ) -> Result<ScreenTriageView, DecisionRuntimeError> {
+        self.triage_screen_for_app(state_summary, state_summary, frame, captured_at_ms, redactor)
+            .await
+    }
+
+    pub async fn triage_screen_for_app(
+        &self,
+        state_summary: &str,
+        app_name: &str,
+        frame: &RedactedFrame,
+        captured_at_ms: u64,
+        redactor: &SecretRedactor,
+    ) -> Result<ScreenTriageView, DecisionRuntimeError> {
+        let encoded = BASE64_STANDARD.encode(frame.bytes());
+        let data_url = format!("data:image/jpeg;base64,{encoded}");
+        let request = build_screen_triage_request(state_summary, &data_url)?;
+        let started = Instant::now();
+        let response = self.evaluate(&request).await?;
+        let elapsed_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        Ok(parse_screen_triage_response(
+            &response,
+            app_name,
+            captured_at_ms,
+            elapsed_ms,
+            redactor,
+        )?)
+    }
+}
+
+pub struct ClefSystemOneBackend {
+    client: ClefSystemOneClient,
+}
+
+impl ClefSystemOneBackend {
+    pub fn new(client: ClefSystemOneClient) -> Self {
+        Self { client }
+    }
+
+    pub fn client(&self) -> &ClefSystemOneClient {
+        &self.client
+    }
+}
+
+fn build_fleet_intent_systemone_request(
+    prefix: &CompiledSystemPrefix,
+    user_message: &str,
+) -> Result<SystemOneRequest, ScreenError> {
+    let mut criteria = BTreeMap::new();
+    criteria.insert("T".to_string(), "Check or run tests on a node.".to_string());
+    criteria.insert("L".to_string(), "Inspect or check logs on a node.".to_string());
+    criteria.insert("F".to_string(), "Focus a node screen.".to_string());
+    criteria.insert("G".to_string(), "Sync git on a node.".to_string());
+    criteria.insert("S".to_string(), "Status summary.".to_string());
+    criteria.insert("H".to_string(), "Halt or stop everything.".to_string());
+    criteria.insert("A".to_string(), "Screen triage.".to_string());
+
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "intent".to_string(),
+        SystemOneQuestion::Choice {
+            instructions: "Select the single fleet intent letter matching the command.".to_string(),
+            criteria,
+        },
+    );
+
+    let request = SystemOneRequest {
+        state: format!("{}\n\n{user_message}", prefix.as_str()),
+        images: Vec::new(),
+        questions,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+impl DecisionBackend for ClefSystemOneBackend {
     fn endpoint_url(&self) -> Option<&str> {
-        None
+        Some(self.client.base_url())
     }
 
     fn classify<'a>(
         &'a self,
-        _prefix: &'a CompiledSystemPrefix,
-        _user_message: &'a str,
+        prefix: &'a CompiledSystemPrefix,
+        user_message: &'a str,
     ) -> BackendFuture<'a, Result<Vec<TokenLogprob>, DecisionRuntimeError>> {
         Box::pin(async move {
-            Err(DecisionRuntimeError::BackendUnavailable(
-                "Clef-Flash /v1/systemone adapter is scheduled for Phase 2",
-            ))
+            let request = build_fleet_intent_systemone_request(prefix, user_message)?;
+            let response = self.client.evaluate(&request).await?;
+            let Some(SystemOneAnswer::Choice { probabilities, .. }) = response.answers.get("intent")
+            else {
+                return Err(DecisionRuntimeError::InvalidResponse(
+                    "missing choice answer for intent".to_string(),
+                ));
+            };
+            let mut out = Vec::with_capacity(probabilities.len());
+            for (token, prob) in probabilities {
+                let lp = (prob.clamp(1e-12, 1.0)).ln() as f32;
+                if let Ok(logprob) = RawLogprob::try_new(lp) {
+                    out.push(TokenLogprob {
+                        token: token.clone(),
+                        logprob,
+                    });
+                }
+            }
+            Ok(out)
         })
     }
 }
@@ -523,10 +849,21 @@ impl DecisionEngine {
         })
     }
 
-    pub fn with_clef_stub(config: DecisionEngineConfig, kill_switch: KillSwitchLatch) -> Self {
+    pub fn with_clef_endpoint(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        config: DecisionEngineConfig,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let client = ClefSystemOneClient::with_endpoint(
+            base_url,
+            api_key,
+            config.request_timeout,
+            kill_switch.clone(),
+        )?;
         let initial_sha = config.system_prefix.sha256();
-        Self {
-            backend: Box::new(ClefSystemOneStub),
+        Ok(Self {
+            backend: Box::new(ClefSystemOneBackend::new(client)),
             supervisor: None,
             system_prefix: config.system_prefix,
             confidence_gate: config.confidence_gate,
@@ -536,7 +873,7 @@ impl DecisionEngine {
                 last_latency: None,
                 request_count: 0,
             }),
-        }
+        })
     }
 
     pub async fn decide(
