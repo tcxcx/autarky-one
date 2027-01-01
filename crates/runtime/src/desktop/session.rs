@@ -32,10 +32,15 @@ use std::time::Duration;
 #[cfg(feature = "mesh")]
 use zeroize::Zeroizing;
 
+struct GuardEntry {
+    input: HeldInput,
+    click_count: u8,
+}
+
 pub struct HeldInputGuard<'a> {
     actuator: &'a dyn DesktopActuator,
     last_point: GlobalCgPoint,
-    stack: Vec<HeldInput>,
+    stack: Vec<GuardEntry>,
 }
 
 impl<'a> HeldInputGuard<'a> {
@@ -55,7 +60,13 @@ impl<'a> HeldInputGuard<'a> {
         Self {
             actuator,
             last_point,
-            stack: existing,
+            stack: existing
+                .into_iter()
+                .map(|input| GuardEntry {
+                    input,
+                    click_count: 1,
+                })
+                .collect(),
         }
     }
 
@@ -63,32 +74,49 @@ impl<'a> HeldInputGuard<'a> {
         self.last_point = point;
     }
 
-    pub fn push_mouse(&mut self, button: MouseButton, point: GlobalCgPoint) -> Result<(), ActionError> {
+    pub fn push_mouse(
+        &mut self,
+        button: MouseButton,
+        point: GlobalCgPoint,
+        click_count: u8,
+    ) -> Result<(), ActionError> {
+        let count = click_count.max(1);
         self.last_point = point;
-        self.actuator.mouse_button(point, button, true, 1)?;
-        self.stack.push(HeldInput::Mouse { button });
+        self.actuator.mouse_button(point, button, true, count)?;
+        self.stack.push(GuardEntry {
+            input: HeldInput::Mouse { button },
+            click_count: count,
+        });
         Ok(())
     }
 
     pub fn push_key(&mut self, key: NamedKey, modifiers: KeyModifiers) -> Result<(), ActionError> {
         self.actuator.key_event(key, modifiers, true)?;
-        self.stack.push(HeldInput::Key { key });
+        self.stack.push(GuardEntry {
+            input: HeldInput::Key { key },
+            click_count: 1,
+        });
         Ok(())
     }
 
-    pub fn held_inputs(&self) -> &[HeldInput] {
-        &self.stack
+    pub fn held_inputs(&self) -> Vec<HeldInput> {
+        self.stack.iter().map(|e| e.input).collect()
     }
 
     pub fn take_remaining(&mut self) -> Vec<HeldInput> {
-        std::mem::take(&mut self.stack)
+        self.stack.drain(..).map(|e| e.input).collect()
     }
 
     pub fn release_all_lifo(&mut self) {
-        while let Some(input) = self.stack.pop() {
-            match input {
+        while let Some(entry) = self.stack.pop() {
+            match entry.input {
                 HeldInput::Mouse { button } => {
-                    let _ = self.actuator.mouse_button(self.last_point, button, false, 1);
+                    let _ = self.actuator.mouse_button(
+                        self.last_point,
+                        button,
+                        false,
+                        entry.click_count,
+                    );
                 }
                 HeldInput::Key { key } => {
                     let _ = self.actuator.key_event(key, KeyModifiers::default(), false);
@@ -476,22 +504,28 @@ impl SpokeDesktopSession {
 
         let executed_at_ms = unix_time_ms();
         let post_cursor = self.observer.cursor_position();
-        let held_state = self.held_state();
         match result {
             Ok(()) => Ok(DesktopActionResult {
                 ok: true,
                 error: None,
                 post_cursor,
                 executed_at_ms,
-                held_state,
+                held_state: self.held_state(),
             }),
-            Err(err) => Ok(DesktopActionResult {
-                ok: false,
-                error: Some(err),
-                post_cursor,
-                executed_at_ms,
-                held_state,
-            }),
+            Err(err) => {
+                let held_state = if matches!(err, ActionError::Halted | ActionError::UserTakeover) {
+                    self.release_all_held_now()
+                } else {
+                    self.held_state()
+                };
+                Ok(DesktopActionResult {
+                    ok: false,
+                    error: Some(err),
+                    post_cursor,
+                    executed_at_ms,
+                    held_state,
+                })
+            }
         }
     }
 
@@ -541,7 +575,7 @@ impl SpokeDesktopSession {
                 let clicks = count.max(1);
                 for idx in 1..=clicks {
                     check_abort(false)?;
-                    guard.push_mouse(button, point)?;
+                    guard.push_mouse(button, point, idx)?;
                     guard.release_all_lifo();
                     if idx < clicks {
                         check_abort(false)?;
@@ -576,7 +610,7 @@ impl SpokeDesktopSession {
                 self.actuator.move_pointer(from)?;
                 self.record_last_point(from);
                 let mut guard = HeldInputGuard::new(self.actuator.as_ref(), from);
-                guard.push_mouse(button, from)?;
+                guard.push_mouse(button, from, 1)?;
                 let total_steps = u32::from(steps.max(1));
                 for step in 1..=total_steps {
                     if let Err(err) = check_abort(false) {
@@ -589,7 +623,7 @@ impl SpokeDesktopSession {
                         x: from.x + (to.x - from.x) * t,
                         y: from.y + (to.y - from.y) * t,
                     };
-                    if let Err(err) = self.actuator.move_pointer(pt) {
+                    if let Err(err) = self.actuator.drag_pointer(pt, button) {
                         drop(guard);
                         self.release_all_held_now();
                         return Err(err);
@@ -911,6 +945,17 @@ impl DesktopExecutor for MeshDesktopExecutor {
                                 message: "invalid remote desktop jpeg base64".to_string(),
                             })?,
                     );
+                    if let Some((jw, jh)) = crate::screen::parse_jpeg_dimensions(&decoded) {
+                        if jw != meta.transform.encoded_width || jh != meta.transform.encoded_height
+                        {
+                            return Err(ActionError::Platform {
+                                message: format!(
+                                    "remote jpeg dimensions {jw}x{jh} mismatch transform {}x{}",
+                                    meta.transform.encoded_width, meta.transform.encoded_height
+                                ),
+                            });
+                        }
+                    }
                     let active_proc = meta
                         .focused_window
                         .as_ref()
@@ -983,6 +1028,11 @@ impl DesktopExecutor for MeshDesktopExecutor {
         target: &'a DesktopTarget,
     ) -> DesktopFuture<'a, Result<FocusedElementInfo, ActionError>> {
         Box::pin(async move {
+            if target.spoke_id != self.spoke_id {
+                return Err(ActionError::Platform {
+                    message: "desktop target spoke_id mismatch".to_string(),
+                });
+            }
             let task_id = self.alloc_task_id();
             let outcome = self
                 .mesh
@@ -1016,6 +1066,11 @@ impl DesktopExecutor for MeshDesktopExecutor {
         action: DesktopAction,
     ) -> DesktopFuture<'a, Result<DesktopActionResult, ActionError>> {
         Box::pin(async move {
+            if target.spoke_id != self.spoke_id {
+                return Err(ActionError::Platform {
+                    message: "desktop target spoke_id mismatch".to_string(),
+                });
+            }
             let task_id = self.alloc_task_id();
             let outcome = self
                 .mesh
@@ -1050,6 +1105,11 @@ impl DesktopExecutor for MeshDesktopExecutor {
         command: OverlayCommand,
     ) -> DesktopFuture<'a, Result<(), ActionError>> {
         Box::pin(async move {
+            if target.spoke_id != self.spoke_id {
+                return Err(ActionError::Platform {
+                    message: "desktop target spoke_id mismatch".to_string(),
+                });
+            }
             let task_id = self.alloc_task_id();
             let outcome = self
                 .mesh

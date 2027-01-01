@@ -9,6 +9,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 private let magicTag: Int64 = 0x4155_5441_524B_5931
+private let opaqueBlackColor: CGColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
 
 public typealias CaptureCallback = @convention(c) (
     UnsafeMutableRawPointer?,
@@ -107,11 +108,6 @@ private final class BridgeState: @unchecked Sendable {
     var overlayPanels: [String: NSPanel] = [:]
     var overlayItems: [String: OverlayItemDTO] = [:]
     var overlayDisplayMap: [String: UInt32] = [:]
-    var tapRunLoop: CFRunLoop?
-    var tapPort: CFMachPort?
-    var tapCtx: UnsafeMutableRawPointer?
-    var tapOnTakeover: TakeoverCallback?
-    var tapOnHotkey: TakeoverCallback?
 
     static let shared = BridgeState()
 
@@ -209,6 +205,10 @@ private final class SingleFireCaptureCallback: @unchecked Sendable {
         } else {
             callback(ctx, nil, 0, errCode)
         }
+    }
+
+    deinit {
+        fire(bytes: nil, errCode: 6)
     }
 }
 
@@ -508,18 +508,32 @@ private func axString(_ element: AXUIElement, _ attr: CFString) -> String? {
     return str
 }
 
+private func asAXUIElement(_ ref: CFTypeRef?) -> AXUIElement? {
+    guard let ref = ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return unsafeBitCast(ref, to: AXUIElement.self)
+}
+
+private func asAXValue(_ ref: CFTypeRef?) -> AXValue? {
+    guard let ref = ref, CFGetTypeID(ref) == AXValueGetTypeID() else {
+        return nil
+    }
+    return unsafeBitCast(ref, to: AXValue.self)
+}
+
 private func axRect(_ element: AXUIElement) -> RectDTO? {
     var posVal: CFTypeRef?
     var sizeVal: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posVal) == .success,
           AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeVal) == .success,
-          let pv = posVal, let sv = sizeVal else {
+          let pv = asAXValue(posVal), let sv = asAXValue(sizeVal) else {
         return nil
     }
     var pt = CGPoint.zero
     var sz = CGSize.zero
-    guard AXValueGetValue(pv as! AXValue, .cgPoint, &pt),
-          AXValueGetValue(sv as! AXValue, .cgSize, &sz) else {
+    guard AXValueGetValue(pv, .cgPoint, &pt),
+          AXValueGetValue(sv, .cgSize, &sz) else {
         return nil
     }
     return RectDTO(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
@@ -532,15 +546,43 @@ private func axBool(_ element: AXUIElement, _ attr: CFString) -> Bool? {
     return num.boolValue
 }
 
+public typealias TapReadyCallback = @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void
+
+private final class EventTapHandle: @unchecked Sendable {
+    let lock = NSLock()
+    let ctx: UnsafeMutableRawPointer?
+    let onTakeover: TakeoverCallback
+    let onHotkey: TakeoverCallback
+    var runLoop: CFRunLoop?
+    var port: CFMachPort?
+    var stopped = false
+
+    init(
+        ctx: UnsafeMutableRawPointer?,
+        onTakeover: @escaping TakeoverCallback,
+        onHotkey: @escaping TakeoverCallback
+    ) {
+        self.ctx = ctx
+        self.onTakeover = onTakeover
+        self.onHotkey = onHotkey
+    }
+}
+
 private func eventTapCallback(
     proxy: CGEventTapProxy,
     type: CGEventType,
     event: CGEvent,
     userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    let state = BridgeState.shared
+    guard let userInfo = userInfo else {
+        return Unmanaged.passUnretained(event)
+    }
+    let handle = Unmanaged<EventTapHandle>.fromOpaque(userInfo).takeUnretainedValue()
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let port = state.tapPort {
+        handle.lock.lock()
+        let port = handle.port
+        handle.lock.unlock()
+        if let port = port {
             CGEvent.tapEnable(tap: port, enable: true)
         }
         return Unmanaged.passUnretained(event)
@@ -553,15 +595,11 @@ private func eventTapCallback(
         let flags = event.flags
         let required: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
         if keyCode == 53 && flags.intersection(required) == required {
-            if let cb = state.tapOnHotkey {
-                cb(state.tapCtx)
-            }
+            handle.onHotkey(handle.ctx)
             return Unmanaged.passUnretained(event)
         }
     }
-    if let cb = state.tapOnTakeover {
-        cb(state.tapCtx)
-    }
+    handle.onTakeover(handle.ctx)
     return Unmanaged.passUnretained(event)
 }
 
@@ -755,14 +793,12 @@ public func autarky_macos_focused_element_json(
         let appEl = AXUIElementCreateApplication(pid)
         var winRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-           let w = winRef {
-            let winEl = w as! AXUIElement
+           let winEl = asAXUIElement(winRef) {
             windowTitle = axString(winEl, kAXTitleAttribute as CFString) ?? ""
         }
         var focRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focRef) == .success,
-           let f = focRef {
-            let focEl = f as! AXUIElement
+           let focEl = asAXUIElement(focRef) {
             role = axString(focEl, kAXRoleAttribute as CFString)
             elemBounds = axRect(focEl)
             if let settable = axBool(focEl, "AXEditable" as CFString) {
@@ -870,11 +906,36 @@ public func autarky_macos_capture_display(
         config.showsCursor = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = CGColorSpace.sRGB
+        config.backgroundColor = opaqueBlackColor
+        let ew = max(1.0, Double(outW))
+        let eh = max(1.0, Double(outH))
         if let sr = sourceRect {
-            config.sourceRect = sr
+            let origin = display.frame.origin
+            config.sourceRect = CGRect(
+                x: sr.origin.x - origin.x,
+                y: sr.origin.y - origin.y,
+                width: sr.size.width,
+                height: sr.size.height
+            )
+            config.destinationRect = CGRect(x: 0, y: 0, width: ew, height: eh)
+        } else {
+            let srcW = max(1.0, Double(display.frame.size.width))
+            let srcH = max(1.0, Double(display.frame.size.height))
+            let fit = min(ew / srcW, eh / srcH)
+            let contentW = min(srcW * fit, ew)
+            let contentH = min(srcH * fit, eh)
+            let contentX = max((ew - contentW) * 0.5, 0.0)
+            let contentY = max((eh - contentH) * 0.5, 0.0)
+            config.destinationRect = CGRect(
+                x: contentX,
+                y: contentY,
+                width: contentW,
+                height: contentH
+            )
         }
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, capError in
             guard let image = image, capError == nil else {
+                BridgeState.shared.invalidateContentCache()
                 once.fire(bytes: nil, errCode: 4)
                 return
             }
@@ -897,6 +958,36 @@ public func autarky_macos_hid_move(_ x: Double, _ y: Double) -> Int32 {
               mouseType: .mouseMoved,
               mouseCursorPosition: CGPoint(x: x, y: y),
               mouseButton: .left
+          ) else {
+        return 3
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: magicTag)
+    ev.post(tap: .cghidEventTap)
+    return 0
+}
+
+@_cdecl("autarky_macos_hid_mouse_drag")
+public func autarky_macos_hid_mouse_drag(_ x: Double, _ y: Double, _ button: UInt8) -> Int32 {
+    if !CGPreflightPostEventAccess() { return 1 }
+    let mouseButton: CGMouseButton
+    let eventType: CGEventType
+    switch button {
+    case 0:
+        mouseButton = .left
+        eventType = .leftMouseDragged
+    case 1:
+        mouseButton = .right
+        eventType = .rightMouseDragged
+    default:
+        mouseButton = .center
+        eventType = .otherMouseDragged
+    }
+    guard let src = makeTaggedSource(),
+          let ev = CGEvent(
+              mouseEventSource: src,
+              mouseType: eventType,
+              mouseCursorPosition: CGPoint(x: x, y: y),
+              mouseButton: mouseButton
           ) else {
         return 3
     }
@@ -971,7 +1062,7 @@ public func autarky_macos_hid_scroll(
 @_cdecl("autarky_macos_hid_key")
 public func autarky_macos_hid_key(_ keyCode: UInt16, _ flags: UInt64, _ isDown: Bool) -> Int32 {
     if !CGPreflightPostEventAccess() { return 1 }
-    if IsSecureEventInputEnabled() { return 2 }
+    if isDown && IsSecureEventInputEnabled() { return 2 }
     guard let src = makeTaggedSource(),
           let ev = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(keyCode), keyDown: isDown) else {
         return 3
@@ -1027,21 +1118,31 @@ public func autarky_macos_overlay_apply_json(
     return 0
 }
 
-@_cdecl("autarky_macos_event_tap_run")
-public func autarky_macos_event_tap_run(
+@_cdecl("autarky_macos_event_tap_create")
+public func autarky_macos_event_tap_create(
     _ ctx: UnsafeMutableRawPointer?,
     _ onTakeover: @escaping TakeoverCallback,
     _ onHotkey: @escaping TakeoverCallback
+) -> UnsafeMutableRawPointer {
+    let handle = EventTapHandle(ctx: ctx, onTakeover: onTakeover, onHotkey: onHotkey)
+    return Unmanaged.passRetained(handle).toOpaque()
+}
+
+@_cdecl("autarky_macos_event_tap_run_handle")
+public func autarky_macos_event_tap_run_handle(
+    _ handlePtr: UnsafeMutableRawPointer?,
+    _ readyCtx: UnsafeMutableRawPointer?,
+    _ onReady: @escaping TapReadyCallback
 ) -> Int32 {
+    guard let handlePtr = handlePtr else {
+        onReady(readyCtx, 3)
+        return 3
+    }
+    let handle = Unmanaged<EventTapHandle>.fromOpaque(handlePtr).takeUnretainedValue()
     if !CGPreflightListenEventAccess() {
+        onReady(readyCtx, 1)
         return 1
     }
-    let state = BridgeState.shared
-    state.lock.lock()
-    state.tapCtx = ctx
-    state.tapOnTakeover = onTakeover
-    state.tapOnHotkey = onHotkey
-    state.lock.unlock()
 
     let mask: CGEventMask =
         (1 << CGEventType.mouseMoved.rawValue)
@@ -1059,46 +1160,79 @@ public func autarky_macos_event_tap_run(
         | (1 << CGEventType.keyUp.rawValue)
         | (1 << CGEventType.flagsChanged.rawValue)
 
+    handle.lock.lock()
+    if handle.stopped {
+        handle.lock.unlock()
+        onReady(readyCtx, 0)
+        return 0
+    }
+    handle.lock.unlock()
+
     guard let tap = CGEvent.tapCreate(
         tap: .cgSessionEventTap,
         place: .headInsertEventTap,
         options: .listenOnly,
         eventsOfInterest: mask,
         callback: eventTapCallback,
-        userInfo: nil
+        userInfo: handlePtr
     ) else {
+        onReady(readyCtx, 2)
         return 2
     }
-    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+
+    guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+        onReady(readyCtx, 3)
+        return 3
+    }
+
     let rl = CFRunLoopGetCurrent()
-    state.lock.lock()
-    state.tapPort = tap
-    state.tapRunLoop = rl
-    state.lock.unlock()
+    handle.lock.lock()
+    if handle.stopped {
+        handle.lock.unlock()
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+        onReady(readyCtx, 0)
+        return 0
+    }
+    handle.port = tap
+    handle.runLoop = rl
+    handle.lock.unlock()
 
     CFRunLoopAddSource(rl, source, .commonModes)
     CGEvent.tapEnable(tap: tap, enable: true)
+    onReady(readyCtx, 0)
     CFRunLoopRun()
 
     CGEvent.tapEnable(tap: tap, enable: false)
     CFMachPortInvalidate(tap)
-    state.lock.lock()
-    state.tapPort = nil
-    state.tapRunLoop = nil
-    state.tapCtx = nil
-    state.tapOnTakeover = nil
-    state.tapOnHotkey = nil
-    state.lock.unlock()
+    handle.lock.lock()
+    handle.port = nil
+    handle.runLoop = nil
+    handle.lock.unlock()
     return 0
 }
 
-@_cdecl("autarky_macos_event_tap_stop")
-public func autarky_macos_event_tap_stop() {
-    let state = BridgeState.shared
-    state.lock.lock()
-    let rl = state.tapRunLoop
-    state.lock.unlock()
+@_cdecl("autarky_macos_event_tap_stop_handle")
+public func autarky_macos_event_tap_stop_handle(_ handlePtr: UnsafeMutableRawPointer?) {
+    guard let handlePtr = handlePtr else { return }
+    let handle = Unmanaged<EventTapHandle>.fromOpaque(handlePtr).takeUnretainedValue()
+    handle.lock.lock()
+    handle.stopped = true
+    let rl = handle.runLoop
+    handle.lock.unlock()
     if let rl = rl {
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            CFRunLoopStop(rl)
+        }
+        CFRunLoopWakeUp(rl)
         CFRunLoopStop(rl)
     }
+}
+
+@_cdecl("autarky_macos_event_tap_destroy_handle")
+public func autarky_macos_event_tap_destroy_handle(_ handlePtr: UnsafeMutableRawPointer?) {
+    guard let handlePtr = handlePtr else { return }
+    Unmanaged<EventTapHandle>.fromOpaque(handlePtr).release()
 }

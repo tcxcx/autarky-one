@@ -77,6 +77,12 @@ impl DesktopActuator for WindowsDesktopActuator {
         })
     }
 
+    fn drag_pointer(&self, _point: GlobalCgPoint, _button: MouseButton) -> Result<(), ActionError> {
+        Err(ActionError::Platform {
+            message: "win32 sendinput backend not connected".to_string(),
+        })
+    }
+
     fn mouse_button(
         &self,
         _point: GlobalCgPoint,

@@ -151,7 +151,9 @@ fn held_input_guard_releases_lifo_on_drop_and_bypasses_kill_switch() {
         guard
             .push_key(NamedKey::Shift, KeyModifiers::default())
             .expect("shift down");
-        guard.push_mouse(MouseButton::Left, pt).expect("mouse down");
+        guard
+            .push_mouse(MouseButton::Left, pt, 1)
+            .expect("mouse down");
         ks.trip(HaltSource::LocalHotkey);
     }
     let events = host.events();
@@ -723,13 +725,207 @@ async fn mesh_capabilities_updated_and_user_takeover_push_events() {
     handle.shutdown();
 }
 
+#[tokio::test]
+async fn click_double_and_triple_emit_incrementing_click_count() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, target) = make_session(host.clone(), ks);
+
+    let res = session
+        .execute_action(
+            &target,
+            DesktopAction::Click {
+                point: GlobalCgPoint { x: 200.0, y: 200.0 },
+                button: MouseButton::Left,
+                count: 2,
+            },
+        )
+        .await
+        .expect("double click");
+    assert!(res.ok);
+
+    let counts: Vec<(bool, u8)> = host
+        .events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            FakeInputEvent::MouseButton {
+                is_down,
+                click_count,
+                ..
+            } => Some((is_down, click_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, vec![(true, 1), (false, 1), (true, 2), (false, 2)]);
+}
+
+#[tokio::test]
+async fn drag_posts_button_aware_drag_move_events() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, target) = make_session(host.clone(), ks);
+
+    let res = session
+        .execute_action(
+            &target,
+            DesktopAction::Drag {
+                from: GlobalCgPoint { x: 100.0, y: 100.0 },
+                to: GlobalCgPoint { x: 250.0, y: 250.0 },
+                button: MouseButton::Right,
+                steps: 3,
+            },
+        )
+        .await
+        .expect("right drag");
+    assert!(res.ok);
+
+    let drag_buttons: Vec<MouseButton> = host
+        .events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            FakeInputEvent::DragMove { button, .. } => Some(button),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drag_buttons,
+        vec![MouseButton::Right, MouseButton::Right, MouseButton::Right]
+    );
+}
+
+#[tokio::test]
+async fn held_inputs_release_lifo_when_non_drag_action_hits_halt_or_takeover() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, target) = make_session(host.clone(), ks.clone());
+
+    session
+        .execute_action(
+            &target,
+            DesktopAction::KeyDown {
+                key: NamedKey::Shift,
+            },
+        )
+        .await
+        .expect("shift down");
+    ks.trip(HaltSource::UiButton);
+    let halted = session
+        .execute_action(
+            &target,
+            DesktopAction::MovePointer {
+                point: GlobalCgPoint { x: 300.0, y: 300.0 },
+            },
+        )
+        .await
+        .expect("move pointer while halted");
+    assert!(!halted.ok);
+    assert_eq!(halted.error, Some(autarky_core::desktop::ActionError::Halted));
+    assert!(halted.held_state.held.is_empty());
+    assert!(matches!(
+        host.events().last(),
+        Some(FakeInputEvent::Key {
+            key: NamedKey::Shift,
+            is_down: false,
+            ..
+        })
+    ));
+
+    let host_t = FakeDesktopHost::new();
+    let ks_t = KillSwitchLatch::new();
+    let (session_t, target_t) = make_session(host_t.clone(), ks_t);
+    let counter_t = session_t.takeover_counter();
+    session_t
+        .execute_action(
+            &target_t,
+            DesktopAction::KeyDown {
+                key: NamedKey::Shift,
+            },
+        )
+        .await
+        .expect("shift down");
+    host_t.with_state(|s| {
+        s.bump_takeover_on_move = Some((1, counter_t));
+    });
+    let takeover = session_t
+        .execute_action(
+            &target_t,
+            DesktopAction::Drag {
+                from: GlobalCgPoint { x: 100.0, y: 100.0 },
+                to: GlobalCgPoint { x: 310.0, y: 310.0 },
+                button: MouseButton::Left,
+                steps: 3,
+            },
+        )
+        .await
+        .expect("drag with takeover");
+    assert!(!takeover.ok);
+    assert_eq!(
+        takeover.error,
+        Some(autarky_core::desktop::ActionError::UserTakeover)
+    );
+    assert!(takeover.held_state.held.is_empty());
+    assert!(host_t.events().iter().any(|ev| matches!(
+        ev,
+        FakeInputEvent::Key {
+            key: NamedKey::Shift,
+            is_down: false,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn mesh_desktop_executor_rejects_mismatched_spoke_id() {
+    let brain_id = PeerIdentity::generate();
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id,
+        PeerAllowlist::new(),
+        PairTokenLedger::new(),
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn"));
+    let exec = MeshDesktopExecutor::new(
+        Arc::clone(&mesh_handle),
+        SpokeId::parse("spoke-expected").expect("spoke"),
+        Duration::from_secs(2),
+        Arc::new(SecretRedactor::with_default_blocklist()),
+    );
+    let wrong_target = DesktopTarget::new(
+        SpokeId::parse("spoke-other").expect("other"),
+        DisplayId(1),
+        SessionBootId::parse("boot-01").expect("boot"),
+    );
+    assert!(exec.observe_display(&wrong_target, None, 640, 360).await.is_err());
+    assert!(exec.inspect_focus(&wrong_target).await.is_err());
+    assert!(exec
+        .execute_action(
+            &wrong_target,
+            DesktopAction::MovePointer {
+                point: GlobalCgPoint { x: 10.0, y: 10.0 }
+            }
+        )
+        .await
+        .is_err());
+    assert!(exec
+        .update_overlay(&wrong_target, OverlayCommand::ClearAll)
+        .await
+        .is_err());
+    drop(exec);
+    drop(mesh_handle);
+}
+
 #[cfg(target_os = "macos")]
 #[ignore]
 #[tokio::test]
 async fn live_macos_sc_capture_and_permissions() {
-    use autarky_runtime::desktop::macos::MacOsDesktopObserver;
+    use autarky_runtime::desktop::macos::{MacOsDesktopObserver, MacOsTakeoverMonitor};
     use autarky_runtime::desktop::DesktopObserver;
     use autarky_runtime::screen::parse_jpeg_dimensions;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     let observer = MacOsDesktopObserver;
     let perms = observer.probe_permissions();
@@ -757,5 +953,68 @@ async fn live_macos_sc_capture_and_permissions() {
         assert_eq!(&captured.jpeg_bytes[..2], &[0xFF, 0xD8]);
         let dims = parse_jpeg_dimensions(&captured.jpeg_bytes).expect("jpeg dims");
         assert_eq!(dims, (640, 360));
+
+        let mut py = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, io; from PIL import Image; im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('RGB'); w,h=im.size; px=im.load(); col_black=lambda x: all(max(px[x,y])<12 for y in range(h)); left=0\nwhile left<w and col_black(left): left+=1\nright=0\nwhile right<w and col_black(w-1-right): right+=1\nprint(f'{left},{right}')",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn python3 letterbox check");
+        py.stdin
+            .take()
+            .expect("stdin")
+            .write_all(&captured.jpeg_bytes)
+            .expect("write jpeg");
+        let out = py.wait_with_output().expect("wait python3");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut parts = text.split(',');
+        let left_cols: i32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let right_cols: i32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        eprintln!("letterbox_bars left={left_cols} right={right_cols}");
+        assert!((left_cols - right_cols).abs() <= 2);
+
+        if let Some(secondary) = displays.iter().find(|d| !d.is_primary) {
+            let crop = GlobalCgRect {
+                x: secondary.bounds.x + 100.0,
+                y: secondary.bounds.y + 100.0,
+                width: 320.0_f64.min(secondary.bounds.width - 100.0).max(64.0),
+                height: 240.0_f64.min(secondary.bounds.height - 100.0).max(64.0),
+            };
+            let sec_cap = observer
+                .capture_region(
+                    secondary.display_id,
+                    Some(crop),
+                    320,
+                    240,
+                    &[],
+                )
+                .await
+                .expect("secondary display sourceRect crop must succeed");
+            assert_eq!(
+                parse_jpeg_dimensions(&sec_cap.jpeg_bytes),
+                Some((320, 240))
+            );
+            eprintln!(
+                "secondary_crop_ok display={:?} bytes={}",
+                secondary.display_id,
+                sec_cap.jpeg_bytes.len()
+            );
+        }
+    }
+
+    if perms.listen_input == PermissionState::Granted {
+        for _ in 0..5 {
+            let mon = MacOsTakeoverMonitor::start(
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                KillSwitchLatch::new(),
+            )
+            .expect("start takeover monitor");
+            drop(mon);
+        }
+        eprintln!("event_tap_rapid_start_drop_ok=5");
     }
 }

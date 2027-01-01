@@ -141,6 +141,10 @@ impl DesktopActuator for LinuxDesktopActuator {
         Err(self.unavailable())
     }
 
+    fn drag_pointer(&self, _point: GlobalCgPoint, _button: MouseButton) -> Result<(), ActionError> {
+        Err(self.unavailable())
+    }
+
     fn mouse_button(
         &self,
         _point: GlobalCgPoint,

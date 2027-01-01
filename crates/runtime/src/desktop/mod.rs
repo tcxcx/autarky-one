@@ -77,6 +77,7 @@ pub trait DesktopObserver: Send + Sync {
 
 pub trait DesktopActuator: Send + Sync {
     fn move_pointer(&self, point: GlobalCgPoint) -> Result<(), ActionError>;
+    fn drag_pointer(&self, point: GlobalCgPoint, button: MouseButton) -> Result<(), ActionError>;
     fn mouse_button(
         &self,
         point: GlobalCgPoint,
@@ -280,6 +281,11 @@ struct UnsupportedActuator;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl DesktopActuator for UnsupportedActuator {
     fn move_pointer(&self, _point: GlobalCgPoint) -> Result<(), ActionError> {
+        Err(ActionError::Platform {
+            message: "unsupported platform".to_string(),
+        })
+    }
+    fn drag_pointer(&self, _point: GlobalCgPoint, _button: MouseButton) -> Result<(), ActionError> {
         Err(ActionError::Platform {
             message: "unsupported platform".to_string(),
         })

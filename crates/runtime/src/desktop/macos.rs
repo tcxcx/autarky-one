@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 type CaptureCallback = extern "C" fn(*mut c_void, *const u8, usize, i32);
 type TakeoverCallback = extern "C" fn(*mut c_void);
+type TapReadyCallback = extern "C" fn(*mut c_void, i32);
 
 extern "C" {
     fn autarky_macos_is_gui_session() -> bool;
@@ -48,6 +49,7 @@ extern "C" {
         callback: CaptureCallback,
     );
     fn autarky_macos_hid_move(x: f64, y: f64) -> i32;
+    fn autarky_macos_hid_mouse_drag(x: f64, y: f64, button: u8) -> i32;
     fn autarky_macos_hid_mouse_button(
         x: f64,
         y: f64,
@@ -59,12 +61,18 @@ extern "C" {
     fn autarky_macos_hid_key(key_code: u16, flags: u64, is_down: bool) -> i32;
     fn autarky_macos_hid_type_utf16(units: *const u16, len: usize) -> i32;
     fn autarky_macos_overlay_apply_json(json_ptr: *const u8, json_len: usize) -> i32;
-    fn autarky_macos_event_tap_run(
+    fn autarky_macos_event_tap_create(
         ctx: *mut c_void,
         on_takeover: TakeoverCallback,
         on_hotkey: TakeoverCallback,
+    ) -> *mut c_void;
+    fn autarky_macos_event_tap_run_handle(
+        handle_ptr: *mut c_void,
+        ready_ctx: *mut c_void,
+        on_ready: TapReadyCallback,
     ) -> i32;
-    fn autarky_macos_event_tap_stop();
+    fn autarky_macos_event_tap_stop_handle(handle_ptr: *mut c_void);
+    fn autarky_macos_event_tap_destroy_handle(handle_ptr: *mut c_void);
 }
 
 pub fn is_gui_session() -> bool {
@@ -543,6 +551,15 @@ impl DesktopActuator for MacOsDesktopActuator {
         map_hid_code(unsafe { autarky_macos_hid_move(point.x, point.y) })
     }
 
+    fn drag_pointer(&self, point: GlobalCgPoint, button: MouseButton) -> Result<(), ActionError> {
+        let code = match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+        };
+        map_hid_code(unsafe { autarky_macos_hid_mouse_drag(point.x, point.y, code) })
+    }
+
     fn mouse_button(
         &self,
         point: GlobalCgPoint,
@@ -636,9 +653,37 @@ extern "C" fn on_hotkey_cb(ctx: *mut c_void) {
     state.takeover_gen.fetch_add(1, Ordering::AcqRel);
 }
 
-pub struct MacOsTakeoverMonitor {
-    handle: Option<JoinHandle<()>>,
+struct TapReadySignal {
+    state: std::sync::Mutex<Option<i32>>,
+    cvar: std::sync::Condvar,
 }
+
+extern "C" fn on_tap_ready_cb(ctx: *mut c_void, status: i32) {
+    if ctx.is_null() {
+        return;
+    }
+    let signal = unsafe { &*(ctx as *const TapReadySignal) };
+    if let Ok(mut guard) = signal.state.lock() {
+        if guard.is_none() {
+            *guard = Some(status);
+            signal.cvar.notify_all();
+        }
+    }
+}
+
+struct TapHandlePtr(*mut c_void);
+
+unsafe impl Send for TapHandlePtr {}
+unsafe impl Sync for TapHandlePtr {}
+
+pub struct MacOsTakeoverMonitor {
+    tap_handle: TapHandlePtr,
+    ctx_ptr: *mut TapContext,
+    thread: Option<JoinHandle<()>>,
+}
+
+unsafe impl Send for MacOsTakeoverMonitor {}
+unsafe impl Sync for MacOsTakeoverMonitor {}
 
 impl MacOsTakeoverMonitor {
     pub fn start(
@@ -651,40 +696,97 @@ impl MacOsTakeoverMonitor {
                 permission: "listen_input".to_string(),
             });
         }
-        let handle = std::thread::Builder::new()
+        let ctx_ptr = Box::into_raw(Box::new(TapContext {
+            takeover_gen,
+            kill_switch,
+        }));
+        let raw_handle = unsafe {
+            autarky_macos_event_tap_create(ctx_ptr as *mut c_void, on_takeover_cb, on_hotkey_cb)
+        };
+        let tap_handle = TapHandlePtr(raw_handle);
+        let ready = Arc::new(TapReadySignal {
+            state: std::sync::Mutex::new(None),
+            cvar: std::sync::Condvar::new(),
+        });
+        let ready_thread = Arc::clone(&ready);
+        let handle_usize = raw_handle as usize;
+
+        let thread = match std::thread::Builder::new()
             .name("autarky-macos-event-tap".to_string())
             .spawn(move || {
-                let ctx = Box::into_raw(Box::new(TapContext {
-                    takeover_gen,
-                    kill_switch,
-                }));
-                let _ = unsafe {
-                    autarky_macos_event_tap_run(ctx as *mut c_void, on_takeover_cb, on_hotkey_cb)
+                let code = unsafe {
+                    autarky_macos_event_tap_run_handle(
+                        handle_usize as *mut c_void,
+                        Arc::as_ptr(&ready_thread) as *mut c_void,
+                        on_tap_ready_cb,
+                    )
                 };
-                unsafe {
-                    drop(Box::from_raw(ctx));
+                if let Ok(mut guard) = ready_thread.state.lock() {
+                    if guard.is_none() {
+                        *guard = Some(code);
+                        ready_thread.cvar.notify_all();
+                    }
                 }
-            })
-            .map_err(|err| ActionError::Platform {
-                message: format!("failed to spawn event tap thread: {err}"),
-            })?;
+            }) {
+            Ok(t) => t,
+            Err(err) => {
+                unsafe {
+                    autarky_macos_event_tap_destroy_handle(tap_handle.0);
+                    drop(Box::from_raw(ctx_ptr));
+                }
+                return Err(ActionError::Platform {
+                    message: format!("failed to spawn event tap thread: {err}"),
+                });
+            }
+        };
+
+        let status = {
+            let mut guard = ready.state.lock().expect("tap ready lock poisoned");
+            while guard.is_none() {
+                guard = ready.cvar.wait(guard).expect("tap ready wait poisoned");
+            }
+            guard.unwrap_or(3)
+        };
+        if status != 0 {
+            unsafe { autarky_macos_event_tap_stop_handle(tap_handle.0) };
+            let _ = thread.join();
+            unsafe {
+                autarky_macos_event_tap_destroy_handle(tap_handle.0);
+                drop(Box::from_raw(ctx_ptr));
+            }
+            return Err(match status {
+                1 => ActionError::PermissionDenied {
+                    permission: "listen_input".to_string(),
+                },
+                _ => ActionError::Platform {
+                    message: format!("macos event tap failed with code {status}"),
+                },
+            });
+        }
+
         Ok(Self {
-            handle: Some(handle),
+            tap_handle,
+            ctx_ptr,
+            thread: Some(thread),
         })
     }
 }
 
 impl TakeoverMonitor for MacOsTakeoverMonitor {
     fn stop(&self) {
-        unsafe { autarky_macos_event_tap_stop() }
+        unsafe { autarky_macos_event_tap_stop_handle(self.tap_handle.0) }
     }
 }
 
 impl Drop for MacOsTakeoverMonitor {
     fn drop(&mut self) {
-        unsafe { autarky_macos_event_tap_stop() }
-        if let Some(handle) = self.handle.take() {
+        unsafe { autarky_macos_event_tap_stop_handle(self.tap_handle.0) }
+        if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        unsafe {
+            autarky_macos_event_tap_destroy_handle(self.tap_handle.0);
+            drop(Box::from_raw(self.ctx_ptr));
         }
     }
 }

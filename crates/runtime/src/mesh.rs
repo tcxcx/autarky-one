@@ -2605,4 +2605,20 @@ mod tests {
         .expect_err("sha mismatch must fail decode");
         assert!(matches!(bad_sha_err, MeshError::Protocol(_)));
     }
+
+    #[test]
+    fn mesh_capabilities_deserializes_legacy_json_with_defaults() {
+        let legacy = r#"{ "tier": "tier_b_edge_sbc", "profile": "edge" }"#;
+        let caps: MeshCapabilities =
+            serde_json::from_str(legacy).expect("legacy capabilities must deserialize");
+        assert_eq!(caps.tier, DeviceTier::TierBEdgeSbc);
+        assert_eq!(caps.profile, "edge");
+        assert!(caps.window_system.is_none());
+        assert!(caps.session_boot_id.is_none());
+        assert!(caps.displays.is_empty());
+        assert!(!caps.can_capture_screen);
+        assert!(!caps.can_inject_input);
+        assert!(!caps.can_render_overlay);
+        assert!(caps.keyboard_layout.is_none());
+    }
 }

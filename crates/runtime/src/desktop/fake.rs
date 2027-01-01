@@ -15,6 +15,10 @@ pub enum FakeInputEvent {
     Move {
         point: GlobalCgPoint,
     },
+    DragMove {
+        point: GlobalCgPoint,
+        button: MouseButton,
+    },
     MouseButton {
         point: GlobalCgPoint,
         button: MouseButton,
@@ -289,6 +293,53 @@ impl DesktopActuator for FakeDesktopHost {
             if !should_panic && !should_fail {
                 guard.cursor = point;
                 guard.events.push(FakeInputEvent::Move { point });
+            }
+            (bump, trip, should_panic, should_fail)
+        };
+        if let Some(counter) = bump {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(ks) = trip {
+            ks.trip(autarky_core::fleet::HaltSource::LocalHotkey);
+        }
+        if should_panic {
+            panic!("simulated mid-drag panic");
+        }
+        if should_fail {
+            return Err(ActionError::Platform {
+                message: "simulated move failure".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn drag_pointer(&self, point: GlobalCgPoint, button: MouseButton) -> Result<(), ActionError> {
+        let (bump, trip, should_panic, should_fail) = {
+            let mut guard = self.state.lock().expect("fake desktop lock poisoned");
+            if guard.permissions.post_input != PermissionState::Granted {
+                return Err(ActionError::PermissionDenied {
+                    permission: "post_input".to_string(),
+                });
+            }
+            guard.move_count += 1;
+            let idx = guard.move_count;
+            let bump = guard
+                .bump_takeover_on_move
+                .as_ref()
+                .filter(|(target, _)| *target == idx)
+                .map(|(_, c)| Arc::clone(c));
+            let trip = guard
+                .trip_kill_switch_on_move
+                .as_ref()
+                .filter(|(target, _)| *target == idx)
+                .map(|(_, ks)| ks.clone());
+            let should_panic = guard.panic_on_move == Some(idx);
+            let should_fail = guard.fail_after_move_count == Some(idx);
+            if !should_panic && !should_fail {
+                guard.cursor = point;
+                guard
+                    .events
+                    .push(FakeInputEvent::DragMove { point, button });
             }
             (bump, trip, should_panic, should_fail)
         };
