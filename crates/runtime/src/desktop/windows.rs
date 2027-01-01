@@ -4,8 +4,9 @@ use crate::desktop::{
 };
 use crate::desktop_cross_os::{
     encode_baseline_jpeg_rgb24, named_key_to_win32_vk, normalize_win32_virtual_desktop_point,
-    paint_rgb24_black_boxes, parse_nvidia_smi_vram_mib, parse_win32_keyboard_layout_id,
-    scale_letterbox_rgb24, win32_vk_is_extended, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
+    ordered_modifier_keys_down, ordered_modifier_keys_up, paint_rgb24_black_boxes,
+    parse_nvidia_smi_vram_mib, parse_win32_keyboard_layout_id, scale_letterbox_rgb24,
+    win32_vk_is_extended, ModifierLatch, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
 };
 use crate::screen::is_private_window_title;
 use autarky_core::desktop::{
@@ -51,10 +52,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostThreadMessageW, RegisterClassExW,
+    IsWindowVisible, PeekMessageW, PostThreadMessageW, RegisterClassExW,
     SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW,
     ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LWA_COLORKEY, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
+    LWA_COLORKEY, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
@@ -234,7 +235,7 @@ unsafe extern "system" fn enum_monitor_cb(
     lparam: LPARAM,
 ) -> i32 {
     let state = unsafe { &mut *(lparam as *mut EnumMonitorState) };
-    let mut info: MONITORINFOEXW = std::mem::zeroed();
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let ok = unsafe {
         GetMonitorInfoW(
@@ -461,11 +462,7 @@ impl DesktopObserver for WindowsDesktopObserver {
         PermissionPosture {
             screen_recording: PermissionState::Granted,
             accessibility: PermissionState::Granted,
-            post_input: if elevated_blocked {
-                PermissionState::Denied
-            } else {
-                PermissionState::Granted
-            },
+            post_input: PermissionState::Granted,
             listen_input: PermissionState::Granted,
             portal_remote_desktop: PermissionState::NotApplicable,
             elevated_uipi_restricted: elevated_blocked,
@@ -551,7 +548,7 @@ impl DesktopObserver for WindowsDesktopObserver {
             role: Some("window".to_string()),
             editability: FocusEditability::Unknown,
             value_preview: None,
-            secure_input_enabled: is_foreground_uipi_blocked(),
+            secure_input_enabled: false,
             element_bounds,
             private_browsing,
         })
@@ -579,7 +576,7 @@ impl DesktopObserver for WindowsDesktopObserver {
     }
 
     fn is_secure_event_input_enabled(&self) -> bool {
-        is_foreground_uipi_blocked()
+        false
     }
 
     fn capture_region<'a>(
@@ -590,72 +587,77 @@ impl DesktopObserver for WindowsDesktopObserver {
         out_height: u32,
         black_boxes_px: &'a [CapturePixelRect],
     ) -> DesktopFuture<'a, Result<CapturedDesktopImage, ActionError>> {
-        let displays = self.list_displays();
         let boxes = black_boxes_px.to_vec();
         Box::pin(async move {
-            let displays = displays?;
-            let display = displays
-                .into_iter()
-                .find(|d| d.display_id == display_id)
-                .ok_or(ActionError::DisplayUnavailable { display_id })?;
-            let is_crop = source_rect.is_some();
-            let rect = match source_rect {
-                Some(req) => req
-                    .intersect(display.bounds)
-                    .ok_or(ActionError::OutOfBounds)?,
-                None => display.bounds,
-            };
-            let src_x = rect.x.floor() as i32;
-            let src_y = rect.y.floor() as i32;
-            let src_w = rect.width.ceil().max(1.0) as u32;
-            let src_h = rect.height.ceil().max(1.0) as u32;
-            let rgb = capture_gdi_rgb24(src_x, src_y, src_w, src_h)?;
-            let target_w = out_width.max(1);
-            let target_h = out_height.max(1);
-            let (cx, cy, cw, ch) = if is_crop {
-                (0, 0, target_w, target_h)
-            } else {
-                let tf = FrameTransform::for_letterboxed_overview(
-                    display.bounds,
-                    target_w,
-                    target_h,
-                    display.scale_factor.max(1.0),
-                )
-                .map_err(|_| ActionError::Platform {
-                    message: "invalid letterbox transform".to_string(),
-                })?;
-                let c = tf.content_rect_in_encoded;
-                (
-                    c.x.round().max(0.0) as u32,
-                    c.y.round().max(0.0) as u32,
-                    c.width.round().max(1.0) as u32,
-                    c.height.round().max(1.0) as u32,
-                )
-            };
-            let mut scaled = scale_letterbox_rgb24(
-                &rgb,
-                Rgb24Size {
-                    width: src_w,
-                    height: src_h,
-                },
-                Rgb24Size {
+            tokio::task::spawn_blocking(move || {
+                let displays = WindowsDesktopObserver.list_displays()?;
+                let display = displays
+                    .into_iter()
+                    .find(|d| d.display_id == display_id)
+                    .ok_or(ActionError::DisplayUnavailable { display_id })?;
+                let is_crop = source_rect.is_some();
+                let rect = match source_rect {
+                    Some(req) => req
+                        .intersect(display.bounds)
+                        .ok_or(ActionError::OutOfBounds)?,
+                    None => display.bounds,
+                };
+                let src_x = rect.x.floor() as i32;
+                let src_y = rect.y.floor() as i32;
+                let src_w = rect.width.ceil().max(1.0) as u32;
+                let src_h = rect.height.ceil().max(1.0) as u32;
+                let rgb = capture_gdi_rgb24(src_x, src_y, src_w, src_h)?;
+                let target_w = out_width.max(1);
+                let target_h = out_height.max(1);
+                let (cx, cy, cw, ch) = if is_crop {
+                    (0, 0, target_w, target_h)
+                } else {
+                    let tf = FrameTransform::for_letterboxed_overview(
+                        display.bounds,
+                        target_w,
+                        target_h,
+                        display.scale_factor.max(1.0),
+                    )
+                    .map_err(|_| ActionError::Platform {
+                        message: "invalid letterbox transform".to_string(),
+                    })?;
+                    let c = tf.content_rect_in_encoded;
+                    (
+                        c.x.round().max(0.0) as u32,
+                        c.y.round().max(0.0) as u32,
+                        c.width.round().max(1.0) as u32,
+                        c.height.round().max(1.0) as u32,
+                    )
+                };
+                let mut scaled = scale_letterbox_rgb24(
+                    &rgb,
+                    Rgb24Size {
+                        width: src_w,
+                        height: src_h,
+                    },
+                    Rgb24Size {
+                        width: target_w,
+                        height: target_h,
+                    },
+                    CapturePixelRect {
+                        x: cx,
+                        y: cy,
+                        width: cw,
+                        height: ch,
+                    },
+                );
+                paint_rgb24_black_boxes(&mut scaled, target_w, target_h, &boxes);
+                let jpeg_bytes = encode_baseline_jpeg_rgb24(&scaled, target_w, target_h)?;
+                Ok(CapturedDesktopImage {
+                    jpeg_bytes,
                     width: target_w,
                     height: target_h,
-                },
-                CapturePixelRect {
-                    x: cx,
-                    y: cy,
-                    width: cw,
-                    height: ch,
-                },
-            );
-            paint_rgb24_black_boxes(&mut scaled, target_w, target_h, &boxes);
-            let jpeg_bytes = encode_baseline_jpeg_rgb24(&scaled, target_w, target_h)?;
-            Ok(CapturedDesktopImage {
-                jpeg_bytes,
-                width: target_w,
-                height: target_h,
+                })
             })
+            .await
+            .map_err(|err| ActionError::Platform {
+                message: format!("win32 capture task failed: {err}"),
+            })?
         })
     }
 }
@@ -718,6 +720,29 @@ fn ensure_not_uipi_blocked() -> Result<(), ActionError> {
 fn normalized_point(point: GlobalCgPoint) -> Result<(i32, i32), ActionError> {
     let (ox, oy, vw, vh) = virtual_desktop_bounds();
     normalize_win32_virtual_desktop_point(point, ox, oy, vw, vh)
+}
+
+fn win32_modifier_latch() -> &'static Mutex<ModifierLatch> {
+    static LATCH: OnceLock<Mutex<ModifierLatch>> = OnceLock::new();
+    LATCH.get_or_init(|| Mutex::new(ModifierLatch::default()))
+}
+
+fn win32_modifier_vk(key: NamedKey) -> (u16, u32) {
+    match key {
+        NamedKey::Command => (named_key_to_win32_vk(NamedKey::Command), KEYEVENTF_EXTENDEDKEY),
+        NamedKey::Control => (VK_CONTROL, 0),
+        NamedKey::Alt => (VK_MENU, 0),
+        NamedKey::Shift => (VK_SHIFT, 0),
+        other => {
+            let vk = named_key_to_win32_vk(other);
+            let ext = if win32_vk_is_extended(vk) {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                0
+            };
+            (vk, ext)
+        }
+    }
 }
 
 pub struct WindowsDesktopActuator;
@@ -795,28 +820,24 @@ impl DesktopActuator for WindowsDesktopActuator {
         if !is_down {
             flags |= KEYEVENTF_KEYUP;
         }
-        let mut mods = Vec::with_capacity(4);
-        if modifiers.command {
-            mods.push((named_key_to_win32_vk(NamedKey::Command), KEYEVENTF_EXTENDEDKEY));
-        }
-        if modifiers.control {
-            mods.push((VK_CONTROL, 0));
-        }
-        if modifiers.alt {
-            mods.push((VK_MENU, 0));
-        }
-        if modifiers.shift {
-            mods.push((VK_SHIFT, 0));
-        }
-        let mut batch = Vec::with_capacity(mods.len() + 1);
+        let mut batch = Vec::with_capacity(5);
         if is_down {
-            for (mvk, mflags) in mods {
+            if let Ok(mut latch) = win32_modifier_latch().lock() {
+                latch.record_key_down(key, modifiers);
+            }
+            for mkey in ordered_modifier_keys_down(modifiers) {
+                let (mvk, mflags) = win32_modifier_vk(mkey);
                 batch.push(key_input(mvk, 0, mflags));
             }
             batch.push(key_input(vk, 0, flags));
         } else {
+            let release_mods = win32_modifier_latch()
+                .lock()
+                .map(|mut latch| latch.take_release_modifiers(key, modifiers))
+                .unwrap_or(modifiers);
             batch.push(key_input(vk, 0, flags));
-            for (mvk, mflags) in mods.into_iter().rev() {
+            for mkey in ordered_modifier_keys_up(release_mods) {
+                let (mvk, mflags) = win32_modifier_vk(mkey);
                 batch.push(key_input(mvk, 0, mflags | KEYEVENTF_KEYUP));
             }
         }
@@ -863,7 +884,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if !hdc.is_null() {
                 let bg = unsafe { CreateSolidBrush(OVERLAY_CHROMA_KEY) };
@@ -1192,6 +1213,10 @@ fn overlay_thread() -> Option<u32> {
                         hIconSm: std::ptr::null_mut(),
                     };
                     let atom = unsafe { RegisterClassExW(&wc) };
+                    let mut msg: MSG = unsafe { std::mem::zeroed() };
+                    unsafe {
+                        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                    }
                     let tid = unsafe { GetCurrentThreadId() };
                     {
                         let (lock, cvar) = &*ready_bg;
@@ -1203,7 +1228,6 @@ fn overlay_thread() -> Option<u32> {
                     if atom == 0 {
                         return;
                     }
-                    let mut msg: MSG = unsafe { std::mem::zeroed() };
                     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
                         if msg.message == WM_OVERLAY_SYNC {
                             sync_overlay_windows(&class_name);
@@ -1390,6 +1414,10 @@ impl WindowsTakeoverMonitor {
                     unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) };
                 let key_hook: HHOOK =
                     unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_key_proc), hmod, 0) };
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                unsafe {
+                    PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
                 let tid = unsafe { GetCurrentThreadId() };
                 let ok = !mouse_hook.is_null() && !key_hook.is_null();
                 {
@@ -1400,7 +1428,6 @@ impl WindowsTakeoverMonitor {
                     }
                 }
                 if ok {
-                    let mut msg: MSG = unsafe { std::mem::zeroed() };
                     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
                         unsafe {
                             TranslateMessage(&msg);

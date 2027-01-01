@@ -3,9 +3,10 @@ use crate::desktop::{
 };
 use crate::desktop_cross_os::{
     encode_baseline_jpeg_rgb24, named_key_to_linux_evdev_code, named_key_to_xkb_or_linux_name,
-    paint_rgb24_black_boxes, parse_hyprland_clients_json, parse_hyprland_cursorpos,
-    parse_hyprland_monitors_json, parse_linux_drm_vram_bytes, parse_nvidia_smi_vram_mib,
-    parse_ppm_p6_rgb24, scale_letterbox_rgb24, Rgb24Size,
+    ordered_modifier_keys_down, ordered_modifier_keys_up, paint_rgb24_black_boxes,
+    parse_hyprland_clients_json, parse_hyprland_cursorpos, parse_hyprland_monitors_json,
+    parse_linux_drm_vram_bytes, parse_nvidia_smi_vram_mib, parse_ppm_p6_rgb24,
+    parse_xrandr_geometry, scale_letterbox_rgb24, ModifierLatch, Rgb24Size,
 };
 use crate::screen::is_private_window_title;
 use autarky_core::desktop::{
@@ -18,6 +19,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+const LINUX_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn detect_window_system() -> WindowSystem {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
@@ -58,12 +62,17 @@ fn run_stdout(bin: &str, args: &[&str]) -> Result<String, ActionError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn run_bytes(bin: &str, args: &[&str]) -> Result<Vec<u8>, ActionError> {
-    let output = Command::new(bin).args(args).output().map_err(|err| {
-        ActionError::Platform {
+async fn run_bytes_async(bin: &str, args: &[&str]) -> Result<Vec<u8>, ActionError> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args).kill_on_drop(true);
+    let output = tokio::time::timeout(LINUX_CMD_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| ActionError::Platform {
+            message: format!("{bin} timed out after {LINUX_CMD_TIMEOUT:?}"),
+        })?
+        .map_err(|err| ActionError::Platform {
             message: format!("{bin} unavailable: {err}"),
-        }
-    })?;
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ActionError::Platform {
@@ -71,6 +80,11 @@ fn run_bytes(bin: &str, args: &[&str]) -> Result<Vec<u8>, ActionError> {
         });
     }
     Ok(output.stdout)
+}
+
+async fn run_stdout_async(bin: &str, args: &[&str]) -> Result<String, ActionError> {
+    let bytes = run_bytes_async(bin, args).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Deserialize)]
@@ -111,30 +125,9 @@ fn parse_xrandr_displays(raw: &str) -> Vec<DisplayDescriptor> {
         let geom = parts.find(|tok| {
             tok.contains('x') && (tok.contains('+') || tok.contains('-'))
         });
-        let Some(geom_str) = geom else {
+        let Some((x, y, w, h)) = geom.and_then(parse_xrandr_geometry) else {
             continue;
         };
-        let Some((res_part, rest)) = geom_str.split_once('+') else {
-            continue;
-        };
-        let Some((w_str, h_str)) = res_part.split_once('x') else {
-            continue;
-        };
-        let mut offsets = rest.split('+');
-        let (Ok(w), Ok(h), Some(x_str), Some(y_str)) = (
-            w_str.parse::<u32>(),
-            h_str.parse::<u32>(),
-            offsets.next(),
-            offsets.next(),
-        ) else {
-            continue;
-        };
-        let (Ok(x), Ok(y)) = (x_str.parse::<i32>(), y_str.parse::<i32>()) else {
-            continue;
-        };
-        if w == 0 || h == 0 {
-            continue;
-        }
         displays.push(DisplayDescriptor {
             display_id: DisplayId(next_id),
             name: name.to_string(),
@@ -178,44 +171,70 @@ impl DesktopObserver for LinuxDesktopObserver {
 
     fn probe_permissions(&self) -> PermissionPosture {
         let ws = detect_window_system();
-        let portal = if has_xdg_desktop_portal() {
+        let has_portal = has_xdg_desktop_portal();
+        let portal_fallback = if has_portal {
             PermissionState::Unknown
         } else {
             PermissionState::Denied
         };
-        let (screen_recording, post_input, accessibility) = match ws {
+        let (screen_recording, post_input, accessibility, portal) = match ws {
             WindowSystem::WaylandHyprland => {
-                let cap = if command_exists("grim") {
-                    PermissionState::Granted
-                } else {
-                    portal
-                };
-                let inp = if command_exists("ydotool") || command_exists("wtype") {
-                    PermissionState::Granted
-                } else {
-                    portal
-                };
-                let acc = if command_exists("hyprctl") {
-                    PermissionState::Granted
-                } else {
-                    PermissionState::Unknown
-                };
-                (cap, inp, acc)
+                let has_grim = command_exists("grim");
+                let has_inp = command_exists("ydotool") || command_exists("wtype");
+                let has_hyprctl = command_exists("hyprctl");
+                let has_native = has_grim || has_inp || has_hyprctl;
+                (
+                    if has_grim {
+                        PermissionState::Granted
+                    } else {
+                        portal_fallback
+                    },
+                    if has_inp {
+                        PermissionState::Granted
+                    } else {
+                        portal_fallback
+                    },
+                    if has_hyprctl {
+                        PermissionState::Granted
+                    } else {
+                        PermissionState::Unknown
+                    },
+                    if has_native {
+                        PermissionState::NotApplicable
+                    } else {
+                        portal_fallback
+                    },
+                )
             }
             WindowSystem::X11 => {
-                let inp = if command_exists("xdotool") {
-                    PermissionState::Granted
-                } else {
-                    PermissionState::Denied
-                };
-                let acc = if command_exists("xdotool") {
-                    PermissionState::Granted
-                } else {
-                    PermissionState::Unknown
-                };
-                (PermissionState::Unknown, inp, acc)
+                let has_xdotool = command_exists("xdotool");
+                let has_xrandr = command_exists("xrandr");
+                let has_native = has_xdotool || has_xrandr;
+                (
+                    PermissionState::Unknown,
+                    if has_xdotool {
+                        PermissionState::Granted
+                    } else {
+                        PermissionState::Denied
+                    },
+                    if has_xdotool {
+                        PermissionState::Granted
+                    } else {
+                        PermissionState::Unknown
+                    },
+                    if has_native {
+                        PermissionState::NotApplicable
+                    } else {
+                        portal_fallback
+                    },
+                )
             }
-            _ => (PermissionState::Denied, PermissionState::Denied, PermissionState::Denied),
+            _ => (
+                PermissionState::Denied,
+                PermissionState::Denied,
+                PermissionState::Denied,
+                PermissionState::Denied,
+            ),
         };
         PermissionPosture {
             screen_recording,
@@ -352,7 +371,8 @@ impl DesktopObserver for LinuxDesktopObserver {
                             permission: "grim".to_string(),
                         });
                     }
-                    let displays = LinuxDesktopObserver.list_displays()?;
+                    let raw_monitors = run_stdout_async("hyprctl", &["-j", "monitors"]).await?;
+                    let displays = parse_hyprland_monitors_json(&raw_monitors)?;
                     let display = displays
                         .into_iter()
                         .find(|d| d.display_id == display_id)
@@ -369,54 +389,60 @@ impl DesktopObserver for LinuxDesktopObserver {
                     let gw = rect.width.ceil().max(1.0) as u32;
                     let gh = rect.height.ceil().max(1.0) as u32;
                     let geom = format!("{gx},{gy} {gw}x{gh}");
-                    let raw_ppm = run_bytes("grim", &["-t", "ppm", "-g", &geom, "-"])?;
-                    let (src_w, src_h, rgb) = parse_ppm_p6_rgb24(&raw_ppm)?;
-                    let target_w = out_width.max(1);
-                    let target_h = out_height.max(1);
-                    let (cx, cy, cw, ch) = if is_crop {
-                        (0, 0, target_w, target_h)
-                    } else {
-                        let tf = FrameTransform::for_letterboxed_overview(
-                            display.bounds,
-                            target_w,
-                            target_h,
-                            display.scale_factor.max(1.0),
-                        )
-                        .map_err(|_| ActionError::Platform {
-                            message: "invalid letterbox transform".to_string(),
-                        })?;
-                        let c = tf.content_rect_in_encoded;
-                        (
-                            c.x.round().max(0.0) as u32,
-                            c.y.round().max(0.0) as u32,
-                            c.width.round().max(1.0) as u32,
-                            c.height.round().max(1.0) as u32,
-                        )
-                    };
-                    let mut scaled = scale_letterbox_rgb24(
-                        &rgb,
-                        Rgb24Size {
-                            width: src_w,
-                            height: src_h,
-                        },
-                        Rgb24Size {
+                    let raw_ppm = run_bytes_async("grim", &["-t", "ppm", "-g", &geom, "-"]).await?;
+                    tokio::task::spawn_blocking(move || {
+                        let (src_w, src_h, rgb) = parse_ppm_p6_rgb24(&raw_ppm)?;
+                        let target_w = out_width.max(1);
+                        let target_h = out_height.max(1);
+                        let (cx, cy, cw, ch) = if is_crop {
+                            (0, 0, target_w, target_h)
+                        } else {
+                            let tf = FrameTransform::for_letterboxed_overview(
+                                display.bounds,
+                                target_w,
+                                target_h,
+                                display.scale_factor.max(1.0),
+                            )
+                            .map_err(|_| ActionError::Platform {
+                                message: "invalid letterbox transform".to_string(),
+                            })?;
+                            let c = tf.content_rect_in_encoded;
+                            (
+                                c.x.round().max(0.0) as u32,
+                                c.y.round().max(0.0) as u32,
+                                c.width.round().max(1.0) as u32,
+                                c.height.round().max(1.0) as u32,
+                            )
+                        };
+                        let mut scaled = scale_letterbox_rgb24(
+                            &rgb,
+                            Rgb24Size {
+                                width: src_w,
+                                height: src_h,
+                            },
+                            Rgb24Size {
+                                width: target_w,
+                                height: target_h,
+                            },
+                            CapturePixelRect {
+                                x: cx,
+                                y: cy,
+                                width: cw,
+                                height: ch,
+                            },
+                        );
+                        paint_rgb24_black_boxes(&mut scaled, target_w, target_h, &boxes);
+                        let jpeg_bytes = encode_baseline_jpeg_rgb24(&scaled, target_w, target_h)?;
+                        Ok(CapturedDesktopImage {
+                            jpeg_bytes,
                             width: target_w,
                             height: target_h,
-                        },
-                        CapturePixelRect {
-                            x: cx,
-                            y: cy,
-                            width: cw,
-                            height: ch,
-                        },
-                    );
-                    paint_rgb24_black_boxes(&mut scaled, target_w, target_h, &boxes);
-                    let jpeg_bytes = encode_baseline_jpeg_rgb24(&scaled, target_w, target_h)?;
-                    Ok(CapturedDesktopImage {
-                        jpeg_bytes,
-                        width: target_w,
-                        height: target_h,
+                        })
                     })
+                    .await
+                    .map_err(|err| ActionError::Platform {
+                        message: format!("linux capture processing task failed: {err}"),
+                    })?
                 }
                 WindowSystem::X11 => Err(ActionError::Platform {
                     message: "x11 screen capture backend requires portal or compositor helper"
@@ -430,38 +456,29 @@ impl DesktopObserver for LinuxDesktopObserver {
     }
 }
 
-fn modifier_evdev_codes(modifiers: KeyModifiers) -> Vec<u16> {
-    let mut codes = Vec::with_capacity(4);
-    if modifiers.command {
-        codes.push(named_key_to_linux_evdev_code(NamedKey::Command));
-    }
-    if modifiers.control {
-        codes.push(named_key_to_linux_evdev_code(NamedKey::Control));
-    }
-    if modifiers.alt {
-        codes.push(named_key_to_linux_evdev_code(NamedKey::Alt));
-    }
-    if modifiers.shift {
-        codes.push(named_key_to_linux_evdev_code(NamedKey::Shift));
-    }
-    codes
+fn linux_modifier_latch() -> &'static Mutex<ModifierLatch> {
+    static LATCH: OnceLock<Mutex<ModifierLatch>> = OnceLock::new();
+    LATCH.get_or_init(|| Mutex::new(ModifierLatch::default()))
 }
 
-fn modifier_xkb_names(modifiers: KeyModifiers) -> Vec<&'static str> {
-    let mut names = Vec::with_capacity(4);
-    if modifiers.command {
-        names.push("logo");
+fn linux_modifier_xkb_name(key: NamedKey) -> &'static str {
+    match key {
+        NamedKey::Command => "logo",
+        NamedKey::Control => "ctrl",
+        NamedKey::Alt => "alt",
+        NamedKey::Shift => "shift",
+        other => named_key_to_xkb_or_linux_name(other),
     }
-    if modifiers.control {
-        names.push("ctrl");
+}
+
+fn linux_xdotool_modifier_name(key: NamedKey) -> &'static str {
+    match key {
+        NamedKey::Command => "Super_L",
+        NamedKey::Control => "Control_L",
+        NamedKey::Alt => "Alt_L",
+        NamedKey::Shift => "Shift_L",
+        other => named_key_to_xkb_or_linux_name(other),
     }
-    if modifiers.alt {
-        names.push("alt");
-    }
-    if modifiers.shift {
-        names.push("shift");
-    }
-    names
 }
 
 fn ydotool_mouse_code(button: MouseButton, is_down: bool) -> &'static str {
@@ -539,6 +556,7 @@ impl DesktopActuator for LinuxDesktopActuator {
                     run_status(
                         "hyprctl",
                         &[
+                            "--".to_string(),
                             "dispatch".to_string(),
                             "movecursor".to_string(),
                             x.to_string(),
@@ -590,7 +608,7 @@ impl DesktopActuator for LinuxDesktopActuator {
         _click_count: u8,
     ) -> Result<(), ActionError> {
         let ws = self.ensure_backend()?;
-        let _ = self.move_pointer(point);
+        self.move_pointer(point)?;
         match ws {
             WindowSystem::WaylandHyprland => {
                 if command_exists("ydotool") {
@@ -622,7 +640,7 @@ impl DesktopActuator for LinuxDesktopActuator {
 
     fn scroll(&self, point: GlobalCgPoint, delta_x: i32, delta_y: i32) -> Result<(), ActionError> {
         let ws = self.ensure_backend()?;
-        let _ = self.move_pointer(point);
+        self.move_pointer(point)?;
         match ws {
             WindowSystem::WaylandHyprland => {
                 if command_exists("ydotool") {
@@ -685,35 +703,54 @@ impl DesktopActuator for LinuxDesktopActuator {
         is_down: bool,
     ) -> Result<(), ActionError> {
         let ws = self.ensure_backend()?;
+        let eff_modifiers = if is_down {
+            if let Ok(mut latch) = linux_modifier_latch().lock() {
+                latch.record_key_down(key, modifiers);
+            }
+            modifiers
+        } else {
+            linux_modifier_latch()
+                .lock()
+                .map(|mut latch| latch.take_release_modifiers(key, modifiers))
+                .unwrap_or(modifiers)
+        };
         match ws {
             WindowSystem::WaylandHyprland => {
                 if command_exists("ydotool") {
                     let key_code = named_key_to_linux_evdev_code(key);
-                    let mods = modifier_evdev_codes(modifiers);
                     let mut args = vec!["key".to_string()];
-                    let state = if is_down { "1" } else { "0" };
                     if is_down {
-                        for m in mods {
-                            args.push(format!("{m}:1"));
+                        for mkey in ordered_modifier_keys_down(eff_modifiers) {
+                            let code = named_key_to_linux_evdev_code(mkey);
+                            args.push(format!("{code}:1"));
                         }
-                        args.push(format!("{key_code}:{state}"));
+                        args.push(format!("{key_code}:1"));
                     } else {
-                        args.push(format!("{key_code}:{state}"));
-                        for m in mods.into_iter().rev() {
-                            args.push(format!("{m}:0"));
+                        args.push(format!("{key_code}:0"));
+                        for mkey in ordered_modifier_keys_up(eff_modifiers) {
+                            let code = named_key_to_linux_evdev_code(mkey);
+                            args.push(format!("{code}:0"));
                         }
                     }
                     run_status("ydotool", &args)
                 } else if command_exists("wtype") {
                     let key_name = named_key_to_xkb_or_linux_name(key);
-                    let flag = if is_down { "-P" } else { "-p" };
                     let mut args = Vec::new();
-                    for m in modifier_xkb_names(modifiers) {
-                        args.push(if is_down { "-M" } else { "-m" }.to_string());
-                        args.push(m.to_string());
+                    if is_down {
+                        for mkey in ordered_modifier_keys_down(eff_modifiers) {
+                            args.push("-M".to_string());
+                            args.push(linux_modifier_xkb_name(mkey).to_string());
+                        }
+                        args.push("-P".to_string());
+                        args.push(key_name.to_string());
+                    } else {
+                        args.push("-p".to_string());
+                        args.push(key_name.to_string());
+                        for mkey in ordered_modifier_keys_up(eff_modifiers) {
+                            args.push("-m".to_string());
+                            args.push(linux_modifier_xkb_name(mkey).to_string());
+                        }
                     }
-                    args.push(flag.to_string());
-                    args.push(key_name.to_string());
                     run_status("wtype", &args)
                 } else {
                     Err(ActionError::PermissionDenied {
@@ -722,9 +759,40 @@ impl DesktopActuator for LinuxDesktopActuator {
                 }
             }
             WindowSystem::X11 => {
-                let op = if is_down { "keydown" } else { "keyup" };
                 let key_name = named_key_to_xkb_or_linux_name(key);
-                run_status("xdotool", &[op.to_string(), key_name.to_string()])
+                if is_down {
+                    for mkey in ordered_modifier_keys_down(eff_modifiers) {
+                        run_status(
+                            "xdotool",
+                            &[
+                                "keydown".to_string(),
+                                linux_xdotool_modifier_name(mkey).to_string(),
+                            ],
+                        )?;
+                    }
+                    run_status("xdotool", &["keydown".to_string(), key_name.to_string()])
+                } else {
+                    let key_res =
+                        run_status("xdotool", &["keyup".to_string(), key_name.to_string()]);
+                    let mut first_err = key_res.err();
+                    for mkey in ordered_modifier_keys_up(eff_modifiers) {
+                        if let Err(err) = run_status(
+                            "xdotool",
+                            &[
+                                "keyup".to_string(),
+                                linux_xdotool_modifier_name(mkey).to_string(),
+                            ],
+                        ) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                    match first_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    }
+                }
             }
             _ => Err(ActionError::PermissionDenied {
                 permission: "portal_remote_desktop".to_string(),

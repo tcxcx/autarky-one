@@ -1,13 +1,14 @@
 use autarky_core::desktop::{
-    ActionError, CapturePixelRect, DisplayId, GlobalCgPoint, GlobalCgRect, NamedKey,
+    ActionError, CapturePixelRect, DisplayId, GlobalCgPoint, GlobalCgRect, KeyModifiers, NamedKey,
 };
 use autarky_runtime::desktop_cross_os::{
     encode_baseline_jpeg_rgb24, named_key_to_linux_evdev_code, named_key_to_win32_vk,
     named_key_to_xkb_or_linux_name, normalize_win32_virtual_desktop_point,
-    paint_rgb24_black_boxes, parse_hyprland_clients_json, parse_hyprland_cursorpos,
-    parse_hyprland_monitors_json, parse_linux_drm_vram_bytes, parse_nvidia_smi_vram_mib,
-    parse_ppm_p6_rgb24, parse_win32_keyboard_layout_id, scale_letterbox_rgb24,
-    win32_vk_is_extended, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
+    ordered_modifier_keys_down, ordered_modifier_keys_up, paint_rgb24_black_boxes,
+    parse_hyprland_clients_json, parse_hyprland_cursorpos, parse_hyprland_monitors_json,
+    parse_linux_drm_vram_bytes, parse_nvidia_smi_vram_mib, parse_ppm_p6_rgb24,
+    parse_win32_keyboard_layout_id, parse_xrandr_geometry, scale_letterbox_rgb24,
+    win32_vk_is_extended, ModifierLatch, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
 };
 use autarky_runtime::screen::parse_jpeg_dimensions;
 use std::collections::HashSet;
@@ -450,4 +451,121 @@ fn letterbox_redaction_and_baseline_jpeg_encoder_round_trip() {
     let odd = vec![128u8; 19 * 13 * 3];
     let odd_jpeg = encode_baseline_jpeg_rgb24(&odd, 19, 13).expect("odd jpeg encode");
     assert_eq!(parse_jpeg_dimensions(&odd_jpeg), Some((19, 13)));
+}
+
+#[test]
+fn modifier_latch_releases_latched_and_passed_modifiers_in_reverse_order() {
+    let mut latch = ModifierLatch::default();
+    let mods = KeyModifiers {
+        command: true,
+        control: true,
+        alt: false,
+        shift: true,
+    };
+    latch.record_key_down(NamedKey::KeyC, mods);
+    let release = latch.take_release_modifiers(NamedKey::KeyC, KeyModifiers::default());
+    assert_eq!(release, mods);
+    assert_eq!(
+        ordered_modifier_keys_down(release),
+        vec![NamedKey::Command, NamedKey::Control, NamedKey::Shift]
+    );
+    assert_eq!(
+        ordered_modifier_keys_up(release),
+        vec![NamedKey::Shift, NamedKey::Control, NamedKey::Command]
+    );
+    assert_eq!(
+        latch.take_release_modifiers(NamedKey::KeyC, KeyModifiers::default()),
+        KeyModifiers::default()
+    );
+
+    latch.record_key_down(
+        NamedKey::KeyV,
+        KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        },
+    );
+    let union = latch.take_release_modifiers(
+        NamedKey::KeyV,
+        KeyModifiers {
+            alt: true,
+            ..KeyModifiers::default()
+        },
+    );
+    assert_eq!(
+        ordered_modifier_keys_up(union),
+        vec![NamedKey::Alt, NamedKey::Control]
+    );
+
+    latch.record_key_down(
+        NamedKey::KeyA,
+        KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        },
+    );
+    latch.record_key_down(NamedKey::KeyA, KeyModifiers::default());
+    assert_eq!(
+        latch.take_release_modifiers(NamedKey::KeyA, KeyModifiers::default()),
+        KeyModifiers::default()
+    );
+}
+
+#[test]
+fn hyprland_filters_zero_sized_monitors_and_xrandr_parses_signed_offsets() {
+    let raw = r#"[
+        {
+            "id": 0,
+            "name": "DP-1",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "scale": 1.0,
+            "focused": true
+        },
+        {
+            "id": 1,
+            "name": "HEADLESS-1",
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 1080,
+            "scale": 1.0,
+            "focused": false
+        },
+        {
+            "id": 2,
+            "name": "HEADLESS-2",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 0,
+            "scale": 1.0,
+            "focused": false
+        }
+    ]"#;
+    let displays = parse_hyprland_monitors_json(raw).expect("monitors");
+    assert_eq!(displays.len(), 1);
+    assert_eq!(displays[0].name, "DP-1");
+
+    assert_eq!(
+        parse_xrandr_geometry("1920x1080+0+0"),
+        Some((0, 0, 1920, 1080))
+    );
+    assert_eq!(
+        parse_xrandr_geometry("1920x1080-1920+0"),
+        Some((-1920, 0, 1920, 1080))
+    );
+    assert_eq!(
+        parse_xrandr_geometry("1050x1680-1050-1050"),
+        Some((-1050, -1050, 1050, 1680))
+    );
+    assert_eq!(
+        parse_xrandr_geometry("2560x1440+-2560+300"),
+        Some((-2560, 300, 2560, 1440))
+    );
+    assert_eq!(parse_xrandr_geometry("0x1080+0+0"), None);
+    assert_eq!(parse_xrandr_geometry("1920x1080"), None);
+    assert_eq!(parse_xrandr_geometry("1920x1080+0+0extra"), None);
 }

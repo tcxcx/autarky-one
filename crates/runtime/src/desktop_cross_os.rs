@@ -1,9 +1,10 @@
 use crate::screen::is_private_window_title;
 use autarky_core::desktop::{
     ActionError, CapturePixelRect, DisplayDescriptor, DisplayId, GlobalCgPoint, GlobalCgRect,
-    NamedKey, VisibleWindowInfo,
+    KeyModifiers, NamedKey, VisibleWindowInfo,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 pub const WINDOWS_SYNTHETIC_EXTRA_INFO: usize = 0x4155_5441;
@@ -770,6 +771,9 @@ pub fn parse_hyprland_monitors_json(raw: &str) -> Result<Vec<DisplayDescriptor>,
         } else {
             (m.width, m.height)
         };
+        if pixel_width == 0 || pixel_height == 0 {
+            continue;
+        }
         let logical_w = f64::from(pixel_width) / scale;
         let logical_h = f64::from(pixel_height) / scale;
         let refresh_hz = m
@@ -1019,4 +1023,116 @@ pub fn named_key_to_linux_evdev_code(key: NamedKey) -> u16 {
         NamedKey::Delete => 111,
         NamedKey::Command => 125,
     }
+}
+
+#[derive(Debug, Default)]
+pub struct ModifierLatch {
+    latched: HashMap<NamedKey, KeyModifiers>,
+}
+
+impl ModifierLatch {
+    pub fn record_key_down(&mut self, key: NamedKey, modifiers: KeyModifiers) {
+        if modifiers.command || modifiers.control || modifiers.alt || modifiers.shift {
+            self.latched.insert(key, modifiers);
+        } else {
+            self.latched.remove(&key);
+        }
+    }
+
+    pub fn take_release_modifiers(&mut self, key: NamedKey, passed: KeyModifiers) -> KeyModifiers {
+        let latched = self.latched.remove(&key).unwrap_or_default();
+        KeyModifiers {
+            command: passed.command || latched.command,
+            control: passed.control || latched.control,
+            alt: passed.alt || latched.alt,
+            shift: passed.shift || latched.shift,
+        }
+    }
+}
+
+pub fn ordered_modifier_keys_down(modifiers: KeyModifiers) -> Vec<NamedKey> {
+    let mut keys = Vec::with_capacity(4);
+    if modifiers.command {
+        keys.push(NamedKey::Command);
+    }
+    if modifiers.control {
+        keys.push(NamedKey::Control);
+    }
+    if modifiers.alt {
+        keys.push(NamedKey::Alt);
+    }
+    if modifiers.shift {
+        keys.push(NamedKey::Shift);
+    }
+    keys
+}
+
+pub fn ordered_modifier_keys_up(modifiers: KeyModifiers) -> Vec<NamedKey> {
+    let mut keys = ordered_modifier_keys_down(modifiers);
+    keys.reverse();
+    keys
+}
+
+fn parse_signed_offset(bytes: &[u8], pos: &mut usize) -> Option<i32> {
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let sign = match bytes[*pos] {
+        b'+' => {
+            *pos += 1;
+            if *pos < bytes.len() && bytes[*pos] == b'-' {
+                *pos += 1;
+                -1i64
+            } else {
+                1i64
+            }
+        }
+        b'-' => {
+            *pos += 1;
+            -1i64
+        }
+        _ => return None,
+    };
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    if *pos == start {
+        return None;
+    }
+    let mag = std::str::from_utf8(&bytes[start..*pos])
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    i32::try_from(sign * mag).ok()
+}
+
+pub fn parse_xrandr_geometry(geom: &str) -> Option<(i32, i32, u32, u32)> {
+    let bytes = geom.trim().as_bytes();
+    let x_pos = bytes.iter().position(|&b| b == b'x')?;
+    let w = std::str::from_utf8(&bytes[..x_pos])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    let mut pos = x_pos + 1;
+    let h_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == h_start {
+        return None;
+    }
+    let h = std::str::from_utf8(&bytes[h_start..pos])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let ox = parse_signed_offset(bytes, &mut pos)?;
+    let oy = parse_signed_offset(bytes, &mut pos)?;
+    if pos != bytes.len() {
+        return None;
+    }
+    Some((ox, oy, w, h))
 }
