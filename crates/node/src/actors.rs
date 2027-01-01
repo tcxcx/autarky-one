@@ -1,24 +1,33 @@
-use crate::workers::{default_remote_task_timeout, FleetDispatcher, NodeWorkerPool, WorkerExecutionDeps};
+use crate::workers::{
+    default_remote_task_timeout, FleetDispatcher, NodeWorkerPool, VlmRuntimeConfig,
+    WorkerExecutionDeps,
+};
 use anyhow::{Context, Result};
 use autarky_core::{
-    assign_fleet_ordinals, build_node_aliases, AutarkyManifest, BlockedAppSet, CapabilityAction,
-    DeviceCardView, DeviceClass, DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetId,
-    FleetRoster, HaltSource, KillSwitchLatch, McuPortView, McuStatusTone, MeshBindAddr, MeshIpAddr,
-    NearbyCandidateView, NodeEvaristoSummary, OpSecretRef, RedactedFrame, RoutePolicy,
-    RoutePreference, ScreenTriageView, ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView,
+    assign_fleet_ordinals, build_node_aliases, classify_live_steering, AutarkyManifest,
+    BlockedAppSet, CapabilityAction, DeviceCardView, DeviceClass, DeviceDetailView, DeviceOs,
+    DeviceTier, DiscoverySource, FleetId, FleetRoster, HaltSource, KillSwitchLatch,
+    LiveSteeringAction, McuPortView, McuStatusTone, MeshBindAddr, MeshIpAddr, NearbyCandidateView,
+    NodeEvaristoSummary, OpSecretRef, RedactedFrame, RoutePolicy, RoutePreference,
+    ScreenTriageView, ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView,
     SecretPlaneStatus, SecretRedactor, SerialPortPath, SessionSummaryView, SpokeId, SpokenLang,
     TaskOrigin, ThemePreset, TopologyNode, TurnId, TurnSummary, UiCommand, UiEvent, UiSnapshot,
 };
+use autarky_runtime::computer_use::{TaskCheckpointStore, TaskControlCmd};
 use autarky_runtime::decisions::{resolve_clef_model_paths, ClefSystemOneClient, DecisionEngine};
+use autarky_runtime::desktop::SpokeDesktopSession;
 use autarky_runtime::fs_util::atomic_write_private;
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuDeviceDescriptor, McuError, McuTelemetry};
-use autarky_runtime::mesh::{MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist};
+use autarky_runtime::mesh::{
+    MeshCapabilities, MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist,
+};
 use autarky_runtime::orca::{AgentFleet, OrcaProvider, OrcaProviderConfig};
 use autarky_runtime::screen::{
     FrameCapturer, MacOsScreenCapturer, MacOsWindowInspector, PrivacyGatedScreenPipeline,
     ScreenCaptureError, ScreenTriageBackend, TriageOutcome, TriageTrigger, WindowInspector,
 };
-use autarky_runtime::secrets::SecretVault;
+use autarky_runtime::secrets::{EndpointAuth, SecretVault};
+use autarky_runtime::vision_agent::VisionToolModel;
 use autarky_runtime::voice::{
     CpalOutputHandle, MicCaptureStream, VadAction, VadConfig, VadUtteranceDetector, VoiceEvent,
     VoiceHandle, VoiceRuntime,
@@ -411,7 +420,7 @@ pub(crate) struct RegistrySnapshot {
     version: u64,
     theme: ThemePreset,
     library: Vec<DeviceCardView>,
-    details: BTreeMap<String, DeviceDetailView>,
+    pub(crate) details: BTreeMap<String, DeviceDetailView>,
     pub(crate) roster: FleetRoster,
 }
 
@@ -446,6 +455,11 @@ enum RegistryCmd {
         online: bool,
         mesh_ip: Option<MeshIpAddr>,
         reply: oneshot::Sender<Option<Vec<DeviceCardView>>>,
+    },
+    UpdateCapabilities {
+        spoke_id: SpokeId,
+        capabilities: MeshCapabilities,
+        reply: oneshot::Sender<Option<DeviceDetailView>>,
     },
     IssuePair {
         class: DeviceClass,
@@ -675,6 +689,13 @@ impl RegistryOwner {
                         {
                             if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
                                 detail.card = card.clone();
+                                if !online {
+                                    detail.session_boot_id = None;
+                                    detail.displays.clear();
+                                    detail.can_capture_screen = false;
+                                    detail.can_inject_input = false;
+                                    detail.can_render_overlay = false;
+                                }
                             }
                             changed = true;
                         }
@@ -687,6 +708,29 @@ impl RegistryOwner {
                 } else {
                     let _ = reply.send(None);
                 }
+            }
+            RegistryCmd::UpdateCapabilities {
+                spoke_id,
+                capabilities,
+                reply,
+            } => {
+                let updated = if let Some(detail) = self.snapshot.details.get_mut(spoke_id.as_str())
+                {
+                    detail.session_boot_id = capabilities.session_boot_id;
+                    detail.displays = capabilities.displays;
+                    detail.permissions = capabilities.permissions;
+                    detail.can_capture_screen = capabilities.can_capture_screen;
+                    detail.can_inject_input = capabilities.can_inject_input;
+                    detail.can_render_overlay = capabilities.can_render_overlay;
+                    detail.keyboard_layout = capabilities.keyboard_layout;
+                    Some(detail.clone())
+                } else {
+                    None
+                };
+                if updated.is_some() {
+                    self.bump_and_publish();
+                }
+                let _ = reply.send(updated);
             }
             RegistryCmd::IssuePair { class, reply } => {
                 let Some(mesh_addr) = self.brain_mesh_addr else {
@@ -1011,6 +1055,23 @@ impl FleetRegistryActor {
         rx.await.ok()?
     }
 
+    pub async fn update_capabilities(
+        &self,
+        spoke_id: SpokeId,
+        capabilities: MeshCapabilities,
+    ) -> Option<DeviceDetailView> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RegistryCmd::UpdateCapabilities {
+                spoke_id,
+                capabilities,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
     pub async fn issue_pair(&self, class: DeviceClass) -> Option<(String, String)> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -1321,6 +1382,7 @@ impl SessionHubActor {
 struct VoiceTurnCtx {
     kill_switch: KillSwitchLatch,
     dispatcher: FleetDispatcher,
+    workers: NodeWorkerPool,
     redactor: SecretRedactor,
     events_tx: broadcast::Sender<UiEvent>,
 }
@@ -1915,6 +1977,55 @@ impl VoiceTurnActor {
         }
 
         let reply_lang = detect_spoken_lang(transcript.as_str());
+        if let Some((active_spoke, active_task_id)) = ctx.workers.active_desktop_task() {
+            match classify_live_steering(transcript.as_str(), true, false) {
+                LiveSteeringAction::HaltAll => {
+                    let emitted = ctx.dispatcher.execute_halt(HaltSource::VoiceCommand).await;
+                    let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let turn = self
+                        .record_turn_with_id(
+                            turn_id,
+                            transcript,
+                            "halt_automation".to_string(),
+                            latency_ms,
+                        )
+                        .await?;
+                    for ev in emitted {
+                        let _ = ctx.events_tx.send(ev);
+                    }
+                    let _ = ctx.events_tx.send(UiEvent::TurnRecorded { turn: turn.clone() });
+                    self.force_stop_now();
+                    return Some(turn);
+                }
+                LiveSteeringAction::PauseActiveTask => {
+                    let _ = ctx.workers.send_desktop_control(
+                        &active_spoke,
+                        active_task_id,
+                        TaskControlCmd::Pause,
+                    );
+                    let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let turn = self
+                        .record_turn_with_id(turn_id, transcript, "paused_task".to_string(), latency_ms)
+                        .await?;
+                    let _ = ctx.events_tx.send(UiEvent::TurnRecorded { turn: turn.clone() });
+                    return Some(turn);
+                }
+                LiveSteeringAction::SteerActiveTask { correction } => {
+                    let _ = ctx.workers.send_desktop_control(
+                        &active_spoke,
+                        active_task_id,
+                        TaskControlCmd::Steer { correction },
+                    );
+                    let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let turn = self
+                        .record_turn_with_id(turn_id, transcript, "steered_task".to_string(), latency_ms)
+                        .await?;
+                    let _ = ctx.events_tx.send(UiEvent::TurnRecorded { turn: turn.clone() });
+                    return Some(turn);
+                }
+                LiveSteeringAction::QueueNewUtterance => {}
+            }
+        }
         let (outcome_label, mut emitted) = ctx
             .dispatcher
             .submit_utterance(&transcript, None, TaskOrigin::Voice)
@@ -1988,6 +2099,41 @@ impl VoiceTurnActor {
         Some(turn)
     }
 
+    pub async fn process_partial_pcm(&self, pcm_16k: &[f32]) -> Option<LiveSteeringAction> {
+        let ctx = self.turn_ctx.as_ref()?;
+        if pcm_16k.is_empty() || ctx.kill_switch.is_halted() {
+            return None;
+        }
+        let active = ctx.workers.active_desktop_task()?;
+        let pcm_owned = pcm_16k.to_vec();
+        let runtime_slot = Arc::clone(&self.voice_runtime);
+        let partial = tokio::task::spawn_blocking(move || {
+            let mut guard = runtime_slot.lock().ok()?;
+            let runtime = guard.as_mut()?;
+            runtime.transcribe_partial(&pcm_owned).ok()
+        })
+        .await
+        .ok()??;
+        let action = classify_live_steering(partial.as_str(), true, true);
+        match action {
+            LiveSteeringAction::HaltAll => {
+                let emitted = ctx.dispatcher.execute_halt(HaltSource::VoiceCommand).await;
+                for ev in emitted {
+                    let _ = ctx.events_tx.send(ev);
+                }
+                self.force_stop_now();
+            }
+            LiveSteeringAction::PauseActiveTask => {
+                let _ = ctx
+                    .workers
+                    .send_desktop_control(&active.0, active.1, TaskControlCmd::Pause);
+            }
+            LiveSteeringAction::SteerActiveTask { .. }
+            | LiveSteeringAction::QueueNewUtterance => {}
+        }
+        Some(action)
+    }
+
     pub async fn shutdown(&self) {
         self.force_stop_now();
         self.join_mic_capture().await;
@@ -2010,6 +2156,17 @@ pub struct SecretPlaneActor {
     watch_rx: watch::Receiver<Arc<SecretPlaneStatus>>,
 }
 
+pub(crate) struct SecretPlaneSpawnArgs {
+    vault_name: String,
+    bindings: Vec<OpSecretRef>,
+    vault: Option<Arc<SecretVault>>,
+    lazy_vault_rx: Option<oneshot::Receiver<Option<Arc<SecretVault>>>>,
+    shared_vault_slot: Arc<Mutex<Option<Arc<SecretVault>>>>,
+    events_tx: Option<broadcast::Sender<UiEvent>>,
+    enable_refresh: bool,
+    refresh_interval: Duration,
+}
+
 impl SecretPlaneActor {
     pub fn spawn(
         vault_name: String,
@@ -2019,26 +2176,34 @@ impl SecretPlaneActor {
         enable_refresh: bool,
         refresh_interval: Duration,
     ) -> Self {
-        Self::spawn_with_lazy_vault(
+        Self::spawn_with_lazy_vault(SecretPlaneSpawnArgs {
             vault_name,
             bindings,
             vault,
-            None,
+            lazy_vault_rx: None,
+            shared_vault_slot: Arc::new(Mutex::new(None)),
             events_tx,
             enable_refresh,
             refresh_interval,
-        )
+        })
     }
 
-    pub(crate) fn spawn_with_lazy_vault(
-        vault_name: String,
-        bindings: Vec<OpSecretRef>,
-        vault: Option<Arc<SecretVault>>,
-        mut lazy_vault_rx: Option<oneshot::Receiver<Option<Arc<SecretVault>>>>,
-        events_tx: Option<broadcast::Sender<UiEvent>>,
-        enable_refresh: bool,
-        refresh_interval: Duration,
-    ) -> Self {
+    pub(crate) fn spawn_with_lazy_vault(args: SecretPlaneSpawnArgs) -> Self {
+        let SecretPlaneSpawnArgs {
+            vault_name,
+            bindings,
+            vault,
+            mut lazy_vault_rx,
+            shared_vault_slot,
+            events_tx,
+            enable_refresh,
+            refresh_interval,
+        } = args;
+        if let Some(ref existing) = vault {
+            if let Ok(mut slot) = shared_vault_slot.lock() {
+                *slot = Some(Arc::clone(existing));
+            }
+        }
         let initial = build_secret_plane_status(&vault_name, &bindings, false);
         let (tx_watch, watch_rx) = watch::channel(Arc::new(initial.clone()));
 
@@ -2058,7 +2223,12 @@ impl SecretPlaneActor {
                         }, if lazy_vault_rx.is_some() => {
                             lazy_vault_rx = None;
                             match res {
-                                Ok(Some(loaded)) => current_vault = Some(loaded),
+                                Ok(Some(loaded)) => {
+                                    if let Ok(mut slot) = shared_vault_slot.lock() {
+                                        *slot = Some(Arc::clone(&loaded));
+                                    }
+                                    current_vault = Some(loaded);
+                                }
                                 Ok(None) | Err(_) => continue,
                             }
                         }
@@ -2133,6 +2303,8 @@ struct ScreenWatcherInit {
     clef_model_path: Option<PathBuf>,
     clef_mmproj_path: Option<PathBuf>,
     clef_endpoint: Option<String>,
+    clef_auth: EndpointAuth,
+    secret_vault: Arc<Mutex<Option<Arc<SecretVault>>>>,
     poll_interval: Duration,
     kill_switch: KillSwitchLatch,
     redactor: SecretRedactor,
@@ -2235,9 +2407,11 @@ impl ScreenWatcherActor {
             if let Some(backend) = self.init.triage_backend.clone() {
                 backend
             } else if let Some(endpoint) = self.init.clef_endpoint.as_deref() {
-                let client = ClefSystemOneClient::with_endpoint(
+                let vault = self.init.secret_vault.lock().ok().and_then(|g| g.clone());
+                let client = ClefSystemOneClient::with_endpoint_auth(
                     endpoint,
-                    None,
+                    self.init.clef_auth.clone(),
+                    vault,
                     DEFAULT_CLEF_REQUEST_TIMEOUT,
                     self.init.kill_switch.clone(),
                 )
@@ -2875,6 +3049,10 @@ pub struct BrainConfig {
     pub clef_model_path: Option<PathBuf>,
     pub clef_mmproj_path: Option<PathBuf>,
     pub clef_endpoint: Option<String>,
+    pub clef_auth: Option<EndpointAuth>,
+    pub local_desktop_session: Option<Arc<SpokeDesktopSession>>,
+    pub vlm_model: Option<Arc<dyn VisionToolModel>>,
+    pub vlm_config: Option<VlmRuntimeConfig>,
     pub screen_watcher_enabled: bool,
     pub screen_poll_interval: Duration,
     pub mcu_port_scanner: Option<McuPortScanner>,
@@ -2915,6 +3093,10 @@ impl Default for BrainConfig {
             clef_model_path: None,
             clef_mmproj_path: None,
             clef_endpoint: None,
+            clef_auth: None,
+            local_desktop_session: None,
+            vlm_model: None,
+            vlm_config: None,
             screen_watcher_enabled: false,
             screen_poll_interval: DEFAULT_SCREEN_POLL_INTERVAL,
             mcu_port_scanner: None,
@@ -2990,6 +3172,11 @@ impl BrainRuntime {
             events_tx.clone(),
             config.orca_poll_interval,
         );
+        let shared_vault_slot = Arc::new(Mutex::new(config.secret_vault.clone()));
+        let checkpoint_store = config
+            .state_dir
+            .as_ref()
+            .map(|dir| Arc::new(TaskCheckpointStore::new(dir.clone())));
         let screen_watcher = ScreenWatcherActor::spawn(
             ScreenWatcherInit {
                 local_spoke_id: Some(config.local_spoke_id.clone()),
@@ -2999,6 +3186,8 @@ impl BrainRuntime {
                 clef_model_path: config.clef_model_path,
                 clef_mmproj_path: config.clef_mmproj_path,
                 clef_endpoint: config.clef_endpoint,
+                clef_auth: config.clef_auth.unwrap_or_default(),
+                secret_vault: Arc::clone(&shared_vault_slot),
                 poll_interval: config.screen_poll_interval,
                 kill_switch: kill_switch.clone(),
                 redactor: config.redactor.clone(),
@@ -3006,6 +3195,32 @@ impl BrainRuntime {
             },
             config.screen_watcher_enabled,
         );
+        if let Some(ref session) = config.local_desktop_session {
+            let snap = session.probe_capabilities();
+            let caps = MeshCapabilities {
+                tier: DeviceTier::TierACompute,
+                profile: autarky_runtime::enabled_profile().to_string(),
+                window_system: snap.window_system,
+                session_boot_id: snap.session_boot_id,
+                displays: snap.displays,
+                can_capture_screen: snap.can_capture_screen,
+                can_inject_input: snap.can_inject_input,
+                can_render_overlay: snap.can_render_overlay,
+                keyboard_layout: snap.keyboard_layout,
+                permissions: snap.permissions,
+            };
+            let local_reg = registry.clone();
+            let local_spoke = config.local_spoke_id.clone();
+            let local_events = events_tx.clone();
+            tokio::spawn(async move {
+                if let Some(detail) = local_reg.update_capabilities(local_spoke.clone(), caps).await {
+                    let _ = local_events.send(UiEvent::CapabilitiesUpdated {
+                        spoke_id: local_spoke,
+                        detail: Box::new(detail),
+                    });
+                }
+            });
+        }
         let worker_deps = Arc::new(WorkerExecutionDeps {
             fleet_id: fleet_id.clone(),
             local_spoke_id: config.local_spoke_id.clone(),
@@ -3014,6 +3229,11 @@ impl BrainRuntime {
             screen_watcher: screen_watcher.clone(),
             orca_provider,
             mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
+            checkpoint_store,
+            local_desktop_session: config.local_desktop_session,
+            vlm_model: config.vlm_model,
+            vlm_config: config.vlm_config,
+            secret_vault: Arc::clone(&shared_vault_slot),
             redactor: config.redactor.clone(),
             events_tx: events_tx.clone(),
             remote_task_timeout: config.remote_task_timeout,
@@ -3023,6 +3243,7 @@ impl BrainRuntime {
         let voice_ctx = VoiceTurnCtx {
             kill_switch: kill_switch.clone(),
             dispatcher: dispatcher.clone(),
+            workers: workers.clone(),
             redactor: config.redactor.clone(),
             events_tx: events_tx.clone(),
         };
@@ -3031,15 +3252,16 @@ impl BrainRuntime {
             config.voice_output,
             Some(voice_ctx),
         );
-        let secrets = SecretPlaneActor::spawn_with_lazy_vault(
-            config.vault_name,
-            binding_refs,
-            config.secret_vault,
-            config.lazy_secret_vault,
-            Some(events_tx.clone()),
-            config.enable_background_probes,
-            config.secret_refresh_interval,
-        );
+        let secrets = SecretPlaneActor::spawn_with_lazy_vault(SecretPlaneSpawnArgs {
+            vault_name: config.vault_name,
+            bindings: binding_refs,
+            vault: config.secret_vault,
+            lazy_vault_rx: config.lazy_secret_vault,
+            shared_vault_slot,
+            events_tx: Some(events_tx.clone()),
+            enable_refresh: config.enable_background_probes,
+            refresh_interval: config.secret_refresh_interval,
+        });
         let mcu_scanner = config.mcu_port_scanner.or_else(|| {
             config
                 .enable_background_probes
@@ -3150,8 +3372,23 @@ impl BrainRuntime {
                                     .send(UiEvent::ScreenWatcherUpdated { status });
                             }
                         }
-                        Ok(MeshEvent::PeerCapabilitiesUpdated { .. })
-                        | Ok(MeshEvent::PeerUserTakeover { .. }) => {}
+                        Ok(MeshEvent::PeerCapabilitiesUpdated {
+                            spoke_id,
+                            capabilities,
+                        }) => {
+                            if let Some(detail) = mesh_registry
+                                .update_capabilities(spoke_id.clone(), capabilities)
+                                .await
+                            {
+                                let _ = mesh_events_tx.send(UiEvent::CapabilitiesUpdated {
+                                    spoke_id,
+                                    detail: Box::new(detail),
+                                });
+                            }
+                        }
+                        Ok(MeshEvent::PeerUserTakeover { spoke_id, at_ms: _ }) => {
+                            mesh_workers.notify_user_takeover(&spoke_id);
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -3395,18 +3632,116 @@ impl BrainRuntime {
             UiCommand::CancelNodeTask { spoke_id, task_id } => {
                 let _ = self.workers.cancel(&spoke_id, task_id);
             }
-            UiCommand::StartDesktopTask { .. }
-            | UiCommand::PauseNodeTask { .. }
-            | UiCommand::ResumeNodeTask { .. }
-            | UiCommand::SteerNodeTask { .. }
-            | UiCommand::ResolveConsent { .. }
-            | UiCommand::ClearOverlays { .. } => {
-                emitted.push(UiEvent::Error {
-                    message: self
-                        .redactor
-                        .scrub("desktop control command not implemented yet"),
-                });
+            UiCommand::StartDesktopTask {
+                target,
+                instruction,
+            } => {
+                let scrubbed = self.redactor.scrub(&instruction);
+                if let Err(err) = self
+                    .workers
+                    .start_desktop_task(target, scrubbed, TaskOrigin::DeviceSheet)
+                {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&err),
+                    });
+                }
             }
+            UiCommand::PauseNodeTask { spoke_id, task_id } => {
+                if !self
+                    .workers
+                    .send_desktop_control(&spoke_id, task_id, TaskControlCmd::Pause)
+                {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&format!(
+                            "no active desktop task #{} on {}",
+                            task_id.0,
+                            spoke_id.as_str()
+                        )),
+                    });
+                }
+            }
+            UiCommand::ResumeNodeTask { spoke_id, task_id } => {
+                if self.kill_switch.is_halted() {
+                    emitted.push(UiEvent::Error {
+                        message: self
+                            .redactor
+                            .scrub("fleet is halted; reset kill-switch before resuming"),
+                    });
+                } else if !self.workers.send_desktop_control(
+                    &spoke_id,
+                    task_id,
+                    TaskControlCmd::Resume,
+                ) {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&format!(
+                            "no active desktop task #{} on {}",
+                            task_id.0,
+                            spoke_id.as_str()
+                        )),
+                    });
+                }
+            }
+            UiCommand::SteerNodeTask {
+                spoke_id,
+                task_id,
+                correction,
+            } => {
+                let scrubbed = self.redactor.scrub(&correction).as_str().to_string();
+                if !self.workers.send_desktop_control(
+                    &spoke_id,
+                    task_id,
+                    TaskControlCmd::Steer {
+                        correction: scrubbed,
+                    },
+                ) {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&format!(
+                            "no active desktop task #{} on {}",
+                            task_id.0,
+                            spoke_id.as_str()
+                        )),
+                    });
+                }
+            }
+            UiCommand::ResolveConsent {
+                spoke_id,
+                task_id,
+                consent_id,
+                decision,
+            } => {
+                if !self.workers.send_desktop_control(
+                    &spoke_id,
+                    task_id,
+                    TaskControlCmd::ResolveConsent {
+                        consent_id,
+                        decision,
+                    },
+                ) {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&format!(
+                            "no active consent task #{} on {}",
+                            task_id.0,
+                            spoke_id.as_str()
+                        )),
+                    });
+                }
+            }
+            UiCommand::ClearOverlays {
+                spoke_id,
+                display_id,
+            } => match self.workers.clear_overlays(&spoke_id, display_id).await {
+                Ok(()) => {
+                    emitted.push(UiEvent::OverlaysCleared {
+                        spoke_id,
+                        display_id,
+                    });
+                }
+                Err(err) => {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(&err),
+                    });
+                }
+            },
             UiCommand::ToggleScreenWatcher { enabled } => {
                 let status = self.screen_watcher.set_enabled(enabled).await;
                 emitted.push(UiEvent::ScreenWatcherUpdated { status });
@@ -3718,6 +4053,8 @@ mod tests {
                 clef_model_path: None,
                 clef_mmproj_path: None,
                 clef_endpoint: Some("http://127.0.0.1:9".to_string()),
+                clef_auth: EndpointAuth::None,
+                secret_vault: Arc::new(Mutex::new(None)),
                 poll_interval: Duration::from_secs(60),
                 kill_switch: KillSwitchLatch::new(),
                 redactor: SecretRedactor::with_default_blocklist(),
@@ -3782,6 +4119,8 @@ mod tests {
                 clef_model_path: None,
                 clef_mmproj_path: None,
                 clef_endpoint: Some("http://127.0.0.1:9".to_string()),
+                clef_auth: EndpointAuth::None,
+                secret_vault: Arc::new(Mutex::new(None)),
                 poll_interval: Duration::from_millis(50),
                 kill_switch: KillSwitchLatch::new(),
                 redactor: SecretRedactor::with_default_blocklist(),
@@ -3885,15 +4224,16 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let (events_tx, mut events_rx) = broadcast::channel(8);
-        let secret_plane = SecretPlaneActor::spawn_with_lazy_vault(
-            "Autarky".to_string(),
-            vec![OpSecretRef::parse("op://Autarky/Test/token").unwrap()],
-            None,
-            Some(rx),
-            Some(events_tx),
-            true,
-            Duration::from_secs(60),
-        );
+        let secret_plane = SecretPlaneActor::spawn_with_lazy_vault(SecretPlaneSpawnArgs {
+            vault_name: "Autarky".to_string(),
+            bindings: vec![OpSecretRef::parse("op://Autarky/Test/token").unwrap()],
+            vault: None,
+            lazy_vault_rx: Some(rx),
+            shared_vault_slot: Arc::new(Mutex::new(None)),
+            events_tx: Some(events_tx),
+            enable_refresh: true,
+            refresh_interval: Duration::from_secs(60),
+        });
         let vault = Arc::new(
             SecretVault::open_with_backend(
                 "Autarky",

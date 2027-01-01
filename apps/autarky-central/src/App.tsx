@@ -258,6 +258,7 @@ export function App() {
           }
         } else if (event.type === "capabilities_updated") {
           if (selectedDeviceIdRef.current === event.spokeId) {
+            detailRequestSeqRef.current += 1;
             setSelectedDetail((prev) => {
               if (!prev || prev.card.id !== event.spokeId) {
                 return event.detail;
@@ -537,10 +538,6 @@ export function App() {
 
   const handleCancelTask = useCallback(
     (spokeId: string, taskId: TaskId) => {
-      if (client.mode !== "live") {
-        showToast(`Preview mode. Connect to a live Brain to cancel tasks on ${spokeId}.`);
-        return;
-      }
       dispatchCommand({
         type: "cancel_node_task",
         spokeId,
@@ -548,7 +545,7 @@ export function App() {
       });
       showToast(`Cancel requested for task #${taskId} on ${spokeId}.`);
     },
-    [client.mode, dispatchCommand, showToast],
+    [dispatchCommand, showToast],
   );
 
   const handleStartDesktopTask = useCallback(

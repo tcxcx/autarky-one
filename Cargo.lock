@@ -136,6 +136,7 @@ dependencies = [
  "autarky-one",
  "autarky-runtime",
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "libc",

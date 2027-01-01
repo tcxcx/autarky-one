@@ -128,6 +128,7 @@ export function DeviceSheet({
   const [selectedDisplayId, setSelectedDisplayId] = useState<DisplayId | null>(
     () => pickDefaultDisplayId(detail.displays),
   );
+  const [displayUnplugged, setDisplayUnplugged] = useState(false);
   const [inspectedTaskId, setInspectedTaskId] = useState<TaskId | null>(null);
 
   useEffect(() => {
@@ -135,20 +136,25 @@ export function DeviceSheet({
     setDesktopInstruction("");
     setSteerText("");
     setInspectedTaskId(null);
+    setDisplayUnplugged(false);
     setSelectedDisplayId(pickDefaultDisplayId(detail.displays));
   }, [card.id]);
 
   useEffect(() => {
     setSelectedDisplayId((prev) => {
-      if (
-        prev !== null &&
-        detail.displays.some((item) => item.displayId === prev)
-      ) {
-        return prev;
+      if (prev !== null) {
+        if (detail.displays.some((item) => item.displayId === prev)) {
+          return prev;
+        }
+        setDisplayUnplugged(true);
+        return null;
+      }
+      if (displayUnplugged) {
+        return null;
       }
       return pickDefaultDisplayId(detail.displays);
     });
-  }, [detail.displays]);
+  }, [detail.displays, displayUnplugged]);
 
   const classMeta = CLASS_META[card.class];
   const currentRouteKey = routePolicyKey(card.routePolicy);
@@ -788,6 +794,7 @@ export function DeviceSheet({
                 {activeTask.status === "awaiting_consent" &&
                   activeTask.pendingConsent && (
                     <ConsentBanner
+                      key={activeTask.pendingConsent.consentId}
                       spokeId={card.id}
                       spokeName={card.name}
                       taskId={activeTask.taskId}

@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["brain-full"]
 brain-full = ["autarky-runtime/brain-full", "spoke", "webui"]
-spoke = ["autarky-runtime/spoke", "edge"]
+spoke = ["autarky-runtime/spoke", "edge", "dep:base64"]
 edge = ["autarky-runtime/edge", "dep:serde", "dep:serde_json", "dep:tokio"]
 test-support = ["edge", "autarky-runtime/test-support"]
 webui = [
@@ -31,6 +31,7 @@ autarky-runtime = { path = "../runtime", default-features = false }
 clap.workspace = true
 
 axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 rand_core = { workspace = true, optional = true }

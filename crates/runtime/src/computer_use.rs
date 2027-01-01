@@ -727,6 +727,11 @@ impl ComputerUseLoop {
                         .dispatch_overlay_annotation(&obs.meta, kind, anchor, rect, text, points)
                         .await
                     {
+                        if matches!(error, ActionError::Halted) {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
                         return LoopExit::Failed {
                             error,
                             steps: self.completed_steps.clone(),
@@ -953,6 +958,11 @@ impl ComputerUseLoop {
                     }
 
                     if let Err(error) = self.pre_type_and_pre_submit_checks(&action, focused.as_ref()).await {
+                        if matches!(error, ActionError::Halted) {
+                            return LoopExit::Halted {
+                                steps: self.completed_steps.clone(),
+                            };
+                        }
                         return LoopExit::Failed {
                             error,
                             steps: self.completed_steps.clone(),

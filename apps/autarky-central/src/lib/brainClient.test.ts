@@ -892,6 +892,28 @@ describe("mergeRecentTasks", () => {
       [{ ...makeTask(1, 1000, "failed"), summary: "new" }],
     );
     expect(afterSameRankIncoming[0]?.summary).toBe("new");
+
+    const step1 = {
+      stepIdx: 0,
+      actionSummary: "click button",
+      fingerprintHex: "aa",
+      verified: true,
+      postFrameSha256Hex: null,
+      executedAtMs: 1000,
+    };
+    const step2 = {
+      stepIdx: 1,
+      actionSummary: "type text",
+      fingerprintHex: "bb",
+      verified: true,
+      postFrameSha256Hex: null,
+      executedAtMs: 1000,
+    };
+    const mergedLongerSteps = mergeRecentTasks(
+      [{ ...makeTask(1, 1000, "running"), recentSteps: [step1, step2] }],
+      [{ ...makeTask(1, 1000, "running"), recentSteps: [step1] }],
+    );
+    expect(mergedLongerSteps[0]?.recentSteps).toHaveLength(2);
   });
 
   test("compares evaristo summary progress using max timestamp and status rank", () => {
@@ -1109,6 +1131,17 @@ describe("phase 4 desktop contracts", () => {
       displayId: 2,
     });
     expect(cleared).toEqual(steered);
+
+    const cancelled = applyLocalCommand(steered, {
+      type: "cancel_node_task",
+      spokeId: targetCardId,
+      taskId: steeredTask!.taskId,
+    });
+    const cancelledCard = cancelled.snapshot.library.find(
+      (c) => c.id === targetCardId,
+    );
+    expect(cancelledCard?.evaristo.activeTask).toBeNull();
+    expect(cancelledCard?.evaristo.lastCompletedTask?.status).toBe("cancelled");
 
     const nowMs = Date.now();
     const pendingConsent = {

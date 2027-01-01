@@ -5,9 +5,18 @@ Open-source (Apache-2.0) Rust control plane uniting fleet orchestration (`autark
 ## Workspace
 
 - `crates/core`: Pure domain model, secrecy boundary, fleet manifest parser, decision gating, clause splitting, screen triage contracts, and `ts-rs` UI contracts.
-- `crates/runtime`: Side-effect facades (`secrets`, `mesh`, `decisions`, `screen`, `voice`, `orca`, `mcu`) gated by `brain-full`, `spoke`, and `edge` Cargo features.
+- `crates/runtime`: Side-effect facades (`secrets`, `mesh`, `decisions`, `screen`, `desktop`, `vision_agent`, `computer_use`, `voice`, `orca`, `mcu`) gated by `brain-full`, `spoke`, and `edge` Cargo features.
 - `crates/node`: `autarky-one` CLI binary (`brain`, `fleet list`, `spoke`, `mcu`, `pair`, `secrets bootstrap`, `secrets status`, `doctor`).
 - `apps/autarky-central`: React, Vite, and strict TypeScript fleet viewer consuming generated bindings from `src/generated/`.
+
+## Phase 4 Capabilities
+
+- **Local computer-use loop (`v0.5`)**: Brain drives `ComputerUseLoop` over a location-transparent `DesktopExecutor` (`LocalDesktopExecutor` for the local Brain host, `MeshDesktopExecutor` for paired remote spokes). All VLM actions operate in normalized `[0, 1000]` coordinates with static KV-prefix caching, single-tool-call enforcement, focus/text verification, blind-replay detection, and per-task atomic checkpoints (`checkpoints/task-<id>.json`).
+- **Explicit targeting and safety**: Desktop tasks require an explicit `(spokeId, displayId, sessionBootId)` target validated against live `MeshCapabilities`. Offline spokes, unknown displays, stale `sessionBootId` values, and unpinned voice desktop requests fail explicitly without silent failover. Visible OS auth sheets block the entire frame; third-party blocked windows are masked with opaque black boxes in RAM before leaving the host.
+- **Consent, takeover, and disconnect release**: Sensitive actions pause in `awaiting_consent` with a `120s` TTL and re-verify frame freshness, `KillSwitchLatch`, and `sessionBootId` on approval. Physical user input triggers `PausedByUserTakeover` and releases held inputs in LIFO order. `TaskCancel`, `HaltImmediate`, the global `Cmd+Opt+Ctrl+Escape` hotkey, and WebSocket disconnects release all held inputs synchronously.
+- **Voice live steering**: Active desktop tasks route streaming partial transcripts and final utterances through `classify_live_steering` so halt phrases trip the kill switch, pause words suspend execution, and corrections steer the running loop.
+- **New `brain` CLI flags**: `--vlm-model <PATH>`, `--vlm-mmproj <PATH>`, `--vlm-endpoint <URL>`, `--vlm-residency <auto|co-resident|exclusive-swap>`, and endpoint auth flags `--{vlm,decisions,clef}-api-key-env <ENV>` or `--{vlm,decisions,clef}-api-key-ref <OP_REF>`.
+- **macOS permissions and OS backend status**: Interactive macOS GUI daemons run `NSApplication` (`.accessory`) on OS thread 0 and Tokio on a dedicated worker thread; CLI subcommands and headless/SSH sessions stay on standard Tokio. macOS uses live `ScreenCaptureKit` (`SCScreenshotManager`, macOS 14.0+), `CGEvent` / `CGEventTap` (Screen Recording, Accessibility, and Input Monitoring permissions), and excluded `NSPanel` overlays. Linux and Windows adapters compile cleanly behind feature gates and require platform backend completion before live desktop automation.
 
 ## Phase 3 Capabilities
 

@@ -122,7 +122,7 @@ export function mergeRecentTasks(
       taskStatusRank(current.status) === taskStatusRank(task.status)
     ) {
       const mergedSteps =
-        current.recentSteps.length === 0 && task.recentSteps.length > 0
+        task.recentSteps.length > current.recentSteps.length
           ? task.recentSteps
           : current.recentSteps;
       const mergedConsent =
@@ -1320,8 +1320,51 @@ export function applyLocalCommand(
         },
       };
     }
+    case "cancel_node_task": {
+      const targetCard = state.snapshot.library.find(
+        (card) =>
+          card.id === command.spokeId &&
+          card.evaristo.activeTask?.taskId === command.taskId,
+      );
+      if (!targetCard) {
+        return state;
+      }
+      const nowMs = Date.now();
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            const active = card.evaristo.activeTask;
+            if (
+              card.id !== command.spokeId ||
+              !active ||
+              active.taskId !== command.taskId
+            ) {
+              return card;
+            }
+            const cancelledTask: NodeTaskView = {
+              ...active,
+              status: "cancelled",
+              pendingConsent: null,
+              summary: "Cancelled by operator",
+              updatedAtMs: nowMs,
+            };
+            return {
+              ...card,
+              evaristoActive: false,
+              evaristo: {
+                ...card.evaristo,
+                busy: false,
+                activeTask: null,
+                lastCompletedTask: cancelledTask,
+              },
+            };
+          }),
+        },
+      };
+    }
     case "dispatch_node_task":
-    case "cancel_node_task":
     case "clear_overlays":
     case "ping_mcu":
     case "set_mcu_pin":

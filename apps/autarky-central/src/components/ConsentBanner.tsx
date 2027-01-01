@@ -150,9 +150,13 @@ export function ConsentBanner({
             disabled={approveDisabled}
             title={approveTitle}
             aria-label={`Approve consent #${consent.consentId} on ${spokeName}`}
-            onClick={() =>
-              onResolve(spokeId, taskId, consent.consentId, "approve")
-            }
+            onClick={() => {
+              if ((nowMs ?? Date.now()) >= consent.expiresAtMs) {
+                setClockMs(nowMs ?? Date.now());
+                return;
+              }
+              onResolve(spokeId, taskId, consent.consentId, "approve");
+            }}
           >
             Approve
           </button>

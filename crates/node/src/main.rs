@@ -24,36 +24,59 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, clap::Args)]
+struct BrainCliArgs {
+    #[arg(long, value_parser = parse_fleet_id_arg)]
+    fleet: Option<FleetId>,
+    #[arg(long)]
+    ui_port: Option<u16>,
+    #[arg(long)]
+    mesh_bind: Option<String>,
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    #[arg(long)]
+    local_spoke: Option<String>,
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    #[arg(long)]
+    no_llm: bool,
+    #[arg(long)]
+    decisions_endpoint: Option<String>,
+    #[arg(long)]
+    voice: bool,
+    #[arg(long)]
+    screen_watcher: bool,
+    #[arg(long)]
+    clef_model: Option<PathBuf>,
+    #[arg(long)]
+    clef_mmproj: Option<PathBuf>,
+    #[arg(long)]
+    clef_endpoint: Option<String>,
+    #[arg(long)]
+    clef_api_key_env: Option<String>,
+    #[arg(long)]
+    clef_api_key_ref: Option<String>,
+    #[arg(long)]
+    decisions_api_key_env: Option<String>,
+    #[arg(long)]
+    decisions_api_key_ref: Option<String>,
+    #[arg(long)]
+    vlm_model: Option<PathBuf>,
+    #[arg(long)]
+    vlm_mmproj: Option<PathBuf>,
+    #[arg(long)]
+    vlm_endpoint: Option<String>,
+    #[arg(long)]
+    vlm_api_key_env: Option<String>,
+    #[arg(long)]
+    vlm_api_key_ref: Option<String>,
+    #[arg(long, default_value = "auto")]
+    vlm_residency: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
-    Brain {
-        #[arg(long, value_parser = parse_fleet_id_arg)]
-        fleet: Option<FleetId>,
-        #[arg(long)]
-        ui_port: Option<u16>,
-        #[arg(long)]
-        mesh_bind: Option<String>,
-        #[arg(long)]
-        manifest: Option<PathBuf>,
-        #[arg(long)]
-        local_spoke: Option<String>,
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        no_llm: bool,
-        #[arg(long)]
-        decisions_endpoint: Option<String>,
-        #[arg(long)]
-        voice: bool,
-        #[arg(long)]
-        screen_watcher: bool,
-        #[arg(long)]
-        clef_model: Option<PathBuf>,
-        #[arg(long)]
-        clef_mmproj: Option<PathBuf>,
-        #[arg(long)]
-        clef_endpoint: Option<String>,
-    },
+    Brain(Box<BrainCliArgs>),
     Fleet {
         #[command(subcommand)]
         action: FleetCommand,
@@ -367,11 +390,57 @@ struct BrainRunArgs {
     state_dir_override: Option<PathBuf>,
     no_llm: bool,
     decisions_endpoint: Option<String>,
+    decisions_api_key_env: Option<String>,
+    decisions_api_key_ref: Option<String>,
     enable_voice: bool,
     screen_watcher_enabled: bool,
     clef_model_path: Option<PathBuf>,
     clef_mmproj_path: Option<PathBuf>,
     clef_endpoint: Option<String>,
+    clef_api_key_env: Option<String>,
+    clef_api_key_ref: Option<String>,
+    vlm_model_path: Option<PathBuf>,
+    vlm_mmproj_path: Option<PathBuf>,
+    vlm_endpoint: Option<String>,
+    vlm_api_key_env: Option<String>,
+    vlm_api_key_ref: Option<String>,
+    vlm_residency: String,
+}
+
+#[cfg(feature = "webui")]
+fn resolve_endpoint_auth(
+    env_var: Option<String>,
+    op_ref: Option<String>,
+    label: &str,
+) -> Result<autarky_runtime::secrets::EndpointAuth> {
+    use autarky_core::OpSecretRef;
+    use autarky_runtime::secrets::EndpointAuth;
+
+    match (env_var, op_ref) {
+        (Some(_), Some(_)) => {
+            bail!("pass at most one of --{label}-api-key-env or --{label}-api-key-ref")
+        }
+        (Some(name), None) => Ok(EndpointAuth::EnvVar(name)),
+        (None, Some(raw)) => {
+            let parsed = OpSecretRef::parse(&raw)
+                .with_context(|| format!("parse --{label}-api-key-ref"))?;
+            Ok(EndpointAuth::OpRef(parsed))
+        }
+        (None, None) => Ok(EndpointAuth::None),
+    }
+}
+
+#[cfg(feature = "webui")]
+fn parse_vlm_residency_mode(raw: &str) -> Result<autarky_runtime::vision_agent::VlmResidencyMode> {
+    use autarky_runtime::vision_agent::VlmResidencyMode;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(VlmResidencyMode::Auto),
+        "co-resident" | "co_resident" | "coresident" => Ok(VlmResidencyMode::CoResident),
+        "exclusive-swap" | "exclusive_swap" | "exclusive" => Ok(VlmResidencyMode::ExclusiveSwap),
+        other => bail!(
+            "invalid --vlm-residency {other:?}; expected auto, co-resident, or exclusive-swap"
+        ),
+    }
 }
 
 #[cfg(feature = "webui")]
@@ -385,18 +454,30 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         state_dir_override,
         no_llm,
         decisions_endpoint,
+        decisions_api_key_env,
+        decisions_api_key_ref,
         enable_voice,
         screen_watcher_enabled,
         clef_model_path,
         clef_mmproj_path,
         clef_endpoint,
+        clef_api_key_env,
+        clef_api_key_ref,
+        vlm_model_path,
+        vlm_mmproj_path,
+        vlm_endpoint,
+        vlm_api_key_env,
+        vlm_api_key_ref,
+        vlm_residency,
     } = args;
-    use autarky_core::SecretRedactor;
+    use autarky_core::{BlockedAppSet, PermissionState, SecretRedactor};
     use autarky_one::actors::{BrainConfig, BrainRuntime};
     use autarky_one::web;
+    use autarky_one::workers::VlmRuntimeConfig;
     use autarky_runtime::decisions::{
         default_qwen3_model_path, locate_llama_server, DecisionEngine, DecisionEngineConfig,
     };
+    use autarky_runtime::desktop::{default_platform_stack, SpokeDesktopSession};
     use autarky_runtime::fleet_lock::FleetLockGuard;
     use autarky_runtime::mesh::{MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity};
     use autarky_runtime::secrets::SecretVault;
@@ -405,6 +486,12 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+
+    let decisions_auth =
+        resolve_endpoint_auth(decisions_api_key_env, decisions_api_key_ref, "decisions")?;
+    let clef_auth = resolve_endpoint_auth(clef_api_key_env, clef_api_key_ref, "clef")?;
+    let vlm_auth = resolve_endpoint_auth(vlm_api_key_env, vlm_api_key_ref, "vlm")?;
+    let residency_mode = parse_vlm_residency_mode(&vlm_residency)?;
 
     let paths = resolve_fleet_environment(&fleet_id, state_dir_override);
     let _fleet_lock = FleetLockGuard::acquire(&paths.lock_file).with_context(|| {
@@ -477,7 +564,13 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         None
     } else if let Some(endpoint) = decisions_endpoint.as_deref() {
         let cfg = DecisionEngineConfig::phase1_qwen3_local();
-        match DecisionEngine::with_endpoint(endpoint, cfg, kill_switch.clone()) {
+        match DecisionEngine::with_endpoint_auth(
+            endpoint,
+            decisions_auth.clone(),
+            None,
+            cfg,
+            kill_switch.clone(),
+        ) {
             Ok(engine) => {
                 println!(
                     "decisions engine=external endpoint={}",
@@ -605,6 +698,47 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
             });
     }
 
+    let (obs, act, ov) = default_platform_stack();
+    let local_desktop_session = Arc::new(SpokeDesktopSession::new(
+        obs,
+        act,
+        ov,
+        kill_switch.clone(),
+        BlockedAppSet::security_defaults(),
+        Arc::new(redactor.clone()),
+    ));
+    #[cfg(target_os = "macos")]
+    let local_takeover_monitor = if autarky_runtime::desktop::is_gui_session()
+        && local_desktop_session
+            .probe_capabilities()
+            .permissions
+            .listen_input
+            == PermissionState::Granted
+    {
+        match autarky_runtime::desktop::macos::MacOsTakeoverMonitor::start(
+            local_desktop_session.takeover_counter(),
+            kill_switch.clone(),
+        ) {
+            Ok(mon) => Some(mon),
+            Err(err) => {
+                eprintln!("local takeover monitor disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let local_spoke_for_takeover = local_spoke_id.clone();
+    let vlm_config = VlmRuntimeConfig {
+        endpoint: vlm_endpoint,
+        model_path: vlm_model_path,
+        mmproj_path: vlm_mmproj_path,
+        auth: vlm_auth,
+        residency_mode,
+        ..VlmRuntimeConfig::default()
+    };
+
     let runtime = BrainRuntime::spawn(BrainConfig {
         fleet_id: fleet_id.clone(),
         manifest,
@@ -628,10 +762,33 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         clef_model_path,
         clef_mmproj_path,
         clef_endpoint,
+        clef_auth: Some(clef_auth),
+        local_desktop_session: Some(Arc::clone(&local_desktop_session)),
+        vlm_config: Some(vlm_config),
         screen_watcher_enabled,
         redactor,
         ..BrainConfig::default()
     });
+
+    let takeover_poll_task = {
+        let workers = runtime.workers.clone();
+        let session = Arc::clone(&local_desktop_session);
+        let takeover_gen = session.takeover_counter();
+        let mut last_gen = takeover_gen.load(std::sync::atomic::Ordering::Acquire);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let current = takeover_gen.load(std::sync::atomic::Ordering::Acquire);
+                if current != last_gen {
+                    last_gen = current;
+                    let _ = session.release_all_held_now();
+                    workers.notify_user_takeover(&local_spoke_for_takeover);
+                }
+            }
+        })
+    };
 
     let ui_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), resolved_ui_port);
     let server = web::start_server(ui_addr, runtime.clone())
@@ -660,6 +817,10 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
     );
 
     autarky_one::shutdown_signal().await;
+    takeover_poll_task.abort();
+    let _ = local_desktop_session.release_all_held_now();
+    #[cfg(target_os = "macos")]
+    drop(local_takeover_monitor);
     runtime.shutdown().await;
     server.shutdown_graceful().await;
     drop(runtime);
@@ -1026,25 +1187,34 @@ async fn run_doctor(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Brain {
-            fleet,
-            ui_port,
-            mesh_bind,
-            manifest,
-            local_spoke,
-            state_dir,
-            no_llm,
-            decisions_endpoint,
-            voice,
-            screen_watcher,
-            clef_model,
-            clef_mmproj,
-            clef_endpoint,
-        } => {
+        Command::Brain(boxed) => {
+            let BrainCliArgs {
+                fleet,
+                ui_port,
+                mesh_bind,
+                manifest,
+                local_spoke,
+                state_dir,
+                no_llm,
+                decisions_endpoint,
+                voice,
+                screen_watcher,
+                clef_model,
+                clef_mmproj,
+                clef_endpoint,
+                clef_api_key_env,
+                clef_api_key_ref,
+                decisions_api_key_env,
+                decisions_api_key_ref,
+                vlm_model,
+                vlm_mmproj,
+                vlm_endpoint,
+                vlm_api_key_env,
+                vlm_api_key_ref,
+                vlm_residency,
+            } = *boxed;
             let fleet_id = fleet.unwrap_or_else(FleetId::default_fleet);
             #[cfg(feature = "webui")]
             {
@@ -1057,11 +1227,21 @@ async fn main() -> Result<()> {
                     state_dir_override: state_dir,
                     no_llm,
                     decisions_endpoint,
+                    decisions_api_key_env,
+                    decisions_api_key_ref,
                     enable_voice: voice,
                     screen_watcher_enabled: screen_watcher,
                     clef_model_path: clef_model,
                     clef_mmproj_path: clef_mmproj,
                     clef_endpoint,
+                    clef_api_key_env,
+                    clef_api_key_ref,
+                    vlm_model_path: vlm_model,
+                    vlm_mmproj_path: vlm_mmproj,
+                    vlm_endpoint,
+                    vlm_api_key_env,
+                    vlm_api_key_ref,
+                    vlm_residency,
                 })
                 .await
             }
@@ -1081,6 +1261,16 @@ async fn main() -> Result<()> {
                     clef_model,
                     clef_mmproj,
                     clef_endpoint,
+                    clef_api_key_env,
+                    clef_api_key_ref,
+                    decisions_api_key_env,
+                    decisions_api_key_ref,
+                    vlm_model,
+                    vlm_mmproj,
+                    vlm_endpoint,
+                    vlm_api_key_env,
+                    vlm_api_key_ref,
+                    vlm_residency,
                 );
                 run_brain().await
             }
@@ -1115,6 +1305,62 @@ async fn main() -> Result<()> {
             local_spoke,
         } => run_doctor(fleet, manifest, local_spoke).await,
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "spoke"))]
+struct StopMacOsLoopGuard;
+
+#[cfg(all(target_os = "macos", feature = "spoke"))]
+impl Drop for StopMacOsLoopGuard {
+    fn drop(&mut self) {
+        autarky_runtime::desktop::stop_macos_app_loop();
+    }
+}
+
+fn run_on_tokio(cli: Cli) -> Result<()> {
+    #[cfg(any(feature = "webui", feature = "edge"))]
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("build tokio runtime")?
+            .block_on(async_main(cli))
+    }
+    #[cfg(not(any(feature = "webui", feature = "edge")))]
+    {
+        let _ = cli;
+        bail!("autarky-one requires edge, spoke, or brain-full feature profile")
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    #[cfg(all(target_os = "macos", feature = "spoke"))]
+    {
+        let needs_gui_loop = matches!(
+            cli.command,
+            Command::Brain { .. } | Command::Spoke { .. }
+        ) && autarky_runtime::desktop::is_gui_session();
+
+        if needs_gui_loop {
+            autarky_runtime::desktop::init_macos_app_accessory();
+            let worker = std::thread::Builder::new()
+                .name("autarky-tokio-main".to_string())
+                .spawn(move || {
+                    let _stop_guard = StopMacOsLoopGuard;
+                    run_on_tokio(cli)
+                })
+                .context("spawn autarky-tokio-main thread")?;
+            autarky_runtime::desktop::run_macos_app_loop();
+            return match worker.join() {
+                Ok(res) => res,
+                Err(_) => bail!("autarky-tokio-main thread panicked"),
+            };
+        }
+    }
+
+    run_on_tokio(cli)
 }
 
 #[cfg(all(test, feature = "webui", unix))]

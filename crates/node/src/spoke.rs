@@ -1,15 +1,22 @@
 use anyhow::{bail, Context, Result};
 use autarky_core::{
-    FleetId, FleetIntent, KillSwitchLatch, MeshBindAddr, PairInviteUri, SpokeId, TaskId,
+    DeviceTier, FleetId, FleetIntent, KillSwitchLatch, MeshBindAddr, PairInviteUri, SpokeId,
+    TaskId,
 };
+#[cfg(feature = "spoke")]
+use autarky_core::HaltSource;
 use autarky_runtime::fs_util::atomic_write_private;
 use autarky_runtime::mcu::McuBridge;
 use autarky_runtime::mesh::{
-    decode_pubkey_hex, encode_pubkey_hex, MeshClient, MeshClientFrame, MeshError, PeerIdentity,
-    RemoteTaskOutcome, RemoteTaskProgress, RemoteTaskRequest,
+    decode_pubkey_hex, encode_pubkey_hex, MeshCapabilities, MeshClient, MeshClientFrame, MeshError,
+    PeerIdentity, RemoteTaskOutcome, RemoteTaskProgress, RemoteTaskRequest,
 };
 #[cfg(feature = "spoke")]
-use autarky_core::{BlockedAppSet, SecretRedactor};
+use autarky_core::{ActionError, BlockedAppSet, PermissionState, SecretRedactor};
+#[cfg(feature = "spoke")]
+use autarky_runtime::desktop::{default_platform_stack, unix_time_ms, SpokeDesktopSession};
+#[cfg(all(feature = "spoke", target_os = "macos"))]
+use autarky_runtime::desktop::macos::MacOsTakeoverMonitor;
 #[cfg(feature = "spoke")]
 use autarky_runtime::orca::{AgentProvider, OrcaProvider, OrcaProviderConfig};
 #[cfg(feature = "spoke")]
@@ -17,12 +24,18 @@ use autarky_runtime::screen::{
     capture_redacted_local_frame, FrameCapturer, LocalScreenCaptureOutcome, MacOsScreenCapturer,
     MacOsWindowInspector, WindowInspector,
 };
+#[cfg(feature = "spoke")]
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(feature = "spoke")]
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 #[cfg(any(test, feature = "test-support"))]
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "spoke")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "spoke")]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -177,6 +190,8 @@ pub struct SpokeRuntimeHooks {
     pub screen_inspector: Option<Arc<dyn WindowInspector>>,
     #[cfg(feature = "spoke")]
     pub screen_capturer: Option<Arc<dyn FrameCapturer>>,
+    #[cfg(feature = "spoke")]
+    pub desktop_session: Option<Arc<SpokeDesktopSession>>,
     #[cfg(any(test, feature = "test-support"))]
     pub intent_delay: Option<Duration>,
 }
@@ -189,9 +204,18 @@ struct ReconnectSpec {
     identity: PeerIdentity,
     spoke_id: SpokeId,
     fleet_id: FleetId,
+    device_tier: DeviceTier,
     initial_backoff: Duration,
     max_backoff: Duration,
     hooks: SpokeRuntimeHooks,
+}
+
+fn default_device_tier_for_profile() -> DeviceTier {
+    if cfg!(feature = "spoke") {
+        DeviceTier::TierACompute
+    } else {
+        DeviceTier::TierBEdgeSbc
+    }
 }
 
 async fn reconnect_enrolled(spec: &ReconnectSpec) -> Result<MeshClient, MeshError> {
@@ -238,6 +262,7 @@ pub async fn run_spoke_join(
         identity,
         spoke_id: client.spoke_id().clone(),
         fleet_id: fleet_id.clone(),
+        device_tier: invite.tier,
         initial_backoff: DEFAULT_INITIAL_BACKOFF,
         max_backoff: DEFAULT_MAX_BACKOFF,
         hooks: SpokeRuntimeHooks::default(),
@@ -272,6 +297,7 @@ pub async fn run_spoke_connect(
         identity,
         spoke_id,
         fleet_id: enrolled_fleet,
+        device_tier: default_device_tier_for_profile(),
         initial_backoff: DEFAULT_INITIAL_BACKOFF,
         max_backoff: DEFAULT_MAX_BACKOFF,
         hooks: SpokeRuntimeHooks::default(),
@@ -313,6 +339,7 @@ where
         identity,
         spoke_id: client.spoke_id().clone(),
         fleet_id: fleet_id.clone(),
+        device_tier: invite.tier,
         initial_backoff: options.initial_backoff,
         max_backoff: options.max_backoff,
         hooks: options.hooks,
@@ -366,12 +393,54 @@ async fn wait_for_halt(halt_rx: &mut watch::Receiver<u64>, kill_switch: &KillSwi
     std::future::pending::<()>().await;
 }
 
+#[cfg(feature = "spoke")]
+fn build_mesh_capabilities(
+    tier: DeviceTier,
+    session: Option<&SpokeDesktopSession>,
+) -> MeshCapabilities {
+    let profile = autarky_runtime::enabled_profile().to_string();
+    let Some(session) = session else {
+        return MeshCapabilities::basic(tier, profile);
+    };
+    let snap = session.probe_capabilities();
+    MeshCapabilities {
+        tier,
+        profile,
+        window_system: snap.window_system,
+        session_boot_id: snap.session_boot_id,
+        displays: snap.displays,
+        can_capture_screen: snap.can_capture_screen,
+        can_inject_input: snap.can_inject_input,
+        can_render_overlay: snap.can_render_overlay,
+        keyboard_layout: snap.keyboard_layout,
+        permissions: snap.permissions,
+    }
+}
+
+#[cfg(not(feature = "spoke"))]
+fn build_mesh_capabilities(tier: DeviceTier, _session: Option<&()>) -> MeshCapabilities {
+    MeshCapabilities::basic(tier, autarky_runtime::enabled_profile().to_string())
+}
+
+#[cfg(feature = "spoke")]
+fn map_desktop_err(err: ActionError) -> RemoteTaskOutcome {
+    match err {
+        ActionError::Halted => RemoteTaskOutcome::Halted,
+        other => RemoteTaskOutcome::Failed {
+            error: other.to_string(),
+        },
+    }
+}
+
 async fn execute_spoke_task(
     spoke_id: &SpokeId,
     request: RemoteTaskRequest,
     kill_switch: &KillSwitchLatch,
     started: Instant,
     hooks: &SpokeRuntimeHooks,
+    #[cfg(feature = "spoke")] desktop_session: Option<&Arc<SpokeDesktopSession>>,
+    #[cfg(not(feature = "spoke"))] _desktop_session: Option<&()>,
+    device_tier: DeviceTier,
 ) -> RemoteTaskOutcome {
     let exec_started = Instant::now();
     if kill_switch.is_halted() {
@@ -542,32 +611,195 @@ async fn execute_spoke_task(
                 },
             }
         }
-        RemoteTaskRequest::ProbeCapabilities
-        | RemoteTaskRequest::ObserveDisplay { .. }
+        #[cfg(feature = "spoke")]
+        RemoteTaskRequest::ProbeCapabilities => match desktop_session {
+            Some(session) => RemoteTaskOutcome::CapabilitiesProbed {
+                capabilities: build_mesh_capabilities(device_tier, Some(session.as_ref())),
+            },
+            None => RemoteTaskOutcome::CapabilitiesProbed {
+                capabilities: build_mesh_capabilities(device_tier, None),
+            },
+        },
+        #[cfg(feature = "spoke")]
+        RemoteTaskRequest::ObserveDisplay {
+            target,
+            crop,
+            max_width,
+            max_height,
+        } => {
+            let Some(session) = desktop_session else {
+                return RemoteTaskOutcome::Unsupported {
+                    reason: "desktop session unavailable".to_string(),
+                };
+            };
+            match session
+                .observe_display(&target, crop, max_width, max_height)
+                .await
+            {
+                Ok(payload) => RemoteTaskOutcome::DesktopObserved {
+                    meta: Box::new(payload.meta),
+                    jpeg_base64: BASE64_STANDARD.encode(payload.frame.bytes()),
+                    visible_windows: payload.visible_windows,
+                    focused_private_browsing: payload.focused_private_browsing,
+                },
+                Err(err) => map_desktop_err(err),
+            }
+        }
+        #[cfg(feature = "spoke")]
+        RemoteTaskRequest::InspectFocus { target } => {
+            let Some(session) = desktop_session else {
+                return RemoteTaskOutcome::Unsupported {
+                    reason: "desktop session unavailable".to_string(),
+                };
+            };
+            match session.inspect_focus(&target) {
+                Ok(focused) => RemoteTaskOutcome::FocusInspected { focused },
+                Err(err) => map_desktop_err(err),
+            }
+        }
+        #[cfg(feature = "spoke")]
+        RemoteTaskRequest::ExecuteDesktopAction { target, action } => {
+            let Some(session) = desktop_session else {
+                return RemoteTaskOutcome::Unsupported {
+                    reason: "desktop session unavailable".to_string(),
+                };
+            };
+            match session.execute_action(&target, action).await {
+                Ok(result) => RemoteTaskOutcome::DesktopActionCompleted { result },
+                Err(err) => map_desktop_err(err),
+            }
+        }
+        #[cfg(feature = "spoke")]
+        RemoteTaskRequest::UpdateOverlay { target, command } => {
+            let Some(session) = desktop_session else {
+                return RemoteTaskOutcome::Unsupported {
+                    reason: "desktop session unavailable".to_string(),
+                };
+            };
+            match session.update_overlay(&target, &command) {
+                Ok(()) => RemoteTaskOutcome::OverlayUpdated,
+                Err(err) => map_desktop_err(err),
+            }
+        }
+        #[cfg(not(feature = "spoke"))]
+        RemoteTaskRequest::ProbeCapabilities => RemoteTaskOutcome::CapabilitiesProbed {
+            capabilities: build_mesh_capabilities(device_tier, None),
+        },
+        #[cfg(not(feature = "spoke"))]
+        RemoteTaskRequest::ObserveDisplay { .. }
         | RemoteTaskRequest::InspectFocus { .. }
         | RemoteTaskRequest::ExecuteDesktopAction { .. }
         | RemoteTaskRequest::UpdateOverlay { .. } => RemoteTaskOutcome::Unsupported {
-            reason: "desktop control RPC handled in P4-5".to_string(),
+            reason: format!(
+                "desktop control unavailable in {} profile",
+                autarky_runtime::enabled_profile()
+            ),
         },
     }
 }
 
-async fn drive_single_connection<F>(
-    client: MeshClient,
-    kill_switch: &KillSwitchLatch,
+#[cfg(feature = "spoke")]
+async fn probe_mesh_capabilities_async(
+    device_tier: DeviceTier,
+    desktop_session: Option<&Arc<SpokeDesktopSession>>,
+) -> MeshCapabilities {
+    let Some(session) = desktop_session.cloned() else {
+        return build_mesh_capabilities(device_tier, None);
+    };
+    tokio::task::spawn_blocking(move || build_mesh_capabilities(device_tier, Some(session.as_ref())))
+        .await
+        .unwrap_or_else(|_| build_mesh_capabilities(device_tier, None))
+}
+
+#[cfg(not(feature = "spoke"))]
+async fn probe_mesh_capabilities_async(
+    device_tier: DeviceTier,
+    _desktop_session: Option<&()>,
+) -> MeshCapabilities {
+    build_mesh_capabilities(device_tier, None)
+}
+
+struct SpokeConnCtx<'a> {
+    kill_switch: &'a KillSwitchLatch,
     started: Instant,
     heartbeat_secs: u64,
-    hooks: &SpokeRuntimeHooks,
+    device_tier: DeviceTier,
+    hooks: &'a SpokeRuntimeHooks,
+    #[cfg(feature = "spoke")]
+    desktop_session: Option<&'a Arc<SpokeDesktopSession>>,
+    #[cfg(not(feature = "spoke"))]
+    desktop_session: Option<&'a ()>,
+}
+
+async fn drive_single_connection<F>(
+    client: MeshClient,
+    ctx: &SpokeConnCtx<'_>,
     shutdown: &mut std::pin::Pin<&mut F>,
 ) -> ConnectionExit
 where
     F: Future<Output = ()>,
 {
+    let kill_switch = ctx.kill_switch;
+    let started = ctx.started;
+    let heartbeat_secs = ctx.heartbeat_secs;
+    let device_tier = ctx.device_tier;
+    let hooks = ctx.hooks;
+    let desktop_session = ctx.desktop_session;
     let (mut reader, tx) = client.split();
     let spoke_id = reader.spoke_id().clone();
     let (halt_tx, _) = watch::channel(kill_switch.snapshot().epoch);
     let (done_tx, mut done_rx) = mpsc::channel::<TaskId>(64);
     let mut active_tasks: HashMap<TaskId, watch::Sender<bool>> = HashMap::new();
+
+    let initial_caps = probe_mesh_capabilities_async(device_tier, desktop_session).await;
+    if let Err(err) = tx.send_capabilities_updated(initial_caps).await {
+        return ConnectionExit::Disconnected(format!("send initial capabilities failed: {err}"));
+    }
+
+    #[cfg(feature = "spoke")]
+    let last_remote_halt_epoch = Arc::new(AtomicU64::new(kill_switch.snapshot().epoch));
+    #[cfg(feature = "spoke")]
+    let monitor_task = desktop_session.map(|session| {
+        let session_clone = Arc::clone(session);
+        let takeover_gen = session.takeover_counter();
+        let mut last_takeover = takeover_gen.load(Ordering::Acquire);
+        let ks = kill_switch.clone();
+        let remote_halt_epoch = Arc::clone(&last_remote_halt_epoch);
+        let mut last_local_halt_epoch = ks.snapshot().epoch;
+        let tx_mon = tx.clone();
+        tokio::spawn(async move {
+            let mut poll = tokio::time::interval(Duration::from_millis(5));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                poll.tick().await;
+                let current_takeover = takeover_gen.load(Ordering::Acquire);
+                if current_takeover != last_takeover {
+                    last_takeover = current_takeover;
+                    let _ = session_clone.release_all_held_now();
+                    if tx_mon.send_user_takeover(unix_time_ms()).await.is_err() {
+                        break;
+                    }
+                }
+                let snap = ks.snapshot();
+                if snap.halted && snap.epoch > last_local_halt_epoch {
+                    last_local_halt_epoch = snap.epoch;
+                    let _ = session_clone.release_all_held_now();
+                    if snap.epoch > remote_halt_epoch.load(Ordering::Acquire) {
+                        let source = snap.source.unwrap_or(HaltSource::LocalHotkey);
+                        if tx_mon
+                            .send_halt_immediate(source, snap.epoch)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    last_local_halt_epoch = snap.epoch;
+                }
+            }
+        })
+    });
 
     let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_secs.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -601,6 +833,16 @@ where
                 }
             }
             SpokeLoopEvent::Frame(Ok(MeshClientFrame::HaltImmediate { source, epoch })) => {
+                #[cfg(feature = "spoke")]
+                {
+                    let prev = last_remote_halt_epoch.load(Ordering::Acquire);
+                    if epoch > prev {
+                        last_remote_halt_epoch.store(epoch, Ordering::Release);
+                    }
+                    if let Some(session) = desktop_session {
+                        let _ = session.release_all_held_now();
+                    }
+                }
                 let (state, _) = kill_switch.trip_with_epoch(source, epoch);
                 let _ = halt_tx.send(state.epoch);
                 for cancel_tx in active_tasks.values() {
@@ -620,12 +862,24 @@ where
                 let task_ks = kill_switch.clone();
                 let task_hooks = hooks.clone();
                 let task_done = done_tx.clone();
+                #[cfg(feature = "spoke")]
+                let task_session = desktop_session.cloned();
+                #[cfg(not(feature = "spoke"))]
+                let task_session: Option<()> = None;
                 tokio::spawn(async move {
                     let _ = task_tx
                         .send_task_progress(task_id, RemoteTaskProgress::Started)
                         .await;
                     let outcome = tokio::select! {
-                        res = execute_spoke_task(&task_spoke, request, &task_ks, started, &task_hooks) => res,
+                        res = execute_spoke_task(
+                            &task_spoke,
+                            request,
+                            &task_ks,
+                            started,
+                            &task_hooks,
+                            task_session.as_ref(),
+                            device_tier,
+                        ) => res,
                         _ = wait_for_cancel(&mut cancel_rx) => RemoteTaskOutcome::Cancelled,
                         _ = wait_for_halt(&mut halt_rx, &task_ks) => RemoteTaskOutcome::Halted,
                     };
@@ -634,6 +888,10 @@ where
                 });
             }
             SpokeLoopEvent::Frame(Ok(MeshClientFrame::TaskCancel { task_id, reason: _ })) => {
+                #[cfg(feature = "spoke")]
+                if let Some(session) = desktop_session {
+                    let _ = session.release_all_held_now();
+                }
                 if let Some(cancel_tx) = active_tasks.get(&task_id) {
                     let _ = cancel_tx.send(true);
                 }
@@ -648,10 +906,70 @@ where
         }
     };
 
+    #[cfg(feature = "spoke")]
+    {
+        if let Some(task) = monitor_task {
+            task.abort();
+        }
+        if let Some(session) = desktop_session {
+            let _ = session.release_all_held_now();
+        }
+    }
+
     for cancel_tx in active_tasks.values() {
         let _ = cancel_tx.send(true);
     }
     exit
+}
+
+#[cfg(feature = "spoke")]
+struct SpokeDesktopInit {
+    kill_switch: KillSwitchLatch,
+    session: Option<Arc<SpokeDesktopSession>>,
+    #[cfg(target_os = "macos")]
+    _takeover_monitor: Option<MacOsTakeoverMonitor>,
+}
+
+#[cfg(feature = "spoke")]
+fn init_spoke_desktop_session(hooks: &SpokeRuntimeHooks) -> SpokeDesktopInit {
+    if let Some(injected) = hooks.desktop_session.clone() {
+        return SpokeDesktopInit {
+            kill_switch: injected.kill_switch().clone(),
+            session: Some(injected),
+            #[cfg(target_os = "macos")]
+            _takeover_monitor: None,
+        };
+    }
+    let kill_switch = KillSwitchLatch::new();
+    let (obs, act, ov) = default_platform_stack();
+    #[cfg(target_os = "macos")]
+    let can_listen_input = obs.probe_permissions().listen_input == PermissionState::Granted;
+    let session = Arc::new(SpokeDesktopSession::new(
+        obs,
+        act,
+        ov,
+        kill_switch.clone(),
+        BlockedAppSet::security_defaults(),
+        Arc::new(SecretRedactor::with_default_blocklist()),
+    ));
+    #[cfg(target_os = "macos")]
+    let takeover_monitor = if autarky_runtime::desktop::is_gui_session() && can_listen_input {
+        match MacOsTakeoverMonitor::start(session.takeover_counter(), kill_switch.clone()) {
+            Ok(mon) => Some(mon),
+            Err(err) => {
+                eprintln!("takeover monitor disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    SpokeDesktopInit {
+        kill_switch,
+        session: Some(session),
+        #[cfg(target_os = "macos")]
+        _takeover_monitor: takeover_monitor,
+    }
 }
 
 async fn run_connected_spoke_loop<F>(
@@ -663,6 +981,19 @@ async fn run_connected_spoke_loop<F>(
 where
     F: Future<Output = ()>,
 {
+    #[cfg(feature = "spoke")]
+    let SpokeDesktopInit {
+        kill_switch,
+        session: desktop_session,
+        #[cfg(target_os = "macos")]
+        _takeover_monitor,
+    } = {
+        let hooks_clone = spec.hooks.clone();
+        tokio::task::spawn_blocking(move || init_spoke_desktop_session(&hooks_clone))
+            .await
+            .expect("init spoke desktop session task")
+    };
+    #[cfg(not(feature = "spoke"))]
     let kill_switch = KillSwitchLatch::new();
     let started = Instant::now();
     let mut backoff = spec.initial_backoff;
@@ -712,16 +1043,18 @@ where
             }
         };
 
-        match drive_single_connection(
-            client,
-            &kill_switch,
+        let conn_ctx = SpokeConnCtx {
+            kill_switch: &kill_switch,
             started,
             heartbeat_secs,
-            &spec.hooks,
-            &mut shutdown,
-        )
-        .await
-        {
+            device_tier: spec.device_tier,
+            hooks: &spec.hooks,
+            #[cfg(feature = "spoke")]
+            desktop_session: desktop_session.as_ref(),
+            #[cfg(not(feature = "spoke"))]
+            desktop_session: None,
+        };
+        match drive_single_connection(client, &conn_ctx, &mut shutdown).await {
             ConnectionExit::Shutdown => {
                 println!("spoke shutting down cleanly");
                 return Ok(());

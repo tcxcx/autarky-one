@@ -1,17 +1,32 @@
 use crate::actors::{now_epoch_ms, FleetRegistryActor, ScreenWatcherActor};
 use autarky_core::{
-    blocked_privacy_verdict, plan_utterance, quick_rule_decide, BatchId, BlockedAppSet,
-    CaptureRedactionOutcome, ClauseDecision, DecisionSource, FleetDecisionBatch, FleetId,
-    FleetIntent, HaltSource, KillSwitchLatch, NodeEvaristoSummary, NodeTaskSpec, NodeTaskStatus,
-    NodeTaskView, ScreenTriageView, ScrubbedText, SecretRedactor, SpokeId, TaskExecutionLocation,
-    TaskId, TaskOrigin, UiEvent,
+    blocked_privacy_verdict, plan_utterance, quick_rule_decide, resolve_authorized_target,
+    BatchId, BlockedAppSet, CaptureRedactionOutcome, ClauseDecision,
+    DecisionSource, DesktopTarget, DisplayId, FleetDecisionBatch, FleetId, FleetIntent,
+    HaltSource, KillSwitchLatch, NodeEvaristoSummary, NodeTaskSpec, NodeTaskStatus, NodeTaskView,
+    OverlayCommand, PolicyConfig, ScreenTriageView, ScrubbedText, SecretRedactor, SpokeId,
+    TaskExecutionLocation, TaskId, TaskOrigin, UiEvent,
+};
+use autarky_runtime::computer_use::{
+    ComputerUseConfig, ComputerUseDeps, ComputerUseLoop, LoopExit, LoopProgressEvent,
+    TaskCheckpointStore, TaskControlChannel, TaskControlCmd, TaskControlHandle,
 };
 use autarky_runtime::decisions::DecisionEngine;
+use autarky_runtime::desktop::{
+    DesktopExecutor, LocalDesktopExecutor, MeshDesktopExecutor, SpokeDesktopSession,
+};
 use autarky_runtime::mesh::{
     MeshError, MeshServerHandle, RemoteTaskOutcome, RemoteTaskRequest,
 };
 use autarky_runtime::orca::{AgentProvider, OrcaProvider};
+use autarky_runtime::secrets::{EndpointAuth, SecretVault};
+use autarky_runtime::vision_agent::{
+    resolve_default_vlm_model_paths, OpenAiVisionToolClient, VisionToolModel, VlmHostResources,
+    VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode, VlmServerConfig,
+    DEFAULT_VLM_PEAK_GIB_8B,
+};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -19,7 +34,35 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 const WORKER_MAILBOX_CAPACITY: usize = 16;
 const MAX_RECENT_NODE_TASKS: usize = 20;
+const MAX_RECENT_DESKTOP_STEPS: usize = 50;
 const DEFAULT_REMOTE_TASK_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_VLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_VLM_STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Debug)]
+pub struct VlmRuntimeConfig {
+    pub endpoint: Option<String>,
+    pub model_path: Option<PathBuf>,
+    pub mmproj_path: Option<PathBuf>,
+    pub auth: EndpointAuth,
+    pub residency_mode: VlmResidencyMode,
+    pub request_timeout: Duration,
+    pub startup_timeout: Duration,
+}
+
+impl Default for VlmRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            model_path: None,
+            mmproj_path: None,
+            auth: EndpointAuth::None,
+            residency_mode: VlmResidencyMode::Auto,
+            request_timeout: DEFAULT_VLM_REQUEST_TIMEOUT,
+            startup_timeout: DEFAULT_VLM_STARTUP_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct NodeWorkerSnapshot {
@@ -55,6 +98,11 @@ pub(crate) struct WorkerExecutionDeps {
     pub screen_watcher: ScreenWatcherActor,
     pub orca_provider: Option<Arc<OrcaProvider>>,
     pub mesh_handle: Option<Weak<MeshServerHandle>>,
+    pub checkpoint_store: Option<Arc<TaskCheckpointStore>>,
+    pub local_desktop_session: Option<Arc<SpokeDesktopSession>>,
+    pub vlm_model: Option<Arc<dyn VisionToolModel>>,
+    pub vlm_config: Option<VlmRuntimeConfig>,
+    pub secret_vault: Arc<Mutex<Option<Arc<SecretVault>>>>,
     pub redactor: SecretRedactor,
     pub events_tx: broadcast::Sender<UiEvent>,
     pub remote_task_timeout: Duration,
@@ -63,6 +111,8 @@ pub(crate) struct WorkerExecutionDeps {
 #[derive(Clone)]
 pub struct NodeWorkerPool {
     workers: Arc<RwLock<BTreeMap<SpokeId, NodeWorkerHandle>>>,
+    desktop_controls: Arc<Mutex<BTreeMap<(SpokeId, TaskId), TaskControlHandle>>>,
+    desktop_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     next_task_id: Arc<AtomicU64>,
     halt_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
@@ -75,6 +125,8 @@ impl NodeWorkerPool {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             workers: Arc::new(RwLock::new(BTreeMap::new())),
+            desktop_controls: Arc::new(Mutex::new(BTreeMap::new())),
+            desktop_tasks: Arc::new(Mutex::new(Vec::new())),
             next_task_id: Arc::new(AtomicU64::new(1)),
             halt_tx,
             shutdown_tx,
@@ -203,20 +255,312 @@ impl NodeWorkerPool {
         }
     }
 
+    pub fn start_desktop_task(
+        &self,
+        target: DesktopTarget,
+        instruction: ScrubbedText,
+        origin: TaskOrigin,
+    ) -> Result<NodeTaskView, String> {
+        if self.deps.kill_switch.is_halted() {
+            return Err("fleet is halted; reset kill-switch before starting desktop tasks".to_string());
+        }
+        let reg = self.deps.registry.snapshot();
+        let Some(detail) = reg.details.get(target.spoke_id.as_str()) else {
+            return Err(format!("unknown target spoke {}", target.spoke_id.as_str()));
+        };
+        let authorized = resolve_authorized_target(
+            &target.spoke_id,
+            target.display_id,
+            detail.card.online,
+            detail.session_boot_id.as_ref(),
+            &detail.displays,
+        )
+        .map_err(|err| err.to_string())?;
+        if authorized.session_boot_id != target.session_boot_id {
+            return Err(format!(
+                "stale sessionBootId for {}: expected {} got {}",
+                target.spoke_id.as_str(),
+                authorized.session_boot_id.as_str(),
+                target.session_boot_id.as_str()
+            ));
+        }
+
+        let is_local = target.spoke_id == self.deps.local_spoke_id;
+        let executor: Arc<dyn DesktopExecutor> = if is_local {
+            let Some(session) = self.deps.local_desktop_session.clone() else {
+                return Err(format!(
+                    "local desktop session unavailable on {}",
+                    target.spoke_id.as_str()
+                ));
+            };
+            Arc::new(LocalDesktopExecutor::new(session))
+        } else {
+            let Some(mesh) = self.deps.mesh_handle.as_ref().and_then(Weak::upgrade) else {
+                return Err(format!(
+                    "target spoke {} is offline (mesh disabled)",
+                    target.spoke_id.as_str()
+                ));
+            };
+            if !mesh.is_peer_connected(&target.spoke_id) {
+                return Err(format!(
+                    "target spoke {} is offline",
+                    target.spoke_id.as_str()
+                ));
+            }
+            Arc::new(MeshDesktopExecutor::new(
+                mesh,
+                target.spoke_id.clone(),
+                self.deps.remote_task_timeout,
+                Arc::new(self.deps.redactor.clone()),
+            ))
+        };
+
+        let task_id = self.alloc_task_id();
+        let handle = self.ensure_worker(target.spoke_id.clone());
+        let now_ms = now_epoch_ms();
+        let location = if is_local {
+            TaskExecutionLocation::LocalBrain
+        } else {
+            TaskExecutionLocation::RemoteMesh
+        };
+        let view = NodeTaskView {
+            task_id,
+            batch_id: None,
+            spoke_id: target.spoke_id.clone(),
+            intent: FleetIntent::DesktopControl,
+            origin,
+            location,
+            status: NodeTaskStatus::Running,
+            instruction: instruction.clone(),
+            summary: Some(self.deps.redactor.scrub("starting desktop task")),
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            latency_ms: None,
+            target_display: Some(target.display_id),
+            current_step: None,
+            pending_consent: None,
+            recent_steps: Vec::new(),
+        };
+
+        let (control_handle, control_rx) = TaskControlChannel::pair(32);
+        if let Ok(mut map) = self.desktop_controls.lock() {
+            map.insert((target.spoke_id.clone(), task_id), control_handle);
+        }
+        update_snapshot_and_emit(
+            &handle.snapshot_tx,
+            &self.deps.events_tx,
+            &target.spoke_id,
+            &view,
+            None,
+        );
+
+        let deps = Arc::clone(&self.deps);
+        let controls_map = Arc::clone(&self.desktop_controls);
+        let worker_snapshot_tx = handle.snapshot_tx.clone();
+        let worker_cancels = Arc::clone(&handle.active_cancels);
+        let initial_view = view.clone();
+        let target_spoke = target.spoke_id.clone();
+
+        let join = tokio::spawn(async move {
+            let started = Instant::now();
+            let vlm = match resolve_vlm_model(&deps).await {
+                Ok(model) => model,
+                Err(reason) => {
+                    if let Ok(mut map) = controls_map.lock() {
+                        map.remove(&(target_spoke.clone(), task_id));
+                    }
+                    let mut failed = initial_view;
+                    failed.status = NodeTaskStatus::Failed;
+                    failed.summary = Some(deps.redactor.scrub(&reason));
+                    failed.updated_at_ms = now_epoch_ms();
+                    failed.latency_ms =
+                        Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+                    update_snapshot_and_emit(
+                        &worker_snapshot_tx,
+                        &deps.events_tx,
+                        &target_spoke,
+                        &failed,
+                        None,
+                    );
+                    return;
+                }
+            };
+
+            let (progress_tx, mut progress_rx) = mpsc::channel::<LoopProgressEvent>(64);
+            let prog_snapshot_tx = worker_snapshot_tx.clone();
+            let prog_events_tx = deps.events_tx.clone();
+            let prog_spoke = target_spoke.clone();
+            let prog_redactor = deps.redactor.clone();
+            let mut prog_view = initial_view.clone();
+            let progress_task = tokio::spawn(async move {
+                while let Some(ev) = progress_rx.recv().await {
+                    apply_loop_progress_event(&mut prog_view, ev, &prog_redactor, started);
+                    update_snapshot_and_emit(
+                        &prog_snapshot_tx,
+                        &prog_events_tx,
+                        &prog_spoke,
+                        &prog_view,
+                        None,
+                    );
+                }
+                prog_view
+            });
+
+            let loop_deps = ComputerUseDeps {
+                executor,
+                vlm,
+                kill_switch: deps.kill_switch.clone(),
+                redactor: deps.redactor.clone(),
+                blocked_apps: BlockedAppSet::security_defaults(),
+                policy_config: PolicyConfig::default(),
+                config: ComputerUseConfig::default(),
+                checkpoint_store: deps.checkpoint_store.clone(),
+                control: control_rx,
+                progress_tx: Some(progress_tx),
+                clock: None,
+            };
+
+            let exit = ComputerUseLoop::new(task_id, target, instruction, loop_deps)
+                .run()
+                .await;
+
+            if let Ok(mut map) = controls_map.lock() {
+                map.remove(&(target_spoke.clone(), task_id));
+            }
+            if let Ok(mut cancels) = worker_cancels.lock() {
+                cancels.remove(&task_id);
+            }
+
+            let mut final_view = progress_task.await.unwrap_or(initial_view);
+            apply_loop_exit(&mut final_view, &exit, &deps.redactor, started);
+            update_snapshot_and_emit(
+                &worker_snapshot_tx,
+                &deps.events_tx,
+                &target_spoke,
+                &final_view,
+                None,
+            );
+        });
+
+        if let Ok(mut tasks) = self.desktop_tasks.lock() {
+            tasks.retain(|h| !h.is_finished());
+            tasks.push(join);
+        }
+
+        Ok(view)
+    }
+
+    pub fn send_desktop_control(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        cmd: TaskControlCmd,
+    ) -> bool {
+        let handle = self
+            .desktop_controls
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned());
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle.try_send(cmd).is_ok()
+    }
+
+    pub fn notify_user_takeover(&self, spoke_id: &SpokeId) {
+        let matching: Vec<TaskControlHandle> = self
+            .desktop_controls
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|((sid, _), _)| sid == spoke_id)
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for handle in matching {
+            let _ = handle.try_send(TaskControlCmd::UserTakeover);
+        }
+    }
+
+    pub fn active_desktop_task(&self) -> Option<(SpokeId, TaskId)> {
+        self.desktop_controls
+            .lock()
+            .ok()
+            .and_then(|map| map.keys().next_back().cloned())
+    }
+
+    pub async fn clear_overlays(
+        &self,
+        spoke_id: &SpokeId,
+        display_id: Option<DisplayId>,
+    ) -> Result<(), String> {
+        let reg = self.deps.registry.snapshot();
+        let Some(detail) = reg.details.get(spoke_id.as_str()) else {
+            return Err(format!("unknown spoke {}", spoke_id.as_str()));
+        };
+        let Some(boot_id) = detail.session_boot_id.clone() else {
+            return Err(format!(
+                "missing sessionBootId for spoke {}",
+                spoke_id.as_str()
+            ));
+        };
+        let target_display = display_id
+            .or_else(|| detail.displays.first().map(|d| d.display_id))
+            .unwrap_or(DisplayId(0));
+        let target = DesktopTarget::new(spoke_id.clone(), target_display, boot_id);
+        let command = match display_id {
+            Some(id) => OverlayCommand::ClearDisplay { display_id: id },
+            None => OverlayCommand::ClearAll,
+        };
+        let executor: Arc<dyn DesktopExecutor> = if *spoke_id == self.deps.local_spoke_id {
+            let Some(session) = self.deps.local_desktop_session.clone() else {
+                return Err("local desktop session unavailable".to_string());
+            };
+            Arc::new(LocalDesktopExecutor::new(session))
+        } else {
+            let Some(mesh) = self.deps.mesh_handle.as_ref().and_then(Weak::upgrade) else {
+                return Err("mesh server disabled".to_string());
+            };
+            if !mesh.is_peer_connected(spoke_id) {
+                return Err(format!("spoke {} is offline", spoke_id.as_str()));
+            }
+            Arc::new(MeshDesktopExecutor::new(
+                mesh,
+                spoke_id.clone(),
+                self.deps.remote_task_timeout,
+                Arc::new(self.deps.redactor.clone()),
+            ))
+        };
+        executor
+            .update_overlay(&target, command)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     pub fn cancel(&self, spoke_id: &SpokeId, task_id: TaskId) -> bool {
+        let desktop_signalled = self
+            .desktop_controls
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
+            .is_some_and(|handle| {
+                handle.cancel();
+                true
+            });
+
         let handle = self
             .workers
             .read()
             .ok()
             .and_then(|guard| guard.get(spoke_id).cloned());
-        let Some(handle) = handle else {
-            return false;
-        };
         let local_signalled = handle
-            .active_cancels
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&task_id).cloned())
+            .and_then(|h| {
+                h.active_cancels
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(&task_id).cloned())
+            })
             .is_some_and(|tx| tx.send(true).is_ok());
 
         let remote_signalled = if *spoke_id != self.deps.local_spoke_id {
@@ -229,11 +573,22 @@ impl NodeWorkerPool {
             false
         };
 
-        local_signalled || remote_signalled
+        desktop_signalled || local_signalled || remote_signalled
     }
 
     pub fn halt_all(&self, epoch: u64) {
         let _ = self.halt_tx.send(epoch);
+        if let Some(session) = &self.deps.local_desktop_session {
+            let _ = session.release_all_held_now();
+        }
+        let desktop_handles: Vec<TaskControlHandle> = self
+            .desktop_controls
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        for handle in desktop_handles {
+            handle.halt();
+        }
         let handles: Vec<(SpokeId, NodeWorkerHandle)> = self
             .workers
             .read()
@@ -282,6 +637,31 @@ impl NodeWorkerPool {
 
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(session) = &self.deps.local_desktop_session {
+            let _ = session.release_all_held_now();
+        }
+        let desktop_handles: Vec<TaskControlHandle> = self
+            .desktop_controls
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        for handle in desktop_handles {
+            handle.cancel();
+        }
+        let desktop_joins: Vec<tokio::task::JoinHandle<()>> = self
+            .desktop_tasks
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for task in desktop_joins {
+            let abort_handle = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
         let handles: Vec<NodeWorkerHandle> = self
             .workers
             .read()
@@ -482,7 +862,15 @@ fn update_snapshot_and_emit(
         let active_task = next_snapshot
             .recent_tasks
             .iter()
-            .find(|t| t.status == NodeTaskStatus::Running)
+            .find(|t| {
+                matches!(
+                    t.status,
+                    NodeTaskStatus::Running
+                        | NodeTaskStatus::AwaitingConsent
+                        | NodeTaskStatus::Paused
+                        | NodeTaskStatus::PausedByUserTakeover
+                )
+            })
             .cloned()
             .or_else(|| {
                 next_snapshot
@@ -1021,6 +1409,7 @@ impl FleetDispatcher {
         let batch_id = BatchId(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
         let mut specs = Vec::new();
         let mut target_spokes: Vec<SpokeId> = Vec::new();
+        let mut error_events: Vec<UiEvent> = Vec::new();
 
         for clause in &batch.clauses {
             if let ClauseDecision::Execute {
@@ -1030,6 +1419,14 @@ impl FleetDispatcher {
                 ..
             } = clause
             {
+                if *intent == FleetIntent::DesktopControl {
+                    error_events.push(UiEvent::Error {
+                        message: self.redactor.scrub(
+                            "desktop control requires explicit online node, display, and sessionBootId selection",
+                        ),
+                    });
+                    continue;
+                }
                 let effective_targets = if targets.is_empty() {
                     if let Some(ref pinned) = target_spoke {
                         vec![pinned.clone()]
@@ -1063,14 +1460,19 @@ impl FleetDispatcher {
                 .focus_sheet
                 .clone()
                 .or_else(|| target_spokes.first().cloned());
-            let emitted = vec![UiEvent::FleetDispatchPlanned {
+            let mut emitted = vec![UiEvent::FleetDispatchPlanned {
                 batch_id,
                 source: batch.source,
                 target_spokes,
                 focus_sheet,
             }];
+            emitted.extend(error_events);
             self.workers.dispatch_batch(specs);
             return (format!("dispatched:{count}"), emitted);
+        }
+
+        if !error_events.is_empty() {
+            return ("clarify_desktop_target".to_string(), error_events);
         }
 
         if let Some(candidates) = batch.clauses.iter().find_map(|c| match c {
@@ -1158,4 +1560,158 @@ impl FleetDispatcher {
 
 pub fn default_remote_task_timeout() -> Duration {
     DEFAULT_REMOTE_TASK_TIMEOUT
+}
+
+async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionToolModel>, String> {
+    if let Some(injected) = deps.vlm_model.clone() {
+        return Ok(injected);
+    }
+    let cfg = deps.vlm_config.clone().unwrap_or_default();
+    let vault = deps.secret_vault.lock().ok().and_then(|g| g.clone());
+    if let Some(endpoint) = cfg.endpoint.as_deref() {
+        let client = OpenAiVisionToolClient::with_endpoint(
+            endpoint,
+            None,
+            cfg.auth,
+            vault,
+            cfg.request_timeout,
+            true,
+        )
+        .map_err(|err| format!("invalid vlm endpoint: {err}"))?;
+        return Ok(Arc::new(client));
+    }
+    let (model_path, mmproj_path) = match (cfg.model_path, cfg.mmproj_path) {
+        (Some(m), Some(mm)) => (m, mm),
+        _ => resolve_default_vlm_model_paths().ok_or_else(|| {
+            "VLM model files not found; pass --vlm-model/--vlm-mmproj or --vlm-endpoint"
+                .to_string()
+        })?,
+    };
+    let clef_resident = deps.screen_watcher.snapshot().enabled;
+    let placement = VlmPlacementPolicy::evaluate(
+        cfg.residency_mode,
+        VlmHostResources::node1_m4_pro_48gib(clef_resident, DEFAULT_VLM_PEAK_GIB_8B),
+    );
+    match placement {
+        VlmPlacementDecision::InsufficientMemory {
+            required_gib,
+            available_gib,
+        } => {
+            return Err(format!(
+                "insufficient memory for VLM: required {required_gib:.2} GiB, budget {available_gib:.2} GiB"
+            ));
+        }
+        VlmPlacementDecision::ExclusiveSwapRequired { .. } if clef_resident => {
+            let _ = deps.screen_watcher.set_enabled(false).await;
+        }
+        _ => {}
+    }
+    let client = OpenAiVisionToolClient::start_with_llama(
+        VlmServerConfig {
+            llama_server_bin: None,
+            model_path,
+            mmproj_path,
+            startup_timeout: cfg.startup_timeout,
+        },
+        cfg.request_timeout,
+        true,
+    )
+    .await
+    .map_err(|err| format!("failed to start local VLM server: {err}"))?;
+    Ok(Arc::new(client))
+}
+
+fn apply_loop_progress_event(
+    view: &mut NodeTaskView,
+    event: LoopProgressEvent,
+    redactor: &SecretRedactor,
+    started: Instant,
+) {
+    view.updated_at_ms = now_epoch_ms();
+    view.latency_ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    match event {
+        LoopProgressEvent::Started { target, .. } => {
+            view.status = NodeTaskStatus::Running;
+            view.target_display = Some(target.display_id);
+            view.pending_consent = None;
+        }
+        LoopProgressEvent::Paused {
+            reason,
+            user_takeover,
+            ..
+        } => {
+            view.status = if user_takeover {
+                NodeTaskStatus::PausedByUserTakeover
+            } else {
+                NodeTaskStatus::Paused
+            };
+            view.pending_consent = None;
+            view.summary = Some(reason);
+        }
+        LoopProgressEvent::Resumed { .. } => {
+            view.status = NodeTaskStatus::Running;
+            view.pending_consent = None;
+            view.summary = Some(redactor.scrub("resumed"));
+        }
+        LoopProgressEvent::AwaitingConsent(consent) => {
+            view.status = NodeTaskStatus::AwaitingConsent;
+            view.summary = Some(consent.action_summary.clone());
+            view.pending_consent = Some(consent);
+        }
+        LoopProgressEvent::StepCompleted(step) => {
+            view.current_step = Some(step.step_idx.saturating_add(1));
+            view.recent_steps.push(step);
+            if view.recent_steps.len() > MAX_RECENT_DESKTOP_STEPS {
+                let drop_count = view.recent_steps.len() - MAX_RECENT_DESKTOP_STEPS;
+                view.recent_steps.drain(..drop_count);
+            }
+        }
+        LoopProgressEvent::OverlayUpdated { .. } => {}
+        LoopProgressEvent::Completed { exit, .. } => {
+            apply_loop_exit(view, &exit, redactor, started);
+        }
+    }
+}
+
+fn apply_loop_exit(
+    view: &mut NodeTaskView,
+    exit: &LoopExit,
+    redactor: &SecretRedactor,
+    started: Instant,
+) {
+    view.updated_at_ms = now_epoch_ms();
+    view.latency_ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    view.pending_consent = None;
+    match exit {
+        LoopExit::Succeeded { summary, steps } => {
+            view.status = NodeTaskStatus::Succeeded;
+            view.summary = Some(summary.clone());
+            view.recent_steps = steps.clone();
+        }
+        LoopExit::Halted { steps } => {
+            view.status = NodeTaskStatus::Halted;
+            view.summary = Some(redactor.scrub("halted by kill switch"));
+            view.recent_steps = steps.clone();
+        }
+        LoopExit::Cancelled { reason, steps } => {
+            view.status = NodeTaskStatus::Cancelled;
+            view.summary = Some(reason.clone());
+            view.recent_steps = steps.clone();
+        }
+        LoopExit::ConsentExpired { consent_id, steps } => {
+            view.status = NodeTaskStatus::Cancelled;
+            view.summary = Some(redactor.scrub(&format!("consent #{consent_id} expired")));
+            view.recent_steps = steps.clone();
+        }
+        LoopExit::Failed { error, steps } => {
+            view.status = NodeTaskStatus::Failed;
+            view.summary = Some(redactor.scrub(&error.to_string()));
+            view.recent_steps = steps.clone();
+        }
+        LoopExit::MaxStepsReached { steps } => {
+            view.status = NodeTaskStatus::Failed;
+            view.summary = Some(redactor.scrub("max steps reached"));
+            view.recent_steps = steps.clone();
+        }
+    }
 }

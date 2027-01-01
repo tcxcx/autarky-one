@@ -566,7 +566,13 @@ async fn live_brain_spoke_pair_heartbeat_and_halt_under_10ms() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
-    let paired_evt = recv_event(&mut read).await;
+    let paired_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     assert_eq!(paired_evt["type"], "library_updated");
     let snap = runtime.ui_snapshot();
     assert!(
@@ -823,7 +829,13 @@ async fn spoke_join_cli_path_pairs_persists_heartbeats_halts_and_shuts_down() {
                 connect_override: mesh_addr,
                 initial_backoff: Duration::from_secs(1),
                 max_backoff: Duration::from_secs(30),
-                hooks: Default::default(),
+                hooks: autarky_one::spoke::SpokeRuntimeHooks {
+                    desktop_session: Some(make_desktop_session(
+                        Arc::new(autarky_runtime::desktop::FakeDesktopHost::new()),
+                        "boot-edge-node-1",
+                    )),
+                    ..Default::default()
+                },
             },
             async {
                 let _ = shutdown_rx.await;
@@ -849,7 +861,13 @@ async fn spoke_join_cli_path_pairs_persists_heartbeats_halts_and_shuts_down() {
         assert_eq!(mode, 0o600, "unexpected mode for {}", path.display());
     }
 
-    let paired_evt = recv_event(&mut read).await;
+    let paired_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     assert_eq!(paired_evt["type"], "library_updated");
     let snap = runtime.ui_snapshot();
     let paired = snap
@@ -872,7 +890,13 @@ async fn spoke_join_cli_path_pairs_persists_heartbeats_halts_and_shuts_down() {
         ))
         .await
         .unwrap();
-    let halt_evt = recv_event(&mut read).await;
+    let halt_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     let halt_elapsed = trip_started.elapsed();
     assert_eq!(halt_evt["type"], "kill_switch_changed");
     assert_eq!(halt_evt["state"]["halted"], true);
@@ -1383,7 +1407,13 @@ async fn spoke_join_disconnect_marks_offline_then_auto_reconnects_enrolled() {
                 connect_override: proxy_addr,
                 initial_backoff: Duration::from_millis(25),
                 max_backoff: Duration::from_millis(100),
-                hooks: Default::default(),
+                hooks: autarky_one::spoke::SpokeRuntimeHooks {
+                    desktop_session: Some(make_desktop_session(
+                        Arc::new(autarky_runtime::desktop::FakeDesktopHost::new()),
+                        "boot-reconn-1",
+                    )),
+                    ..Default::default()
+                },
             },
             async {
                 let _ = shutdown_rx.await;
@@ -1392,7 +1422,13 @@ async fn spoke_join_disconnect_marks_offline_then_auto_reconnects_enrolled() {
         .await
     });
 
-    let paired_evt = recv_event(&mut read).await;
+    let paired_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     assert_eq!(paired_evt["type"], "library_updated");
     assert!(
         paired_evt["devices"]
@@ -1458,7 +1494,13 @@ async fn spoke_join_disconnect_marks_offline_then_auto_reconnects_enrolled() {
         ))
         .await
         .unwrap();
-    let halt_evt = recv_event(&mut read).await;
+    let halt_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     let halt_elapsed = trip_started.elapsed();
     assert_eq!(halt_evt["type"], "kill_switch_changed");
     assert_eq!(halt_evt["state"]["halted"], true);
@@ -2198,7 +2240,13 @@ async fn mesh_idle_timeout_marks_silent_spoke_offline_in_snapshot() {
             .await
             .expect("spoke pairs with brain");
 
-    let paired_evt = recv_event(&mut read).await;
+    let paired_evt = loop {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "capabilities_updated" {
+            continue;
+        }
+        break ev;
+    };
     assert_eq!(paired_evt["type"], "library_updated");
     assert!(runtime
         .ui_snapshot()
@@ -2432,12 +2480,18 @@ async fn spawn_mesh_spoke_for_e2e(
     mesh_addr: SocketAddr,
     spoke_id: &str,
     tier: DeviceTier,
-    hooks: autarky_one::spoke::SpokeRuntimeHooks,
+    mut hooks: autarky_one::spoke::SpokeRuntimeHooks,
 ) -> (
     PathBuf,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
+    if hooks.desktop_session.is_none() {
+        hooks.desktop_session = Some(make_desktop_session(
+            Arc::new(autarky_runtime::desktop::FakeDesktopHost::new()),
+            &format!("boot-{spoke_id}"),
+        ));
+    }
     let dir = temp_test_dir(&format!("spoke-{spoke_id}"));
     let _ = std::fs::remove_dir_all(&dir);
     let advertise = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh bind addr");
@@ -3597,5 +3651,720 @@ async fn cancel_and_halt_preempt_inflight_brain_clef_triage() {
     spoke_task.await.expect("spoke task join");
     runtime.shutdown().await;
     clef_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+struct ScriptedVisionModel {
+    queue: std::sync::Mutex<std::collections::VecDeque<autarky_runtime::vision_agent::VlmToolCall>>,
+    seen_corrections: std::sync::Mutex<Vec<Vec<String>>>,
+    seen_frame_seqs: std::sync::Mutex<Vec<u64>>,
+    gate: Option<Arc<tokio::sync::Notify>>,
+    entered: Option<Arc<tokio::sync::Notify>>,
+    call_count: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedVisionModel {
+    fn new(calls: Vec<autarky_runtime::vision_agent::VlmToolCall>) -> Self {
+        Self {
+            queue: std::sync::Mutex::new(calls.into_iter().collect()),
+            seen_corrections: std::sync::Mutex::new(Vec::new()),
+            seen_frame_seqs: std::sync::Mutex::new(Vec::new()),
+            gate: None,
+            entered: None,
+            call_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn with_gate(
+        calls: Vec<autarky_runtime::vision_agent::VlmToolCall>,
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            queue: std::sync::Mutex::new(calls.into_iter().collect()),
+            seen_corrections: std::sync::Mutex::new(Vec::new()),
+            seen_frame_seqs: std::sync::Mutex::new(Vec::new()),
+            gate: Some(gate),
+            entered: Some(entered),
+            call_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn seen_corrections(&self) -> Vec<Vec<String>> {
+        self.seen_corrections.lock().expect("corr lock").clone()
+    }
+
+    fn seen_frame_seqs(&self) -> Vec<u64> {
+        self.seen_frame_seqs.lock().expect("seq lock").clone()
+    }
+}
+
+impl autarky_runtime::vision_agent::VisionToolModel for ScriptedVisionModel {
+    fn next_action<'a>(
+        &'a self,
+        req: &'a autarky_runtime::vision_agent::VisionStepRequest,
+    ) -> autarky_runtime::vision_agent::VisionFuture<
+        'a,
+        Result<
+            autarky_runtime::vision_agent::VisionStepResponse,
+            autarky_runtime::vision_agent::VisionAgentError,
+        >,
+    > {
+        let idx = self
+            .call_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.seen_corrections
+            .lock()
+            .expect("corr lock")
+            .push(req.corrections.clone());
+        self.seen_frame_seqs
+            .lock()
+            .expect("seq lock")
+            .push(req.frame_seq);
+        let call = self
+            .queue
+            .lock()
+            .expect("queue lock")
+            .pop_front()
+            .unwrap_or_else(|| autarky_runtime::vision_agent::VlmToolCall::Done {
+                summary: "script exhausted".to_string(),
+            });
+        let entered = self.entered.clone();
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            if idx == 0 {
+                if let Some(en) = entered {
+                    en.notify_waiters();
+                }
+                if let Some(g) = gate {
+                    g.notified().await;
+                }
+            }
+            let raw_tool_name = format!("{call:?}");
+            Ok(autarky_runtime::vision_agent::VisionStepResponse {
+                call,
+                raw_tool_name,
+                prompt_tokens: Some(100),
+                cached_tokens: Some(80),
+            })
+        })
+    }
+}
+
+fn make_desktop_session(
+    host: Arc<autarky_runtime::desktop::FakeDesktopHost>,
+    boot_id: &str,
+) -> Arc<autarky_runtime::desktop::SpokeDesktopSession> {
+    Arc::new(autarky_runtime::desktop::SpokeDesktopSession::with_boot_id(
+        host.clone(),
+        host.clone(),
+        host,
+        autarky_core::SessionBootId::parse(boot_id).expect("valid boot id"),
+        KillSwitchLatch::new(),
+        autarky_core::BlockedAppSet::security_defaults(),
+        Arc::new(SecretRedactor::with_default_blocklist()),
+    ))
+}
+
+#[tokio::test]
+async fn phase4_desktop_consent_approve_reobserves_and_completes() {
+    use autarky_core::{
+        ConsentDecision, DesktopTarget, DisplayId, MouseButton, NodeTaskStatus, Norm1000Point,
+        UiEvent,
+    };
+    use autarky_runtime::vision_agent::VlmToolCall;
+
+    let base = temp_test_dir("p4-consent-e2e");
+    let host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let local_session = make_desktop_session(Arc::clone(&host), "boot-local-01");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+
+    let vlm = Arc::new(ScriptedVisionModel::new(vec![
+        VlmToolCall::AskConsent {
+            action_summary: "Click submit button".to_string(),
+            reason: "Confirms purchase".to_string(),
+        },
+        VlmToolCall::Click {
+            point: Norm1000Point::try_new(500, 500).expect("pt"),
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        VlmToolCall::Done {
+            summary: "Completed after consent".to_string(),
+        },
+    ]));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        local_desktop_session: Some(Arc::clone(&local_session)),
+        vlm_model: Some(vlm.clone()),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+
+    let mut saw_caps = false;
+    let caps_deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_caps && Instant::now() < caps_deadline {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, detail })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke && detail.session_boot_id.is_some() {
+                assert_eq!(detail.displays.len(), 2);
+                saw_caps = true;
+            }
+        }
+    }
+    assert!(saw_caps, "expected CapabilitiesUpdated for local Brain spoke");
+
+    let target = DesktopTarget::new(
+        local_spoke.clone(),
+        DisplayId(1),
+        autarky_core::SessionBootId::parse("boot-local-01").expect("boot"),
+    );
+    let errs = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target,
+            instruction: "click submit safely".to_string(),
+        })
+        .await;
+    assert!(errs.is_empty(), "expected no errors starting task: {errs:?}");
+
+    let mut consent_info = None;
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while consent_info.is_none() && Instant::now() < wait_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke && task.status == NodeTaskStatus::AwaitingConsent {
+                let pc = task.pending_consent.expect("pending consent payload");
+                consent_info = Some((task.task_id, pc.consent_id));
+            }
+        }
+    }
+    let (task_id, consent_id) = consent_info.expect("task must reach AwaitingConsent");
+    let captures_before = host.captures().len();
+
+    let resolve_res = runtime
+        .handle_ui_command(UiCommand::ResolveConsent {
+            spoke_id: local_spoke.clone(),
+            task_id,
+            consent_id,
+            decision: ConsentDecision::Approve,
+        })
+        .await;
+    assert!(resolve_res.is_empty(), "resolve consent should succeed: {resolve_res:?}");
+
+    let mut saw_succeeded = false;
+    let mut final_steps = 0usize;
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_succeeded && Instant::now() < done_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke
+                && task.task_id == task_id
+                && task.status == NodeTaskStatus::Succeeded
+            {
+                final_steps = task.recent_steps.len();
+                saw_succeeded = true;
+            }
+        }
+    }
+    assert!(saw_succeeded, "task must succeed after consent approval");
+    assert!(final_steps >= 1, "expected completed steps streamed to NodeTaskView");
+    assert!(
+        host.captures().len() > captures_before,
+        "approval must re-observe a fresh frame before executing"
+    );
+    let seqs = vlm.seen_frame_seqs();
+    assert!(seqs.len() >= 2 && seqs[1] > seqs[0], "VLM must receive newer frame_seq after consent: {seqs:?}");
+    assert!(base.join("checkpoints").join(format!("task-{}.json", task_id.0)).is_file());
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_desktop_strict_explicit_targeting_never_fails_over() {
+    use autarky_core::{DesktopTarget, DisplayId, SessionBootId, UiEvent};
+
+    let base = temp_test_dir("p4-strict-target");
+    let local_host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let local_session = make_desktop_session(Arc::clone(&local_host), "boot-local-01");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        local_desktop_session: Some(local_session),
+        vlm_model: Some(Arc::new(ScriptedVisionModel::new(vec![]))),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke {
+                break;
+            }
+        }
+    }
+
+    let offline_events = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target: DesktopTarget::new(
+                SpokeId::parse("node3-win").expect("spoke"),
+                DisplayId(1),
+                SessionBootId::parse("boot-win-01").expect("boot"),
+            ),
+            instruction: "click button".to_string(),
+        })
+        .await;
+    assert!(matches!(offline_events.first(), Some(UiEvent::Error { .. })));
+
+    let bad_display_events = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target: DesktopTarget::new(
+                local_spoke.clone(),
+                DisplayId(99),
+                SessionBootId::parse("boot-local-01").expect("boot"),
+            ),
+            instruction: "click button".to_string(),
+        })
+        .await;
+    assert!(matches!(bad_display_events.first(), Some(UiEvent::Error { .. })));
+
+    let stale_boot_events = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target: DesktopTarget::new(
+                local_spoke,
+                DisplayId(1),
+                SessionBootId::parse("boot-stale-99").expect("boot"),
+            ),
+            instruction: "click button".to_string(),
+        })
+        .await;
+    assert!(matches!(stale_boot_events.first(), Some(UiEvent::Error { .. })));
+
+    assert!(local_host.events().is_empty(), "zero input events allowed on rejected targets");
+    assert!(local_host.captures().is_empty(), "zero captures allowed on rejected targets");
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_remote_mesh_desktop_takeover_steer_resume_e2e() {
+    use autarky_core::{
+        DesktopTarget, DisplayId, NodeTaskStatus, SessionBootId, UiEvent,
+    };
+    use autarky_one::spoke::{run_spoke_join_with_options_for_tests, SpokeRuntimeHooks, TestReconnectOptions};
+    use autarky_runtime::mesh::{MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity};
+    use autarky_runtime::vision_agent::VlmToolCall;
+
+    let base = temp_test_dir("p4-remote-takeover");
+    let spoke_dir = base.join("spoke");
+    std::fs::create_dir_all(&spoke_dir).expect("create spoke dir");
+
+    let identity = PeerIdentity::load_or_generate(&base.join("brain.key")).expect("brain key");
+    let allowlist = PeerAllowlist::load_or_empty(&base.join("allow.json")).expect("allowlist");
+    let pair_ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let mesh_server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        autarky_core::DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = mesh_server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh"));
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let vlm = Arc::new(ScriptedVisionModel::with_gate(
+        vec![VlmToolCall::Done {
+            summary: "remote completed after steer".to_string(),
+        }],
+        Arc::clone(&entered),
+        Arc::clone(&gate),
+    ));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.join("brain")),
+        brain_mesh_addr: Some(autarky_core::MeshBindAddr::parse("100.96.0.2:7421").expect("addr")),
+        brain_pubkey: identity.public_key_bytes(),
+        local_spoke_id: SpokeId::parse("node1-mac").expect("spoke"),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(Arc::clone(&mesh_handle)),
+        allowlist: Some(allowlist),
+        vlm_model: Some(vlm.clone()),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+
+    let issued = runtime
+        .handle_ui_command(UiCommand::StartPair {
+            class: autarky_core::DeviceClass::MacStudioOrBook,
+        })
+        .await;
+    let uri = match issued.first() {
+        Some(UiEvent::PairInviteIssued { uri, .. }) => uri.clone(),
+        other => panic!("expected PairInviteIssued, got {other:?}"),
+    };
+
+    let spoke_host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let spoke_session = make_desktop_session(Arc::clone(&spoke_host), "boot-remote-02");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let spoke_session_for_task = Arc::clone(&spoke_session);
+    let spoke_task = tokio::spawn(async move {
+        run_spoke_join_with_options_for_tests(
+            &uri,
+            Some("node2-mac".to_string()),
+            spoke_dir,
+            5,
+            TestReconnectOptions {
+                connect_override: mesh_addr,
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_millis(200),
+                hooks: SpokeRuntimeHooks {
+                    desktop_session: Some(spoke_session_for_task),
+                    ..SpokeRuntimeHooks::default()
+                },
+            },
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    let remote_spoke = SpokeId::parse("node2-mac").expect("remote spoke");
+    let mut saw_remote_caps = false;
+    let caps_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_remote_caps && Instant::now() < caps_deadline {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, detail })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == remote_spoke
+                && detail.session_boot_id.as_ref().map(|b| b.as_str()) == Some("boot-remote-02")
+            {
+                saw_remote_caps = true;
+            }
+        }
+    }
+    assert!(saw_remote_caps, "Brain must receive live MeshCapabilities from node2-mac");
+
+    let start_res = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target: DesktopTarget::new(
+                remote_spoke.clone(),
+                DisplayId(1),
+                SessionBootId::parse("boot-remote-02").expect("boot"),
+            ),
+            instruction: "inspect remote desktop".to_string(),
+        })
+        .await;
+    assert!(start_res.is_empty(), "start remote task failed: {start_res:?}");
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("VLM must start evaluating remote frame");
+
+    spoke_session.bump_takeover();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    gate.notify_waiters();
+
+    let mut paused_task_id = None;
+    let takeover_deadline = Instant::now() + Duration::from_secs(5);
+    while paused_task_id.is_none() && Instant::now() < takeover_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == remote_spoke && task.status == NodeTaskStatus::PausedByUserTakeover {
+                paused_task_id = Some(task.task_id);
+            }
+        }
+    }
+    let task_id = paused_task_id.expect("remote task must pause with PausedByUserTakeover");
+
+    let _ = runtime
+        .handle_ui_command(UiCommand::SteerNodeTask {
+            spoke_id: remote_spoke.clone(),
+            task_id,
+            correction: "use right display button".to_string(),
+        })
+        .await;
+    let _ = runtime
+        .handle_ui_command(UiCommand::ResumeNodeTask {
+            spoke_id: remote_spoke.clone(),
+            task_id,
+        })
+        .await;
+
+    let mut saw_done = false;
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_done && Instant::now() < done_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == remote_spoke
+                && task.task_id == task_id
+                && task.status == NodeTaskStatus::Succeeded
+            {
+                saw_done = true;
+            }
+        }
+    }
+    assert!(saw_done, "remote task must succeed after steer + resume");
+    assert!(
+        vlm.seen_corrections()
+            .iter()
+            .any(|list| list.iter().any(|c| c.contains("use right display button"))),
+        "steer correction must reach VLM turn"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), spoke_task).await;
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_remote_mesh_disconnect_mid_drag_releases_and_rejects_stale_boot_id() {
+    use autarky_core::{
+        DesktopAction, DesktopTarget, DisplayId, GlobalCgPoint, MouseButton, SessionBootId,
+        UiEvent,
+    };
+    use autarky_one::spoke::{run_spoke_join_with_options_for_tests, SpokeRuntimeHooks, TestReconnectOptions};
+    use autarky_runtime::desktop::fake::FakeInputEvent;
+    use autarky_runtime::desktop::{DesktopExecutor, MeshDesktopExecutor};
+    use autarky_runtime::mesh::{MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity};
+
+    let base = temp_test_dir("p4-disconnect-drag");
+    let spoke_dir = base.join("spoke");
+    std::fs::create_dir_all(&spoke_dir).expect("create spoke dir");
+
+    let identity = PeerIdentity::load_or_generate(&base.join("brain.key")).expect("brain key");
+    let allowlist = PeerAllowlist::load_or_empty(&base.join("allow.json")).expect("allowlist");
+    let pair_ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let mesh_server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        autarky_core::DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = mesh_server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.join("brain")),
+        brain_mesh_addr: Some(autarky_core::MeshBindAddr::parse("100.96.0.2:7421").expect("addr")),
+        brain_pubkey: identity.public_key_bytes(),
+        local_spoke_id: SpokeId::parse("node1-mac").expect("spoke"),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(Arc::clone(&mesh_handle)),
+        allowlist: Some(allowlist),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+
+    let issued = runtime
+        .handle_ui_command(UiCommand::StartPair {
+            class: autarky_core::DeviceClass::MacStudioOrBook,
+        })
+        .await;
+    let uri = match issued.first() {
+        Some(UiEvent::PairInviteIssued { uri, .. }) => uri.clone(),
+        other => panic!("expected PairInviteIssued, got {other:?}"),
+    };
+
+    let spoke_host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let spoke_session = make_desktop_session(Arc::clone(&spoke_host), "boot-drag-old");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let spoke_session_for_task = Arc::clone(&spoke_session);
+    let spoke_task = tokio::spawn(async move {
+        run_spoke_join_with_options_for_tests(
+            &uri,
+            Some("node2-mac".to_string()),
+            spoke_dir.clone(),
+            5,
+            TestReconnectOptions {
+                connect_override: mesh_addr,
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_millis(200),
+                hooks: SpokeRuntimeHooks {
+                    desktop_session: Some(spoke_session_for_task),
+                    ..SpokeRuntimeHooks::default()
+                },
+            },
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    let remote_spoke = SpokeId::parse("node2-mac").expect("remote spoke");
+    let wait_caps = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_caps {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, detail })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == remote_spoke
+                && detail.session_boot_id.as_ref().map(|b| b.as_str()) == Some("boot-drag-old")
+            {
+                break;
+            }
+        }
+    }
+
+    let exec = MeshDesktopExecutor::new(
+        Arc::clone(&mesh_handle),
+        remote_spoke.clone(),
+        Duration::from_secs(5),
+        Arc::new(SecretRedactor::with_default_blocklist()),
+    );
+    let old_target = DesktopTarget::new(
+        remote_spoke.clone(),
+        DisplayId(1),
+        SessionBootId::parse("boot-drag-old").expect("boot"),
+    );
+    let md_res = exec
+        .execute_action(
+            &old_target,
+            DesktopAction::MouseDown {
+                point: GlobalCgPoint { x: 100.0, y: 100.0 },
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("mouse down rpc");
+    assert!(md_res.ok, "mouse down should succeed");
+    assert!(!spoke_session.held_state().held.is_empty(), "mouse button must be held");
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), spoke_task).await;
+
+    assert!(
+        spoke_session.held_state().held.is_empty(),
+        "disconnect must release all held inputs synchronously"
+    );
+    assert!(
+        spoke_host.events().iter().any(|ev| matches!(
+            ev,
+            FakeInputEvent::MouseButton {
+                button: MouseButton::Left,
+                is_down: false,
+                ..
+            }
+        )),
+        "expected mouse-up release event on disconnect"
+    );
+
+    let new_session = make_desktop_session(Arc::clone(&spoke_host), "boot-drag-new");
+    let _ = runtime
+        .registry
+        .update_capabilities(
+            remote_spoke.clone(),
+            autarky_runtime::mesh::MeshCapabilities {
+                tier: autarky_core::DeviceTier::TierACompute,
+                profile: "spoke".to_string(),
+                window_system: Some(autarky_core::WindowSystem::MacOsAqua),
+                session_boot_id: Some(new_session.session_boot_id().clone()),
+                displays: spoke_host.with_state(|s| s.displays.clone()),
+                can_capture_screen: true,
+                can_inject_input: true,
+                can_render_overlay: true,
+                keyboard_layout: None,
+                permissions: autarky_core::PermissionPosture::default(),
+            },
+        )
+        .await;
+    let stale_res = runtime
+        .handle_ui_command(UiCommand::StartDesktopTask {
+            target: old_target,
+            instruction: "continue old drag".to_string(),
+        })
+        .await;
+    assert!(
+        matches!(stale_res.first(), Some(UiEvent::Error { .. })),
+        "stale sessionBootId after reconnect must be rejected: {stale_res:?}"
+    );
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_clear_overlays_command_updates_spoke_and_emits_event() {
+    use autarky_core::{DisplayId, OverlayCommand, UiEvent};
+
+    let base = temp_test_dir("p4-clear-overlays");
+    let local_host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let local_session = make_desktop_session(Arc::clone(&local_host), "boot-ov-01");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        local_desktop_session: Some(local_session),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke {
+                break;
+            }
+        }
+    }
+
+    let emitted = runtime
+        .handle_ui_command(UiCommand::ClearOverlays {
+            spoke_id: local_spoke.clone(),
+            display_id: Some(DisplayId(1)),
+        })
+        .await;
+    assert!(
+        emitted.iter().any(|ev| matches!(
+            ev,
+            UiEvent::OverlaysCleared {
+                spoke_id,
+                display_id: Some(DisplayId(1)),
+            } if spoke_id == &local_spoke
+        )),
+        "expected OverlaysCleared event, got {emitted:?}"
+    );
+    assert!(
+        local_host.overlays().iter().any(|cmd| matches!(
+            cmd,
+            OverlayCommand::ClearDisplay {
+                display_id: DisplayId(1)
+            }
+        )),
+        "expected ClearDisplay overlay command on host"
+    );
+
+    runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }
