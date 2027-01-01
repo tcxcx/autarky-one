@@ -70,7 +70,7 @@ impl FleetLockGuard {
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::io::AsRawFd;
 
-            std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
                 let err = io::Error::last_os_error();

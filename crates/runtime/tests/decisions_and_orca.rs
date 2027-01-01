@@ -865,5 +865,26 @@ async fn decision_engine_decide_batch_runs_four_clauses_in_parallel_and_preempts
         ClauseDecision::Clarify { .. }
     ));
 
+    let dedup_batch = engine
+        .decide_batch(
+            &ScrubbedText::from_static("node 1 brain check tests"),
+            &roster,
+            None,
+        )
+        .await
+        .expect("dedup batch ok");
+    assert_eq!(dedup_batch.clauses.len(), 1);
+    match &dedup_batch.clauses[0] {
+        ClauseDecision::Execute {
+            intent: FleetIntent::CheckTests,
+            targets,
+            ..
+        } => {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].as_str(), "node1-mac");
+        }
+        other => panic!("expected deduplicated Execute clause, got {other:?}"),
+    }
+
     server.abort();
 }

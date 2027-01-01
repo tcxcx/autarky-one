@@ -1,9 +1,10 @@
 use autarky_core::decisions::FleetIntent;
 use autarky_core::fleet::{
     resolve_route, DeviceTier, FleetId, HaltSource, KillSwitchLatch, KillSwitchState, MeshBindAddr,
-    MeshIpAddr, PairInviteUri, PairTokenId, ResolvedRoute, RoutePolicy, RouteProbeState,
-    SerialPortPath, SpokeId,
+    MeshIpAddr, PairInviteUri, PairTokenId, ResolvedRoute, RoutePolicy, RouteProbeState, SpokeId,
 };
+#[cfg(feature = "mcu")]
+use autarky_core::fleet::SerialPortPath;
 use autarky_core::secrecy::RedactedFrame;
 use autarky_core::tasks::TaskId;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -1320,6 +1321,10 @@ async fn handle_server_connection(
         }
     };
 
+    let mut pending_tasks = PendingTasksGuard {
+        spoke_id: authenticated_spoke_id.clone(),
+        slots: HashMap::new(),
+    };
     let (cmd_tx, mut cmd_rx) = mpsc::channel(PEER_COMMAND_QUEUE_CAPACITY);
     let conn_id = peer_router.register(authenticated_spoke_id.clone(), cmd_tx);
     let _active_peer_guard = ActivePeerGuard::acquire(
@@ -1331,10 +1336,6 @@ async fn handle_server_connection(
         peer_mesh_ip,
         !freshly_paired,
     );
-    let mut pending_tasks = PendingTasksGuard {
-        spoke_id: authenticated_spoke_id.clone(),
-        slots: HashMap::new(),
-    };
 
     let server_digest = server_auth_digest(
         &client_nonce,
@@ -1380,6 +1381,9 @@ async fn handle_server_connection(
                         progress_tx,
                         reply_tx,
                     } => {
+                        pending_tasks
+                            .slots
+                            .retain(|_, slot| !slot.reply_tx.is_closed());
                         if pending_tasks.slots.contains_key(&task_id) {
                             let _ = reply_tx.send(Err(MeshError::Protocol("duplicate task_id")));
                             continue;
@@ -1406,6 +1410,9 @@ async fn handle_server_connection(
                         }
                     }
                     PeerCommand::CancelTask { task_id, reason } => {
+                        pending_tasks
+                            .slots
+                            .retain(|_, slot| !slot.reply_tx.is_closed());
                         let frame = WireRpcResponse::TaskCancel { task_id, reason };
                         timeout(WRITE_TIMEOUT, send_json(&mut ws, &frame))
                             .await
@@ -1840,13 +1847,18 @@ impl MeshClient {
         let (mut sink, stream) = self.ws.split();
         let (tx, mut rx) = mpsc::channel::<WireRpcRequest>(CLIENT_TX_QUEUE_CAPACITY);
         tokio::spawn(async move {
+            let mut write_failed = false;
             while let Some(req) = rx.recv().await {
                 let sent = timeout(WRITE_TIMEOUT, send_json(&mut sink, &req)).await;
                 if !matches!(sent, Ok(Ok(()))) {
+                    write_failed = true;
                     break;
                 }
             }
-            let _ = sink.close().await;
+            drop(rx);
+            if !write_failed {
+                let _ = timeout(WRITE_TIMEOUT, sink.close()).await;
+            }
         });
         (
             MeshClientReader {

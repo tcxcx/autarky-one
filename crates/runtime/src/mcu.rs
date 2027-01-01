@@ -234,12 +234,20 @@ impl McuBridge {
             let _guard = tokio::time::timeout(io_timeout, lock.lock())
                 .await
                 .map_err(|_| McuError::Timeout(io_timeout))?;
-            let remaining = io_timeout
-                .saturating_sub(started.elapsed())
-                .max(Duration::from_millis(1));
+            let Some(remaining) = io_timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(McuError::Timeout(io_timeout));
+            };
             let file = open_serial_port_raw(Path::new(port.as_str()))?;
             let mut async_file = AsyncSerialFile::new(file)?;
-            Self::send_command_io(&mut async_file, command, remaining).await
+            Self::send_command_io(&mut async_file, command, remaining)
+                .await
+                .map_err(|err| match err {
+                    McuError::Timeout(_) => McuError::Timeout(io_timeout),
+                    other => other,
+                })
         }
         #[cfg(not(unix))]
         {
@@ -272,11 +280,18 @@ fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, McuError> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+            return Err(McuError::PortBusy(path.display().to_string()));
+        }
+        Err(err) => return Err(McuError::Io(err)),
+    };
 
     let fd = file.as_raw_fd();
     if unsafe { libc::isatty(fd) } == 1 {

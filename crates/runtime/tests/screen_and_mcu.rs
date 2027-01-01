@@ -924,6 +924,17 @@ async fn live_clef_flash_metal_triage_and_clean_drop() {
     assert!(!still_alive, "Clef llama-server pid {pid} survived drop");
 }
 
+struct SwappableInspector {
+    meta: Mutex<WindowCaptureMetadata>,
+}
+
+impl WindowInspector for SwappableInspector {
+    fn active_window(&self) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+        let meta = self.meta.lock().expect("meta lock").clone();
+        Box::pin(async move { Ok(meta) })
+    }
+}
+
 struct SwappableCapturer {
     frame: Mutex<CapturedFrame>,
     calls: AtomicUsize,
@@ -962,15 +973,16 @@ async fn screen_pipeline_background_tick_skips_unchanged_hash_and_attaches_spoke
     });
     let spoke_id = SpokeId::parse("node2-mac").expect("spoke id");
 
-    let pipeline = PrivacyGatedScreenPipeline::new(
-        Arc::new(StubInspector {
-            meta: WindowCaptureMetadata {
-                app_name: "Ghostty".to_string(),
-                bundle_id: Some("com.mitchellh.ghostty".to_string()),
-                window_title: "cargo test".to_string(),
-                private_browsing: false,
-            },
+    let inspector = Arc::new(SwappableInspector {
+        meta: Mutex::new(WindowCaptureMetadata {
+            app_name: "Ghostty".to_string(),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+            window_title: "cargo test".to_string(),
+            private_browsing: false,
         }),
+    });
+    let pipeline = PrivacyGatedScreenPipeline::new(
+        inspector.clone(),
         capturer.clone(),
         client,
         BlockedAppSet::security_defaults(),
@@ -1024,6 +1036,38 @@ async fn screen_pipeline_background_tick_skips_unchanged_hash_and_attaches_spoke
         .expect("changed bytes re-evaluate");
     assert!(matches!(changed, TriageOutcome::Evaluated(_)));
     assert_eq!(captured.lock().expect("cap lock").len(), 3);
+
+    *inspector.meta.lock().expect("meta lock") = WindowCaptureMetadata {
+        app_name: "1Password".to_string(),
+        bundle_id: Some("com.1password.1password".to_string()),
+        window_title: "Vault".to_string(),
+        private_browsing: false,
+    };
+    let blocked = pipeline
+        .capture_and_triage_with_trigger("node2", TriageTrigger::BackgroundTick, Some(&spoke_id))
+        .await
+        .expect("blocked window succeeds");
+    match blocked {
+        TriageOutcome::Evaluated(ref view) => {
+            assert!(view.blocked_by_privacy);
+            assert_eq!(view.spoke_id.as_ref(), Some(&spoke_id));
+        }
+        other => panic!("expected privacy-blocked Evaluated, got {other:?}"),
+    }
+    assert_eq!(captured.lock().expect("cap lock").len(), 3);
+
+    *inspector.meta.lock().expect("meta lock") = WindowCaptureMetadata {
+        app_name: "Ghostty".to_string(),
+        bundle_id: Some("com.mitchellh.ghostty".to_string()),
+        window_title: "cargo test".to_string(),
+        private_browsing: false,
+    };
+    let after_block = pipeline
+        .capture_and_triage_with_trigger("node2", TriageTrigger::BackgroundTick, Some(&spoke_id))
+        .await
+        .expect("same frame after privacy block must re-evaluate");
+    assert!(matches!(after_block, TriageOutcome::Evaluated(_)));
+    assert_eq!(captured.lock().expect("cap lock").len(), 4);
 
     server.abort();
 }

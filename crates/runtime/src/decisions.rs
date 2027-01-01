@@ -158,12 +158,18 @@ impl std::fmt::Debug for LlamaServerSupervisor {
     }
 }
 
-fn ensure_llama_supports_api_key_env(binary: &Path) -> Result<(), DecisionRuntimeError> {
-    let output = Command::new(binary)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| DecisionRuntimeError::ApiKeyEnvUnsupported(binary.to_path_buf()))?;
+async fn ensure_llama_supports_api_key_env(binary: &Path) -> Result<(), DecisionRuntimeError> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(binary)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| DecisionRuntimeError::ApiKeyEnvUnsupported(binary.to_path_buf()))?
+    .map_err(|_| DecisionRuntimeError::ApiKeyEnvUnsupported(binary.to_path_buf()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stdout.contains("LLAMA_API_KEY") || stderr.contains("LLAMA_API_KEY") {
@@ -252,7 +258,7 @@ impl LlamaServerSupervisor {
         if !model_path.is_file() {
             return Err(DecisionRuntimeError::ModelNotFound(model_path.to_path_buf()));
         }
-        ensure_llama_supports_api_key_env(&binary)?;
+        ensure_llama_supports_api_key_env(&binary).await?;
         let port = find_free_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
         let api_key = generate_ephemeral_api_key();
@@ -287,7 +293,7 @@ impl LlamaServerSupervisor {
         if !mmproj_path.is_file() {
             return Err(DecisionRuntimeError::MmprojNotFound(mmproj_path.to_path_buf()));
         }
-        ensure_llama_supports_api_key_env(&binary)?;
+        ensure_llama_supports_api_key_env(&binary).await?;
         let port = find_free_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
         let api_key = generate_ephemeral_api_key();
@@ -1003,11 +1009,12 @@ impl DecisionEngine {
         let mut clauses = Vec::with_capacity(plan.clauses.len());
         for (clause, result) in plan.clauses.iter().zip(raw_results) {
             let candidates = result?;
-            let targets: Vec<SpokeId> = clause
-                .targets
-                .iter()
-                .map(|mention| mention.spoke_id.clone())
-                .collect();
+            let mut targets = Vec::with_capacity(clause.targets.len());
+            for mention in &clause.targets {
+                if !targets.contains(&mention.spoke_id) {
+                    targets.push(mention.spoke_id.clone());
+                }
+            }
             let decision = match self.confidence_gate.evaluate(&candidates, None) {
                 DecisionOutcome::Execute {
                     intent,
@@ -1184,9 +1191,10 @@ mod tests {
         assert_eq!(clef_env.as_deref(), Some(key.as_str()));
     }
 
-    #[test]
-    fn ensure_llama_supports_api_key_env_fails_closed_when_absent() {
+    #[tokio::test]
+    async fn ensure_llama_supports_api_key_env_fails_closed_when_absent() {
         let err = ensure_llama_supports_api_key_env(Path::new("/usr/bin/true"))
+            .await
             .expect_err("binary without LLAMA_API_KEY help must fail closed");
         assert!(matches!(err, DecisionRuntimeError::ApiKeyEnvUnsupported(_)));
     }
