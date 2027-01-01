@@ -1,0 +1,932 @@
+use autarky_core::fleet::{
+    DeviceTier, HaltSource, KillSwitchLatch, MeshBindAddr, PairInviteUri, RoutePolicy,
+    RoutePreference, ResolvedRoute, SpokeId,
+};
+use autarky_core::secrecy::{OpSecretRef, SealedSecret, SecretRedactor};
+use autarky_runtime::mcu::{McuBridge, McuCommand, McuTelemetry, McuTransport, MAX_MCU_FRAME_BYTES};
+use autarky_runtime::mesh::{
+    probe_route_candidates, MeshClient, MeshClientFrame, MeshError, MeshEvent, MeshServer,
+    PairTokenLedger, PeerAllowlist, PeerIdentity,
+};
+use autarky_runtime::secrets::{
+    decrypt_mcu_lease, CommandSpec, EnvBinding, HealthCheckFuture, LeaseTarget, LeaseTtl,
+    OpCliSecretBackend, ResolveFuture, SecretResolverBackend, SecretVault, SecretsError,
+};
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+struct InMemoryTestBackend {
+    values: HashMap<String, String>,
+}
+
+impl InMemoryTestBackend {
+    fn new(entries: impl IntoIterator<Item = (&'static str, &'static str)>) -> Self {
+        Self {
+            values: entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+}
+
+impl SecretResolverBackend for InMemoryTestBackend {
+    fn backend_label(&self) -> &'static str {
+        "in-memory-test-backend"
+    }
+
+    fn resolve_all<'a>(&'a self, refs: &'a [OpSecretRef]) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in refs {
+                let uri = r.canonical_uri();
+                let val = self
+                    .values
+                    .get(&uri)
+                    .ok_or_else(|| SecretsError::Sdk(format!("missing fixture {uri}")))?;
+                out.push(SealedSecret::new(val.clone()));
+            }
+            Ok(out)
+        })
+    }
+
+    fn health_check(&self) -> HealthCheckFuture<'_> {
+        Box::pin(async move { Ok(true) })
+    }
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_millis(),
+    )
+    .expect("timestamp fits u64")
+}
+
+#[tokio::test]
+async fn spawn_with_env_injects_scrubs_and_unregisters_after_return() {
+    let secret_value = "synthetic-super-confidential-token-987654321";
+    let secret_uri = "op://Autarky/runtime-test/api_key";
+    let secret_ref = OpSecretRef::parse(secret_uri).expect("valid ref");
+    let redactor = SecretRedactor::with_default_blocklist();
+    let backend = Arc::new(InMemoryTestBackend::new([(secret_uri, secret_value)]));
+    let vault = SecretVault::open_with_backend("Autarky", redactor.clone(), backend)
+        .expect("open vault");
+
+    let binding = EnvBinding::new("AUTARKY_TEST_TOKEN", secret_ref.clone()).expect("valid env key");
+    let cmd = CommandSpec::new(
+        "sh",
+        [
+            "-c",
+            "printf 'out=%s' \"$AUTARKY_TEST_TOKEN\"; printf 'err=%s' \"$AUTARKY_TEST_TOKEN\" >&2",
+        ],
+    );
+
+    let output = vault
+        .spawn_with_env(&[binding], &cmd)
+        .await
+        .expect("spawn child");
+
+    assert!(output.success);
+    assert_eq!(output.status_code, Some(0));
+    assert_eq!(output.stdout.as_str(), "out=[REDACTED]");
+    assert_eq!(output.stderr.as_str(), "err=[REDACTED]");
+    assert!(!output.stdout.as_str().contains(secret_value));
+    assert!(!output.stderr.as_str().contains(secret_value));
+
+    let after_return = redactor.scrub(&format!("check={secret_value}"));
+    assert_eq!(after_return.as_str(), format!("check={secret_value}"));
+
+    let status = vault.status_view(&[secret_ref]);
+    assert_eq!(status.vault_name, "Autarky");
+    assert_eq!(status.bindings.len(), 1);
+    assert!(status.bindings[0].healthy);
+    assert_eq!(status.bindings[0].ref_uri, secret_uri);
+    let status_json = serde_json::to_string(&status).expect("serialize status");
+    assert!(!status_json.contains(secret_value));
+}
+
+#[tokio::test]
+async fn mcu_lease_round_trips_and_rejects_wrong_key_target_and_expiry() {
+    let secret_value = "wifi-psk-ephemeral-fixture-42";
+    let secret_uri = "op://Autarky/esp32-lab/wifi_psk";
+    let secret_ref = OpSecretRef::parse(secret_uri).expect("valid ref");
+    let redactor = SecretRedactor::with_default_blocklist();
+    let backend = Arc::new(InMemoryTestBackend::new([(secret_uri, secret_value)]));
+    let vault = SecretVault::open_with_backend("Autarky", redactor, backend).expect("open vault");
+
+    assert!(LeaseTtl::try_new(Duration::from_secs(0)).is_err());
+    assert!(LeaseTtl::try_new(Duration::from_secs(15 * 60 + 1)).is_err());
+    let ttl = LeaseTtl::try_new(Duration::from_secs(60)).expect("valid ttl");
+
+    let device_secret = StaticSecret::random_from_rng(OsRng);
+    let device_pubkey = PublicKey::from(&device_secret).to_bytes();
+    let wrong_secret = StaticSecret::random_from_rng(OsRng);
+
+    let target = LeaseTarget::Microcontroller {
+        bridge_spoke: SpokeId::parse("node2-mac").expect("spoke id"),
+        device_id: "esp32-kitchen".to_string(),
+        x25519_pubkey: device_pubkey,
+    };
+
+    let minted_at = 1_750_000_000_000u64;
+    let lease = vault
+        .mint_mcu_lease_at(&target, &secret_ref, ttl, minted_at)
+        .await
+        .expect("mint lease");
+
+    let serialized = serde_json::to_string(&lease).expect("serialize lease");
+    assert!(!serialized.contains(secret_value));
+
+    let recovered_len = McuBridge::decrypt_and_zeroize_lease(
+        &lease,
+        &device_secret,
+        &target,
+        minted_at + 10_000,
+        |plaintext| {
+            assert_eq!(plaintext, secret_value);
+            plaintext.len()
+        },
+    )
+    .expect("decrypt matching lease");
+    assert_eq!(recovered_len, secret_value.len());
+
+    let wrong_key = decrypt_mcu_lease(&lease, &wrong_secret, &target, minted_at + 10_000);
+    assert!(matches!(wrong_key, Err(SecretsError::LeaseDecryptionFailed)));
+
+    let expired = decrypt_mcu_lease(&lease, &device_secret, &target, minted_at + 60_000);
+    assert!(matches!(expired, Err(SecretsError::LeaseExpired { .. })));
+
+    let wrong_target = LeaseTarget::Bootstrap {
+        pair_id: "pair-other".to_string(),
+        x25519_pubkey: device_pubkey,
+    };
+    let mismatch = decrypt_mcu_lease(&lease, &device_secret, &wrong_target, minted_at + 10_000);
+    assert!(matches!(mismatch, Err(SecretsError::LeaseTargetMismatch)));
+
+    let mut tampered_max = lease.clone();
+    tampered_max.expires_at_ms = u64::MAX;
+    assert!(matches!(
+        decrypt_mcu_lease(&tampered_max, &device_secret, &target, minted_at + 10_000),
+        Err(SecretsError::LeaseDecryptionFailed)
+    ));
+
+    let mut tampered_in_window = lease;
+    tampered_in_window.expires_at_ms = minted_at + 90_000;
+    assert!(matches!(
+        decrypt_mcu_lease(&tampered_in_window, &device_secret, &target, minted_at + 10_000),
+        Err(SecretsError::LeaseDecryptionFailed)
+    ));
+
+    let weak_target = LeaseTarget::Microcontroller {
+        bridge_spoke: SpokeId::parse("node2-mac").expect("spoke id"),
+        device_id: "esp32-weak".to_string(),
+        x25519_pubkey: [0u8; 32],
+    };
+    assert!(matches!(
+        vault.mint_mcu_lease_at(&weak_target, &secret_ref, ttl, minted_at).await,
+        Err(SecretsError::WeakRecipientKey)
+    ));
+}
+
+#[tokio::test]
+async fn bootstrap_and_open_reject_reserved_and_invalid_vaults() {
+    let redactor = SecretRedactor::with_default_blocklist();
+    let backend = Arc::new(InMemoryTestBackend::new([]));
+    assert!(matches!(
+        SecretVault::open_with_backend("Personal", redactor.clone(), backend.clone()),
+        Err(SecretsError::ReservedVaultRejected(_))
+    ));
+    assert!(matches!(
+        SecretVault::open_with_backend("Private", redactor, backend),
+        Err(SecretsError::ReservedVaultRejected(_))
+    ));
+    assert!(matches!(
+        SecretVault::bootstrap_dedicated_vault("Personal", "autarky-one").await,
+        Err(SecretsError::ReservedVaultRejected(_))
+    ));
+    for bad_vault in ["-flag", "vault:write", "a,b", "bad name", "bad\nname"] {
+        assert!(
+            matches!(
+                SecretVault::bootstrap_dedicated_vault(bad_vault, "autarky-one").await,
+                Err(SecretsError::BootstrapCliFailed(_))
+            ),
+            "expected vault {bad_vault:?} to be rejected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_ssh_agent_at_detects_unix_socket_and_rejects_missing_or_regular_file() {
+    let temp = std::env::temp_dir().join(format!("autarky-ssh-probe-{}", now_ms()));
+    std::fs::create_dir_all(&temp).expect("create temp dir");
+    let sock_path = temp.join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+    let regular_path = temp.join("not-a-socket");
+    std::fs::write(&regular_path, b"x").expect("write regular file");
+    let missing_path = temp.join("missing.sock");
+
+    assert!(SecretVault::probe_ssh_agent_at(&sock_path).available);
+    assert!(!SecretVault::probe_ssh_agent_at(&regular_path).available);
+    assert!(!SecretVault::probe_ssh_agent_at(&missing_path).available);
+    let _ = SecretVault::probe_ssh_agent();
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires live 1Password desktop SSH agent on host"]
+fn probe_ssh_agent_detects_live_macos_1password_socket() {
+    let status = SecretVault::probe_ssh_agent();
+    assert_eq!(status.platform, "macos");
+    assert!(status.socket_path.is_some());
+    assert!(
+        status.available,
+        "expected live 1Password SSH agent socket at {:?}",
+        status.socket_path
+    );
+}
+
+#[tokio::test]
+async fn mesh_mutual_auth_pair_ledger_replay_and_halt_under_10ms() {
+    let server_id = PeerIdentity::generate();
+    let paired_client_id = PeerIdentity::generate();
+    let invited_client_id = PeerIdentity::generate();
+    let rogue_client_id = PeerIdentity::generate();
+
+    let allowlist = PeerAllowlist::new();
+    allowlist.insert(
+        paired_client_id.public_key_bytes(),
+        SpokeId::parse("node2-mac").expect("spoke"),
+    );
+
+    let ledger = PairTokenLedger::new();
+    let brain_mesh_addr = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh addr");
+    let now = now_ms();
+    let invite = ledger.mint(
+        brain_mesh_addr,
+        server_id.public_key_bytes(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_secs(60),
+        now,
+    );
+    let invite_uri = invite.format();
+    let parsed_invite = PairInviteUri::parse(&invite_uri).expect("parse invite");
+    assert_eq!(parsed_invite, invite);
+
+    let expired_invite = ledger.mint(
+        brain_mesh_addr,
+        server_id.public_key_bytes(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_secs(1),
+        now.saturating_sub(5_000),
+    );
+
+    let latch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        server_id.clone(),
+        allowlist,
+        ledger,
+        latch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind loopback server");
+    let handle = server.spawn().expect("spawn server");
+    let addr = handle.local_addr();
+
+    let unknown_err = MeshClient::connect(
+        addr,
+        rogue_client_id.clone(),
+        Some(server_id.public_key_bytes()),
+        None,
+    )
+    .await;
+    assert!(unknown_err.is_err());
+
+    let wrong_server_err = MeshClient::connect(
+        addr,
+        paired_client_id.clone(),
+        Some(rogue_client_id.public_key_bytes()),
+        None,
+    )
+    .await;
+    assert!(wrong_server_err.is_err());
+
+    let expired_err = MeshClient::connect(
+        addr,
+        rogue_client_id.clone(),
+        Some(server_id.public_key_bytes()),
+        Some(expired_invite.token_id),
+    )
+    .await;
+    assert!(expired_err.is_err());
+
+    let mut invited = MeshClient::connect(
+        addr,
+        invited_client_id,
+        Some(server_id.public_key_bytes()),
+        Some(invite.token_id.clone()),
+    )
+    .await
+    .expect("invited peer pairs once");
+    assert!(invited.ping(7).await.is_ok());
+
+    let replay_err = MeshClient::connect(
+        addr,
+        rogue_client_id,
+        Some(server_id.public_key_bytes()),
+        Some(invite.token_id),
+    )
+    .await;
+    assert!(replay_err.is_err());
+
+    let mut paired = MeshClient::connect(
+        addr,
+        paired_client_id,
+        Some(server_id.public_key_bytes()),
+        None,
+    )
+    .await
+    .expect("paired peer connects");
+    assert_eq!(paired.spoke_id().as_str(), "node2-mac");
+
+    let caps = paired.get_capabilities().await.expect("capabilities");
+    assert_eq!(caps.tier, DeviceTier::TierACompute);
+
+    let epoch = paired
+        .heartbeat(SpokeId::parse("node2-mac").expect("spoke"), 1_234, false)
+        .await
+        .expect("heartbeat");
+    assert_eq!(epoch, 0);
+
+    let secret_ref = OpSecretRef::parse("op://Autarky/mcu-mesh/token").expect("ref");
+    let redactor = SecretRedactor::with_default_blocklist();
+    let backend = Arc::new(InMemoryTestBackend::new([("op://Autarky/mcu-mesh/token", "ephemeral-secret")]));
+    let vault = SecretVault::open_with_backend("Autarky", redactor, backend).expect("vault");
+    let mcu_secret = StaticSecret::random_from_rng(OsRng);
+    let target = LeaseTarget::Bootstrap {
+        pair_id: "pair-1".to_string(),
+        x25519_pubkey: PublicKey::from(&mcu_secret).to_bytes(),
+    };
+    let lease = vault
+        .mint_mcu_lease(&target, &secret_ref, LeaseTtl::try_new(Duration::from_secs(60)).expect("ttl"))
+        .await
+        .expect("mint lease");
+    let mut over_window = lease.clone();
+    over_window.expires_at_ms = u64::MAX;
+    assert!(!paired.deliver_mcu_lease(over_window).await.expect("reject over-window lease"));
+    assert!(paired.deliver_mcu_lease(lease).await.expect("deliver lease"));
+
+    assert!(!latch.is_halted());
+    let halt_start = Instant::now();
+    let halt_state = paired
+        .halt_immediate(HaltSource::VoiceCommand, 1)
+        .await
+        .expect("halt immediate");
+    let halt_elapsed = halt_start.elapsed();
+    assert!(halt_state.halted);
+    assert_eq!(halt_state.source, Some(HaltSource::VoiceCommand));
+    assert!(latch.is_halted());
+    assert!(
+        halt_elapsed < Duration::from_millis(10),
+        "halt propagation took {halt_elapsed:?}, expected <10ms"
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn route_prober_selects_reachable_local_endpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let route = probe_route_candidates(
+        Some(("127.0.0.1", port)),
+        None,
+        None,
+        RoutePolicy::Automatic {
+            prefer: RoutePreference::LocalFirst,
+        },
+        DeviceTier::TierACompute,
+        Duration::from_millis(250),
+    )
+    .await;
+
+    assert!(matches!(route, ResolvedRoute::LocalMdns { .. }));
+    drop(listener);
+}
+
+#[test]
+fn mcu_bridge_scans_usb_ports_and_frames_json_lines() {
+    let temp = std::env::temp_dir().join(format!("autarky-mcu-scan-{}", now_ms()));
+    std::fs::create_dir_all(&temp).expect("create temp dir");
+    std::fs::write(temp.join("cu.usbserial-1410"), b"").expect("write usbserial");
+    std::fs::write(temp.join("ttyACM0"), b"").expect("write ttyACM0");
+    std::fs::write(temp.join("random-file"), b"").expect("write random");
+
+    let ports = McuBridge::scan_usb_serial_dir(&temp);
+    let _ = std::fs::remove_dir_all(&temp);
+
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[0].label, "cu.usbserial-1410");
+    assert_eq!(ports[0].transport, McuTransport::UsbSerial);
+    assert_eq!(ports[1].label, "ttyACM0");
+
+    let line = McuBridge::encode_command_line(&McuCommand::SetPin { pin: 13, high: true })
+        .expect("encode command");
+    assert!(line.ends_with('\n'));
+
+    let telemetry = McuBridge::decode_telemetry_line(r#"{"event":"pin_state","pin":13,"high":true}"#)
+        .expect("decode telemetry");
+    assert_eq!(telemetry, McuTelemetry::PinState { pin: 13, high: true });
+
+    let huge = format!("{{\"event\":\"fault\",\"reason\":\"{}\"}}", "a".repeat(MAX_MCU_FRAME_BYTES));
+    assert!(McuBridge::decode_telemetry_line(&huge).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_identity_and_allowlist_persist_with_0600_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut nonce = [0u8; 4];
+    OsRng.fill_bytes(&mut nonce);
+    let temp = std::env::temp_dir().join(format!(
+        "autarky-mesh-persist-{}-{:08x}",
+        std::process::id(),
+        u32::from_le_bytes(nonce)
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+
+    let id_path = temp.join("identity.seed");
+    let allowlist_path = temp.join("allowlist.json");
+
+    let first = PeerIdentity::load_or_generate(&id_path).expect("generate identity");
+    let reloaded = PeerIdentity::load_or_generate(&id_path).expect("reload identity");
+    assert_eq!(first.public_key_bytes(), reloaded.public_key_bytes());
+
+    let id_mode = std::fs::metadata(&id_path)
+        .expect("identity meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(id_mode, 0o600);
+
+    let allowlist = PeerAllowlist::load_or_empty(&allowlist_path).expect("empty allowlist");
+    let spoke_id = SpokeId::parse("pi-lab").expect("spoke id");
+    allowlist.insert(first.public_key_bytes(), spoke_id.clone());
+    allowlist.save_atomic(&allowlist_path).expect("save allowlist");
+
+    let allow_mode = std::fs::metadata(&allowlist_path)
+        .expect("allowlist meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(allow_mode, 0o600);
+
+    let reloaded_allowlist =
+        PeerAllowlist::load_or_empty(&allowlist_path).expect("reload allowlist");
+    assert_eq!(
+        reloaded_allowlist.lookup(&first.public_key_bytes()),
+        Some(spoke_id)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn mesh_pair_with_invite_events_and_brain_halt_broadcast_under_10ms() {
+    let brain_id = PeerIdentity::generate();
+    let spoke_id_keys = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let brain_mesh_addr = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh addr");
+    let invite = ledger.mint(
+        brain_mesh_addr,
+        brain_id.public_key_bytes(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_secs(60),
+        now_ms(),
+    );
+
+    let latch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        latch,
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind server");
+    let handle = server.spawn().expect("spawn server");
+    let mut events = handle.subscribe_events();
+
+    let requested_spoke = SpokeId::parse("pi-kitchen").expect("spoke id");
+    let (mut client, verified_brain_pub) = MeshClient::pair_with_invite_at(
+        &invite,
+        &spoke_id_keys,
+        requested_spoke.clone(),
+        handle.local_addr(),
+    )
+    .await
+    .expect("pair with invite");
+
+    assert_eq!(verified_brain_pub, brain_id.public_key_bytes());
+    assert_eq!(client.spoke_id(), &requested_spoke);
+    assert_eq!(
+        allowlist.lookup(&spoke_id_keys.public_key_bytes()),
+        Some(requested_spoke.clone())
+    );
+
+    let paired_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("paired event timeout")
+        .expect("paired event recv");
+    assert_eq!(
+        paired_event,
+        MeshEvent::PeerPaired {
+            spoke_id: requested_spoke.clone(),
+            pubkey: spoke_id_keys.public_key_bytes(),
+            tier: DeviceTier::TierBEdgeSbc,
+            peer_mesh_ip: None,
+        }
+    );
+    let consumed = ledger
+        .consumed_record(&invite.token_id)
+        .expect("consumed token must retain metadata");
+    assert_eq!(consumed.1, spoke_id_keys.public_key_bytes());
+    assert!(consumed.0 > 0);
+
+    client
+        .send_heartbeat(requested_spoke.clone(), 4_200, false)
+        .await
+        .expect("send heartbeat");
+    let hb_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("heartbeat event timeout")
+        .expect("heartbeat event recv");
+    assert_eq!(
+        hb_event,
+        MeshEvent::Heartbeat {
+            spoke_id: requested_spoke,
+            uptime_ms: 4_200,
+            halted: false,
+        }
+    );
+
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), client.recv_frame())
+            .await
+            .expect("hb ack timeout")
+            .expect("hb ack"),
+        MeshClientFrame::HeartbeatAck { server_epoch: 0 }
+    ));
+
+    let spoofed_spoke = SpokeId::parse("spoke-impostor").expect("spoofed spoke");
+    let spoof_err = client
+        .heartbeat(spoofed_spoke, 5_000, false)
+        .await
+        .expect_err("spoofed heartbeat must be rejected");
+    assert!(
+        matches!(spoof_err, MeshError::RemoteError(_)),
+        "expected RemoteError, got {spoof_err:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events.recv())
+            .await
+            .is_err(),
+        "spoofed heartbeat must not emit MeshEvent::Heartbeat"
+    );
+
+    let t0 = Instant::now();
+    let receivers = handle.broadcast_halt(HaltSource::BrainBroadcast, 9);
+    assert_eq!(receivers, 1);
+    let halt_frame = tokio::time::timeout(Duration::from_secs(2), client.recv_frame())
+        .await
+        .expect("halt frame timeout")
+        .expect("halt frame");
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        halt_frame,
+        MeshClientFrame::HaltImmediate {
+            source: HaltSource::BrainBroadcast,
+            epoch: 9,
+        }
+    );
+    assert!(
+        elapsed < Duration::from_millis(10),
+        "brain->spoke halt broadcast took {elapsed:?}, expected <10ms"
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn mesh_disconnect_event_refcounts_and_enrolled_reconnect() {
+    let brain_id = PeerIdentity::generate();
+    let spoke_keys = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let brain_mesh_addr = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh addr");
+    let invite = ledger.mint(
+        brain_mesh_addr,
+        brain_id.public_key_bytes(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_secs(60),
+        now_ms(),
+    );
+
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id.clone(),
+        allowlist,
+        ledger,
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind server");
+    let handle = server.spawn().expect("spawn server");
+    let mut events = handle.subscribe_events();
+    let spoke_id = SpokeId::parse("edge-reconnect-1").expect("spoke id");
+
+    let (client_one, _) = MeshClient::pair_with_invite_at(
+        &invite,
+        &spoke_keys,
+        spoke_id.clone(),
+        handle.local_addr(),
+    )
+    .await
+    .expect("initial pair");
+
+    let paired_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("paired timeout")
+        .expect("paired recv");
+    assert_eq!(
+        paired_ev,
+        MeshEvent::PeerPaired {
+            spoke_id: spoke_id.clone(),
+            pubkey: spoke_keys.public_key_bytes(),
+            tier: DeviceTier::TierBEdgeSbc,
+            peer_mesh_ip: None,
+        }
+    );
+
+    drop(client_one);
+
+    let disc_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("disconnect timeout")
+        .expect("disconnect recv");
+    assert_eq!(
+        disc_ev,
+        MeshEvent::PeerDisconnected {
+            spoke_id: spoke_id.clone(),
+        }
+    );
+
+    let mut enrolled_a = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_keys,
+        spoke_id.clone(),
+    )
+    .await
+    .expect("reconnect without invite token");
+
+    let conn_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("connected timeout")
+        .expect("connected recv");
+    assert_eq!(
+        conn_ev,
+        MeshEvent::PeerConnected {
+            spoke_id: spoke_id.clone(),
+            peer_mesh_ip: None,
+        }
+    );
+
+    let epoch = enrolled_a
+        .heartbeat(spoke_id.clone(), 500, false)
+        .await
+        .expect("heartbeat after reconnect");
+    assert_eq!(epoch, 0);
+    let hb_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("hb timeout")
+        .expect("hb recv");
+    assert_eq!(
+        hb_ev,
+        MeshEvent::Heartbeat {
+            spoke_id: spoke_id.clone(),
+            uptime_ms: 500,
+            halted: false,
+        }
+    );
+
+    let enrolled_b = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_keys,
+        spoke_id.clone(),
+    )
+    .await
+    .expect("second concurrent enrolled connection");
+
+    drop(enrolled_a);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), events.recv())
+            .await
+            .is_err(),
+        "closing one of two active connections must not emit PeerDisconnected or duplicate PeerConnected"
+    );
+
+    drop(enrolled_b);
+    let final_disc = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("final disconnect timeout")
+        .expect("final disconnect recv");
+    assert_eq!(final_disc, MeshEvent::PeerDisconnected { spoke_id });
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn connect_enrolled_rejects_unenrolled_peer() {
+    let brain_id = PeerIdentity::generate();
+    let unenrolled_keys = PeerIdentity::generate();
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id.clone(),
+        PeerAllowlist::new(),
+        PairTokenLedger::new(),
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind server");
+    let handle = server.spawn().expect("spawn server");
+
+    let err = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &unenrolled_keys,
+        SpokeId::parse("rogue-spoke").expect("spoke id"),
+    )
+    .await;
+    handle.shutdown();
+
+    match err {
+        Err(MeshError::AuthFailed(_)) => {}
+        Err(other) => panic!("expected AuthFailed for unenrolled peer, got {other:?}"),
+        Ok(_) => panic!("expected unenrolled peer to be rejected"),
+    }
+}
+
+#[tokio::test]
+async fn mesh_pair_with_invite_rejects_mitm_server_pubkey() {
+    let real_brain = PeerIdentity::generate();
+    let mitm_server = PeerIdentity::generate();
+    let spoke_keys = PeerIdentity::generate();
+    let ledger = PairTokenLedger::new();
+    let brain_mesh_addr = MeshBindAddr::parse("100.96.0.2:7421").expect("mesh addr");
+    let invite = ledger.mint(
+        brain_mesh_addr,
+        real_brain.public_key_bytes(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_secs(60),
+        now_ms(),
+    );
+
+    let server = MeshServer::bind_loopback_for_tests(
+        mitm_server,
+        PeerAllowlist::new(),
+        ledger,
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mitm server");
+    let handle = server.spawn().expect("spawn mitm server");
+
+    let err = MeshClient::pair_with_invite_at(
+        &invite,
+        &spoke_keys,
+        SpokeId::parse("pi-victim").expect("spoke id"),
+        handle.local_addr(),
+    )
+    .await;
+    handle.shutdown();
+
+    match err {
+        Err(MeshError::AuthFailed("server public key mismatch")) => {}
+        Err(other) => panic!("expected server public key mismatch, got {other:?}"),
+        Ok(_) => panic!("expected MITM server handshake to be rejected"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn op_cli_backend_clears_env_passes_token_scrubs_stderr_and_checks_health() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut nonce = [0u8; 4];
+    OsRng.fill_bytes(&mut nonce);
+    let dir = std::env::temp_dir().join(format!(
+        "autarky-op-cli-mock-{}-{:08x}",
+        std::process::id(),
+        u32::from_le_bytes(nonce)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let script_path = dir.join("mock-op");
+    let script = r#"#!/bin/sh
+if [ -n "${AUTARKY_SHOULD_NOT_LEAK:-}" ]; then
+  echo "parent env leaked" >&2
+  exit 99
+fi
+if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+  echo "missing token" >&2
+  exit 98
+fi
+if [ "$1" = "whoami" ] && [ "$2" = "--format" ] && [ "$3" = "json" ]; then
+  if [ "$OP_SERVICE_ACCOUNT_TOKEN" = "good-sa-token-xyz" ]; then
+    printf '{"account_uuid":"test"}\n'
+    exit 0
+  fi
+  echo "auth failed for $OP_SERVICE_ACCOUNT_TOKEN" >&2
+  exit 1
+fi
+if [ "$1" = "read" ] && [ "$2" = "--no-newline" ]; then
+  if [ "$3" = "op://Autarky/app/api_key" ] && [ "$OP_SERVICE_ACCOUNT_TOKEN" = "good-sa-token-xyz" ]; then
+    printf 'resolved-secret-value-123'
+    exit 0
+  fi
+  echo "denied using token=$OP_SERVICE_ACCOUNT_TOKEN" >&2
+  exit 1
+fi
+echo "unexpected args: $@" >&2
+exit 2
+"#;
+    std::fs::write(&script_path, script).expect("write mock op");
+    let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod mock op");
+
+    std::env::set_var("AUTARKY_SHOULD_NOT_LEAK", "must-not-appear");
+
+    let redactor = SecretRedactor::with_default_blocklist();
+    let good_backend = OpCliSecretBackend::from_service_account_token(
+        Zeroizing::new("good-sa-token-xyz".to_string()),
+        redactor.clone(),
+    )
+    .with_binary_and_timeout(&script_path, Duration::from_secs(5));
+
+    assert!(good_backend.health_check().await.expect("health ok"));
+    let secret_ref = OpSecretRef::parse("op://Autarky/app/api_key").expect("valid ref");
+    let vault = SecretVault::open_with_backend("Autarky", redactor.clone(), Arc::new(good_backend))
+        .expect("open vault");
+    let binding = EnvBinding::new("INJECTED_KEY", secret_ref.clone()).expect("valid env binding");
+    assert_eq!(binding.key(), "INJECTED_KEY");
+    assert_eq!(binding.secret_ref(), &secret_ref);
+
+    let cmd = CommandSpec::new("sh", ["-c", "printf 'val=%s' \"$INJECTED_KEY\""]);
+    let out = vault
+        .spawn_with_env(&[binding], &cmd)
+        .await
+        .expect("spawn with op cli");
+    assert!(out.success);
+    assert_eq!(out.stdout.as_str(), "val=[REDACTED]");
+
+    let bad_token = "bad-sa-token-secret-999";
+    let bad_backend = OpCliSecretBackend::from_service_account_token(
+        Zeroizing::new(bad_token.to_string()),
+        redactor,
+    )
+    .with_binary_and_timeout(&script_path, Duration::from_secs(5));
+
+    assert!(!bad_backend.health_check().await.expect("health false"));
+    let err = bad_backend
+        .resolve_all(std::slice::from_ref(&secret_ref))
+        .await
+        .expect_err("bad token must fail");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("[REDACTED]"), "expected redaction in {err_msg}");
+    assert!(!err_msg.contains(bad_token), "token leaked in {err_msg}");
+
+    std::env::remove_var("AUTARKY_SHOULD_NOT_LEAK");
+    let _ = std::fs::remove_dir_all(&dir);
+}

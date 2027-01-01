@@ -1,0 +1,1444 @@
+use autarky_core::fleet::{
+    resolve_route, DeviceTier, HaltSource, KillSwitchLatch, KillSwitchState, MeshBindAddr,
+    MeshIpAddr, PairInviteUri, PairTokenId, ResolvedRoute, RoutePolicy, RouteProbeState, SpokeId,
+};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use futures_util::{SinkExt, StreamExt};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+#[cfg(any(test, feature = "test-support"))]
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{accept_async, connect_async, MaybeTlsStream, WebSocketStream};
+use zeroize::Zeroizing;
+
+#[cfg(feature = "secrets")]
+use crate::secrets::EncryptedEphemeralLease;
+
+pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-client";
+const SERVER_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-server";
+
+#[derive(Debug, Error)]
+pub enum MeshError {
+    #[error("network I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("websocket error: {0}")]
+    Ws(String),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("mutual authentication failed: {0}")]
+    AuthFailed(&'static str),
+    #[error("clock skew {skew_ms}ms exceeds maximum {max_ms}ms")]
+    ClockSkew { skew_ms: u64, max_ms: u64 },
+    #[error("pair token rejected: {0}")]
+    TokenRejected(&'static str),
+    #[error("unexpected protocol message: {0}")]
+    Protocol(&'static str),
+    #[error("remote rpc error: {0}")]
+    RemoteError(String),
+    #[error("handshake timed out")]
+    HandshakeTimeout,
+}
+
+#[derive(Clone)]
+pub struct PeerIdentity {
+    signing_key: SigningKey,
+}
+
+impl std::fmt::Debug for PeerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pub_b64 = STANDARD.encode(self.public_key_bytes());
+        f.debug_struct("PeerIdentity")
+            .field("public_key", &pub_b64)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerIdentity {
+    pub fn generate() -> Self {
+        let mut rng = OsRng;
+        Self {
+            signing_key: SigningKey::generate(&mut rng),
+        }
+    }
+
+    pub fn from_secret_bytes(secret_bytes: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&secret_bytes),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, MeshError> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(MeshError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to read symlinked identity {}", path.display()),
+            )));
+        }
+        let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+        let trimmed = raw.trim();
+        let seed = Zeroizing::new(
+            decode_hex_32(trimmed)
+                .map_err(|_| MeshError::AuthFailed("invalid persisted identity encoding"))?,
+        );
+        Ok(Self::from_secret_bytes(*seed))
+    }
+
+    pub fn load_or_generate(path: &Path) -> Result<Self, MeshError> {
+        match Self::load(path) {
+            Ok(identity) => Ok(identity),
+            Err(MeshError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                let identity = Self::generate();
+                let secret = Zeroizing::new(identity.signing_key.to_bytes());
+                let encoded = encode_hex_zeroizing(&secret);
+                crate::fs_util::atomic_write_private(path, encoded.as_bytes())?;
+                Ok(identity)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(message).to_bytes()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PeerAllowlist {
+    peers: Arc<RwLock<BTreeMap<[u8; 32], SpokeId>>>,
+}
+
+impl PeerAllowlist {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, pubkey: [u8; 32], spoke_id: SpokeId) {
+        if let Ok(mut guard) = self.peers.write() {
+            guard.insert(pubkey, spoke_id);
+        }
+    }
+
+    pub fn remove(&self, pubkey: &[u8; 32]) -> Option<SpokeId> {
+        self.peers.write().ok()?.remove(pubkey)
+    }
+
+    pub fn lookup(&self, pubkey: &[u8; 32]) -> Option<SpokeId> {
+        self.peers.read().ok()?.get(pubkey).cloned()
+    }
+
+    pub fn contains(&self, pubkey: &[u8; 32]) -> bool {
+        self.peers
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.contains_key(pubkey))
+    }
+
+    pub fn load_or_empty(path: &Path) -> Result<Self, MeshError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MeshError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to read symlinked allowlist {}", path.display()),
+                    )));
+                }
+                let raw = std::fs::read_to_string(path)?;
+                let entries: BTreeMap<String, SpokeId> = serde_json::from_str(&raw)?;
+                let mut peers = BTreeMap::new();
+                for (hex_key, spoke_id) in entries {
+                    let pubkey = decode_hex_32(&hex_key)
+                        .map_err(|_| MeshError::AuthFailed("invalid allowlist pubkey encoding"))?;
+                    peers.insert(pubkey, spoke_id);
+                }
+                Ok(Self {
+                    peers: Arc::new(RwLock::new(peers)),
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(err) => Err(MeshError::Io(err)),
+        }
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), MeshError> {
+        let mut entries = BTreeMap::new();
+        let guard = self.peers.read().map_err(|_| {
+            MeshError::Io(std::io::Error::other("peer allowlist lock poisoned"))
+        })?;
+        for (pubkey, spoke_id) in guard.iter() {
+            entries.insert(encode_hex(pubkey), spoke_id.clone());
+        }
+        drop(guard);
+        let encoded = serde_json::to_vec(&entries)?;
+        crate::fs_util::atomic_write_private(path, &encoded)?;
+        Ok(())
+    }
+}
+
+enum TokenStatus {
+    Active,
+    Consumed {
+        consumed_at_ms: u64,
+        peer_pubkey: [u8; 32],
+    },
+}
+
+struct PairInviteRecord {
+    tier: DeviceTier,
+    expires_at_ms: u64,
+    status: TokenStatus,
+}
+
+#[derive(Clone, Default)]
+pub struct PairTokenLedger {
+    tokens: Arc<Mutex<HashMap<String, PairInviteRecord>>>,
+}
+
+impl PairTokenLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mint(
+        &self,
+        brain_addr: MeshBindAddr,
+        brain_pubkey: [u8; 32],
+        tier: DeviceTier,
+        ttl: Duration,
+        now_ms: u64,
+    ) -> PairInviteUri {
+        let mut raw = [0u8; 24];
+        OsRng.fill_bytes(&mut raw);
+        let token_str = format!("pk_{}", URL_SAFE_NO_PAD.encode(raw));
+        let token_id = PairTokenId::parse(&token_str).expect("generated token id is valid");
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+
+        let mut guard = self.tokens.lock().expect("pair token ledger poisoned");
+        guard.insert(
+            token_str,
+            PairInviteRecord {
+                tier,
+                expires_at_ms,
+                status: TokenStatus::Active,
+            },
+        );
+
+        PairInviteUri {
+            token_id,
+            brain_addr,
+            expires_at_ms,
+            tier,
+            brain_pubkey,
+        }
+    }
+
+    pub fn consume_once(
+        &self,
+        token_id: &PairTokenId,
+        peer_pubkey: [u8; 32],
+        now_ms: u64,
+    ) -> Result<DeviceTier, MeshError> {
+        let mut guard = self.tokens.lock().expect("pair token ledger poisoned");
+        let record = guard
+            .get_mut(token_id.as_str())
+            .ok_or(MeshError::TokenRejected("unknown token"))?;
+        if matches!(record.status, TokenStatus::Consumed { .. }) {
+            return Err(MeshError::TokenRejected("token already consumed"));
+        }
+        if now_ms >= record.expires_at_ms {
+            record.status = TokenStatus::Consumed {
+                consumed_at_ms: now_ms,
+                peer_pubkey,
+            };
+            return Err(MeshError::TokenRejected("token expired"));
+        }
+        record.status = TokenStatus::Consumed {
+            consumed_at_ms: now_ms,
+            peer_pubkey,
+        };
+        Ok(record.tier)
+    }
+
+    pub fn consumed_record(&self, token_id: &PairTokenId) -> Option<(u64, [u8; 32])> {
+        let guard = self.tokens.lock().expect("pair token ledger poisoned");
+        match guard.get(token_id.as_str())?.status {
+            TokenStatus::Active => None,
+            TokenStatus::Consumed {
+                consumed_at_ms,
+                peer_pubkey,
+            } => Some((consumed_at_ms, peer_pubkey)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshEvent {
+    PeerPaired {
+        spoke_id: SpokeId,
+        pubkey: [u8; 32],
+        tier: DeviceTier,
+        peer_mesh_ip: Option<MeshIpAddr>,
+    },
+    PeerConnected {
+        spoke_id: SpokeId,
+        peer_mesh_ip: Option<MeshIpAddr>,
+    },
+    PeerDisconnected {
+        spoke_id: SpokeId,
+    },
+    Heartbeat {
+        spoke_id: SpokeId,
+        uptime_ms: u64,
+        halted: bool,
+    },
+    HaltReceived {
+        epoch: u64,
+        source: HaltSource,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshClientFrame {
+    Pong {
+        seq: u64,
+        echoed_at_ms: u64,
+    },
+    HeartbeatAck {
+        server_epoch: u64,
+    },
+    HaltAck {
+        state: KillSwitchState,
+    },
+    HaltImmediate {
+        source: HaltSource,
+        epoch: u64,
+    },
+    Capabilities {
+        capabilities: MeshCapabilities,
+    },
+    #[cfg(feature = "secrets")]
+    LeaseAck {
+        accepted: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshCapabilities {
+    pub tier: DeviceTier,
+    pub profile: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireHandshake {
+    ServerHello {
+        server_pubkey: String,
+        server_nonce: String,
+        server_ts_ms: u64,
+    },
+    ClientAuth {
+        client_pubkey: String,
+        client_nonce: String,
+        client_ts_ms: u64,
+        signature: String,
+        pair_token: Option<String>,
+        #[serde(default)]
+        spoke_id: Option<SpokeId>,
+    },
+    ServerAuthAck {
+        ok: bool,
+        server_signature: Option<String>,
+        spoke_id: Option<SpokeId>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireRpcRequest {
+    Ping {
+        seq: u64,
+        sent_at_ms: u64,
+    },
+    Heartbeat {
+        spoke_id: SpokeId,
+        uptime_ms: u64,
+        halted: bool,
+    },
+    HaltImmediate {
+        source: HaltSource,
+        epoch: u64,
+    },
+    GetCapabilities,
+    #[cfg(feature = "secrets")]
+    DeliverMcuLease {
+        lease: EncryptedEphemeralLease,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireRpcResponse {
+    Pong {
+        seq: u64,
+        echoed_at_ms: u64,
+    },
+    HeartbeatAck {
+        server_epoch: u64,
+    },
+    HaltAck {
+        state: KillSwitchState,
+    },
+    HaltBroadcast {
+        source: HaltSource,
+        epoch: u64,
+    },
+    Capabilities {
+        capabilities: MeshCapabilities,
+    },
+    #[cfg(feature = "secrets")]
+    LeaseAck {
+        accepted: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub struct MeshServerHandle {
+    local_addr: SocketAddr,
+    events_tx: broadcast::Sender<MeshEvent>,
+    halt_tx: broadcast::Sender<(HaltSource, u64)>,
+    task: JoinHandle<()>,
+}
+
+impl MeshServerHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MeshEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn broadcast_halt(&self, source: HaltSource, epoch: u64) -> usize {
+        self.halt_tx.send((source, epoch)).unwrap_or(0)
+    }
+
+    pub fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for MeshServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub struct MeshServer {
+    listener: TcpListener,
+    identity: PeerIdentity,
+    allowlist: PeerAllowlist,
+    pair_ledger: PairTokenLedger,
+    latch: KillSwitchLatch,
+    tier: DeviceTier,
+}
+
+struct MeshServerContext {
+    identity: PeerIdentity,
+    allowlist: PeerAllowlist,
+    pair_ledger: PairTokenLedger,
+    latch: KillSwitchLatch,
+    tier: DeviceTier,
+    active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+    events_tx: broadcast::Sender<MeshEvent>,
+}
+
+struct ActivePeerGuard {
+    spoke_id: SpokeId,
+    active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+    events_tx: broadcast::Sender<MeshEvent>,
+}
+
+impl ActivePeerGuard {
+    fn acquire(
+        spoke_id: SpokeId,
+        active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
+        events_tx: broadcast::Sender<MeshEvent>,
+        peer_mesh_ip: Option<MeshIpAddr>,
+        emit_connected: bool,
+    ) -> Self {
+        let mut transitioned_online = false;
+        if let Ok(mut guard) = active_peers.lock() {
+            let count = guard.entry(spoke_id.clone()).or_insert(0);
+            if *count == 0 {
+                transitioned_online = true;
+            }
+            *count = count.saturating_add(1);
+        }
+        if emit_connected && transitioned_online {
+            let _ = events_tx.send(MeshEvent::PeerConnected {
+                spoke_id: spoke_id.clone(),
+                peer_mesh_ip,
+            });
+        }
+        Self {
+            spoke_id,
+            active_peers,
+            events_tx,
+        }
+    }
+}
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        let emit_disconnect = match self.active_peers.lock() {
+            Ok(mut guard) => match guard.get_mut(&self.spoke_id) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.remove(&self.spoke_id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        if emit_disconnect {
+            let _ = self.events_tx.send(MeshEvent::PeerDisconnected {
+                spoke_id: self.spoke_id.clone(),
+            });
+        }
+    }
+}
+
+impl MeshServer {
+    pub async fn bind(
+        addr: MeshBindAddr,
+        identity: PeerIdentity,
+        allowlist: PeerAllowlist,
+        pair_ledger: PairTokenLedger,
+        latch: KillSwitchLatch,
+        tier: DeviceTier,
+    ) -> Result<Self, MeshError> {
+        let listener = TcpListener::bind(addr.socket_addr()).await?;
+        Ok(Self {
+            listener,
+            identity,
+            allowlist,
+            pair_ledger,
+            latch,
+            tier,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn bind_loopback_for_tests(
+        identity: PeerIdentity,
+        allowlist: PeerAllowlist,
+        pair_ledger: PairTokenLedger,
+        latch: KillSwitchLatch,
+        tier: DeviceTier,
+    ) -> Result<Self, MeshError> {
+        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let listener = TcpListener::bind(loopback).await?;
+        Ok(Self {
+            listener,
+            identity,
+            allowlist,
+            pair_ledger,
+            latch,
+            tier,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, MeshError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    pub fn spawn(self) -> Result<MeshServerHandle, MeshError> {
+        let local_addr = self.local_addr()?;
+        let (events_tx, _) = broadcast::channel(256);
+        let (halt_tx, _) = broadcast::channel(64);
+        let ctx = Arc::new(MeshServerContext {
+            identity: self.identity,
+            allowlist: self.allowlist,
+            pair_ledger: self.pair_ledger,
+            latch: self.latch,
+            tier: self.tier,
+            active_peers: Arc::new(Mutex::new(HashMap::new())),
+            events_tx: events_tx.clone(),
+        });
+        let halt_loop = halt_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = self.listener.accept().await else {
+                    break;
+                };
+                let ctx = Arc::clone(&ctx);
+                let halt_rx = halt_loop.subscribe();
+                tokio::spawn(async move {
+                    let _ = handle_server_connection(stream, ctx, halt_rx).await;
+                });
+            }
+        });
+        Ok(MeshServerHandle {
+            local_addr,
+            events_tx,
+            halt_tx,
+            task,
+        })
+    }
+}
+
+async fn handle_server_connection(
+    tcp: TcpStream,
+    ctx: Arc<MeshServerContext>,
+    mut halt_rx: broadcast::Receiver<(HaltSource, u64)>,
+) -> Result<(), MeshError> {
+    let MeshServerContext {
+        identity,
+        allowlist,
+        pair_ledger,
+        latch,
+        tier,
+        active_peers,
+        events_tx,
+    } = &*ctx;
+    let peer_mesh_ip = tcp.peer_addr().ok().and_then(|addr| match addr.ip() {
+        std::net::IpAddr::V4(v4) => MeshIpAddr::try_new(v4).ok(),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let mut ws = timeout(HANDSHAKE_TIMEOUT, accept_async(tcp))
+        .await
+        .map_err(|_| MeshError::HandshakeTimeout)?
+        .map_err(|err| MeshError::Ws(err.to_string()))?;
+
+    let mut server_nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut server_nonce);
+    let server_ts_ms = unix_time_ms();
+    let server_pubkey = identity.public_key_bytes();
+
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        send_json(
+            &mut ws,
+            &WireHandshake::ServerHello {
+                server_pubkey: STANDARD.encode(server_pubkey),
+                server_nonce: STANDARD.encode(server_nonce),
+                server_ts_ms,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| MeshError::HandshakeTimeout)??;
+
+    let auth_msg: WireHandshake = timeout(HANDSHAKE_TIMEOUT, recv_json(&mut ws))
+        .await
+        .map_err(|_| MeshError::HandshakeTimeout)??;
+
+    let WireHandshake::ClientAuth {
+        client_pubkey: client_pubkey_b64,
+        client_nonce: client_nonce_b64,
+        client_ts_ms,
+        signature: signature_b64,
+        pair_token,
+        spoke_id: requested_spoke_id,
+    } = auth_msg
+    else {
+        return Err(MeshError::Protocol("expected client_auth"));
+    };
+
+    let now_ms = unix_time_ms();
+    check_clock_skew(now_ms, client_ts_ms)?;
+
+    let client_pubkey = decode_fixed::<32>(&client_pubkey_b64)
+        .map_err(|_| MeshError::AuthFailed("invalid client pubkey encoding"))?;
+    let client_nonce = decode_fixed::<32>(&client_nonce_b64)
+        .map_err(|_| MeshError::AuthFailed("invalid client nonce encoding"))?;
+    let signature_bytes = decode_fixed::<64>(&signature_b64)
+        .map_err(|_| MeshError::AuthFailed("invalid client signature encoding"))?;
+
+    let digest = client_auth_digest(
+        &server_nonce,
+        &client_nonce,
+        client_ts_ms,
+        &server_pubkey,
+        pair_token.as_deref(),
+        requested_spoke_id.as_ref().map(SpokeId::as_str),
+    );
+    verify_ed25519(&client_pubkey, &digest, &signature_bytes)
+        .map_err(|_| MeshError::AuthFailed("client signature verification failed"))?;
+
+    let (authenticated_spoke_id, freshly_paired) = match allowlist.lookup(&client_pubkey) {
+        Some(existing) => (existing, false),
+        None => {
+            let Some(raw_token) = pair_token.as_deref() else {
+                let _ = timeout(
+                    HANDSHAKE_TIMEOUT,
+                    send_json(
+                        &mut ws,
+                        &WireHandshake::ServerAuthAck {
+                            ok: false,
+                            server_signature: None,
+                            spoke_id: None,
+                            error: Some("unknown peer".to_string()),
+                        },
+                    ),
+                )
+                .await;
+                return Err(MeshError::AuthFailed("unknown peer without pair token"));
+            };
+            let token_id = PairTokenId::parse(raw_token)
+                .map_err(|_| MeshError::TokenRejected("malformed pair token"))?;
+            let paired_tier = match pair_ledger.consume_once(&token_id, client_pubkey, now_ms) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = timeout(
+                        HANDSHAKE_TIMEOUT,
+                        send_json(
+                            &mut ws,
+                            &WireHandshake::ServerAuthAck {
+                                ok: false,
+                                server_signature: None,
+                                spoke_id: None,
+                                error: Some(err.to_string()),
+                            },
+                        ),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let derived = requested_spoke_id
+                .clone()
+                .unwrap_or_else(|| derive_paired_spoke_id(&client_pubkey));
+            allowlist.insert(client_pubkey, derived.clone());
+            let _ = events_tx.send(MeshEvent::PeerPaired {
+                spoke_id: derived.clone(),
+                pubkey: client_pubkey,
+                tier: paired_tier,
+                peer_mesh_ip,
+            });
+            (derived, true)
+        }
+    };
+
+    let _active_peer_guard = ActivePeerGuard::acquire(
+        authenticated_spoke_id.clone(),
+        Arc::clone(active_peers),
+        events_tx.clone(),
+        peer_mesh_ip,
+        !freshly_paired,
+    );
+
+    let server_digest = server_auth_digest(
+        &client_nonce,
+        &server_nonce,
+        server_ts_ms,
+        &client_pubkey,
+        pair_token.as_deref(),
+        requested_spoke_id.as_ref().map(SpokeId::as_str),
+    );
+    let server_signature = identity.sign(&server_digest);
+
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        send_json(
+            &mut ws,
+            &WireHandshake::ServerAuthAck {
+                ok: true,
+                server_signature: Some(STANDARD.encode(server_signature)),
+                spoke_id: Some(authenticated_spoke_id.clone()),
+                error: None,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| MeshError::HandshakeTimeout)??;
+
+    loop {
+        tokio::select! {
+            halt_msg = halt_rx.recv() => {
+                match halt_msg {
+                    Ok((source, epoch)) => {
+                        send_json(&mut ws, &WireRpcResponse::HaltBroadcast { source, epoch }).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = latch.snapshot();
+                        if snap.halted {
+                            if let Some(source) = snap.source {
+                                send_json(
+                                    &mut ws,
+                                    &WireRpcResponse::HaltBroadcast {
+                                        source,
+                                        epoch: snap.epoch,
+                                    },
+                                )
+                                .await?;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            next_frame = ws.next() => {
+                let Some(frame) = next_frame else {
+                    break;
+                };
+                let msg = frame.map_err(|err| MeshError::Ws(err.to_string()))?;
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => break,
+                    Message::Ping(p) => {
+                        ws.send(Message::Pong(p))
+                            .await
+                            .map_err(|err| MeshError::Ws(err.to_string()))?;
+                        continue;
+                    }
+                    _ => continue,
+                };
+
+                let request: WireRpcRequest = serde_json::from_str(&text)?;
+                let response = match request {
+                    WireRpcRequest::Ping { seq, sent_at_ms } => WireRpcResponse::Pong {
+                        seq,
+                        echoed_at_ms: sent_at_ms,
+                    },
+                    WireRpcRequest::Heartbeat {
+                        spoke_id,
+                        uptime_ms,
+                        halted,
+                    } => {
+                        if spoke_id != authenticated_spoke_id {
+                            WireRpcResponse::Error {
+                                message: format!(
+                                    "heartbeat spoke_id {} does not match authenticated peer {}",
+                                    spoke_id.as_str(),
+                                    authenticated_spoke_id.as_str()
+                                ),
+                            }
+                        } else {
+                            let _ = events_tx.send(MeshEvent::Heartbeat {
+                                spoke_id,
+                                uptime_ms,
+                                halted,
+                            });
+                            WireRpcResponse::HeartbeatAck {
+                                server_epoch: latch.snapshot().epoch,
+                            }
+                        }
+                    }
+                    WireRpcRequest::HaltImmediate { source, epoch } => {
+                        let (state, transitioned) = latch.trip_with_epoch(source, epoch);
+                        if transitioned {
+                            let _ = events_tx.send(MeshEvent::HaltReceived {
+                                epoch: state.epoch,
+                                source,
+                            });
+                        }
+                        WireRpcResponse::HaltAck { state }
+                    }
+                    WireRpcRequest::GetCapabilities => WireRpcResponse::Capabilities {
+                        capabilities: MeshCapabilities {
+                            tier: *tier,
+                            profile: crate::enabled_profile().to_string(),
+                        },
+                    },
+                    #[cfg(feature = "secrets")]
+                    WireRpcRequest::DeliverMcuLease { lease } => {
+                        let now = unix_time_ms();
+                        let accepted = lease.has_valid_window() && !lease.is_expired_at(now);
+                        WireRpcResponse::LeaseAck { accepted }
+                    }
+                };
+                send_json(&mut ws, &response).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub struct MeshClient {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    spoke_id: SpokeId,
+    pending_halt: Option<(u64, HaltSource)>,
+}
+
+impl MeshClient {
+    pub async fn connect(
+        addr: SocketAddr,
+        identity: PeerIdentity,
+        expected_server_pubkey: Option<[u8; 32]>,
+        pair_token: Option<PairTokenId>,
+    ) -> Result<Self, MeshError> {
+        let (client, _) =
+            Self::connect_inner(addr, identity, expected_server_pubkey, pair_token, None).await?;
+        Ok(client)
+    }
+
+    pub async fn pair_with_invite(
+        uri: &PairInviteUri,
+        identity: &PeerIdentity,
+        spoke_id: SpokeId,
+    ) -> Result<(Self, [u8; 32]), MeshError> {
+        Self::connect_inner(
+            uri.brain_addr.socket_addr(),
+            identity.clone(),
+            Some(uri.brain_pubkey),
+            Some(uri.token_id.clone()),
+            Some(spoke_id),
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pair_with_invite_at(
+        uri: &PairInviteUri,
+        identity: &PeerIdentity,
+        spoke_id: SpokeId,
+        connect_addr: SocketAddr,
+    ) -> Result<(Self, [u8; 32]), MeshError> {
+        Self::connect_inner(
+            connect_addr,
+            identity.clone(),
+            Some(uri.brain_pubkey),
+            Some(uri.token_id.clone()),
+            Some(spoke_id),
+        )
+        .await
+    }
+
+    pub async fn connect_enrolled(
+        brain_addr: MeshBindAddr,
+        expected_brain_pubkey: [u8; 32],
+        identity: &PeerIdentity,
+        spoke_id: SpokeId,
+    ) -> Result<Self, MeshError> {
+        let (client, _) = Self::connect_inner(
+            brain_addr.socket_addr(),
+            identity.clone(),
+            Some(expected_brain_pubkey),
+            None,
+            Some(spoke_id),
+        )
+        .await?;
+        Ok(client)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connect_enrolled_at(
+        connect_addr: SocketAddr,
+        expected_brain_pubkey: [u8; 32],
+        identity: &PeerIdentity,
+        spoke_id: SpokeId,
+    ) -> Result<Self, MeshError> {
+        let (client, _) = Self::connect_inner(
+            connect_addr,
+            identity.clone(),
+            Some(expected_brain_pubkey),
+            None,
+            Some(spoke_id),
+        )
+        .await?;
+        Ok(client)
+    }
+
+    async fn connect_inner(
+        addr: SocketAddr,
+        identity: PeerIdentity,
+        expected_server_pubkey: Option<[u8; 32]>,
+        pair_token: Option<PairTokenId>,
+        requested_spoke_id: Option<SpokeId>,
+    ) -> Result<(Self, [u8; 32]), MeshError> {
+        let url = format!("ws://{addr}/mesh");
+        let (mut ws, _) = timeout(HANDSHAKE_TIMEOUT, connect_async(url))
+            .await
+            .map_err(|_| MeshError::HandshakeTimeout)?
+            .map_err(|err| MeshError::Ws(err.to_string()))?;
+
+        let hello: WireHandshake = timeout(HANDSHAKE_TIMEOUT, recv_json(&mut ws))
+            .await
+            .map_err(|_| MeshError::HandshakeTimeout)??;
+        let WireHandshake::ServerHello {
+            server_pubkey: server_pubkey_b64,
+            server_nonce: server_nonce_b64,
+            server_ts_ms,
+        } = hello
+        else {
+            return Err(MeshError::Protocol("expected server_hello"));
+        };
+
+        let now_ms = unix_time_ms();
+        check_clock_skew(now_ms, server_ts_ms)?;
+
+        let server_pubkey = decode_fixed::<32>(&server_pubkey_b64)
+            .map_err(|_| MeshError::AuthFailed("invalid server pubkey encoding"))?;
+        let server_nonce = decode_fixed::<32>(&server_nonce_b64)
+            .map_err(|_| MeshError::AuthFailed("invalid server nonce encoding"))?;
+
+        if let Some(expected) = expected_server_pubkey {
+            if server_pubkey != expected {
+                return Err(MeshError::AuthFailed("server public key mismatch"));
+            }
+        }
+
+        let mut client_nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut client_nonce);
+        let client_ts_ms = unix_time_ms();
+        let client_pubkey = identity.public_key_bytes();
+        let token_str = pair_token.as_ref().map(PairTokenId::as_str);
+        let spoke_str = requested_spoke_id.as_ref().map(SpokeId::as_str);
+        let digest = client_auth_digest(
+            &server_nonce,
+            &client_nonce,
+            client_ts_ms,
+            &server_pubkey,
+            token_str,
+            spoke_str,
+        );
+        let signature = identity.sign(&digest);
+
+        timeout(
+            HANDSHAKE_TIMEOUT,
+            send_json(
+                &mut ws,
+                &WireHandshake::ClientAuth {
+                    client_pubkey: STANDARD.encode(client_pubkey),
+                    client_nonce: STANDARD.encode(client_nonce),
+                    client_ts_ms,
+                    signature: STANDARD.encode(signature),
+                    pair_token: token_str.map(str::to_string),
+                    spoke_id: requested_spoke_id.clone(),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| MeshError::HandshakeTimeout)??;
+
+        let ack: WireHandshake = timeout(HANDSHAKE_TIMEOUT, recv_json(&mut ws))
+            .await
+            .map_err(|_| MeshError::HandshakeTimeout)??;
+        let WireHandshake::ServerAuthAck {
+            ok,
+            server_signature,
+            spoke_id,
+            ..
+        } = ack
+        else {
+            return Err(MeshError::Protocol("expected server_auth_ack"));
+        };
+
+        if !ok {
+            return Err(MeshError::AuthFailed("server rejected peer"));
+        }
+
+        let server_sig_b64 = server_signature
+            .ok_or(MeshError::AuthFailed("missing server signature"))?;
+        let server_sig = decode_fixed::<64>(&server_sig_b64)
+            .map_err(|_| MeshError::AuthFailed("invalid server signature encoding"))?;
+        let server_digest = server_auth_digest(
+            &client_nonce,
+            &server_nonce,
+            server_ts_ms,
+            &client_pubkey,
+            token_str,
+            spoke_str,
+        );
+        verify_ed25519(&server_pubkey, &server_digest, &server_sig)
+            .map_err(|_| MeshError::AuthFailed("server signature verification failed"))?;
+
+        let spoke_id = spoke_id.ok_or(MeshError::AuthFailed("missing assigned spoke_id"))?;
+        Ok((
+            Self {
+                ws,
+                spoke_id,
+                pending_halt: None,
+            },
+            server_pubkey,
+        ))
+    }
+
+    pub fn spoke_id(&self) -> &SpokeId {
+        &self.spoke_id
+    }
+
+    pub async fn send_heartbeat(
+        &mut self,
+        spoke_id: SpokeId,
+        uptime_ms: u64,
+        halted: bool,
+    ) -> Result<(), MeshError> {
+        send_json(
+            &mut self.ws,
+            &WireRpcRequest::Heartbeat {
+                spoke_id,
+                uptime_ms,
+                halted,
+            },
+        )
+        .await
+    }
+
+    pub async fn recv_frame(&mut self) -> Result<MeshClientFrame, MeshError> {
+        if let Some((epoch, source)) = self.pending_halt.take() {
+            return Ok(MeshClientFrame::HaltImmediate { source, epoch });
+        }
+        let resp: WireRpcResponse = recv_json(&mut self.ws).await?;
+        Ok(wire_response_to_frame(resp))
+    }
+
+    async fn recv_non_broadcast(&mut self) -> Result<MeshClientFrame, MeshError> {
+        timeout(RPC_TIMEOUT, async {
+            loop {
+                let resp: WireRpcResponse = recv_json(&mut self.ws).await?;
+                let frame = wire_response_to_frame(resp);
+                if let MeshClientFrame::HaltImmediate { source, epoch } = frame {
+                    match &mut self.pending_halt {
+                        Some((existing_epoch, existing_source)) => {
+                            if epoch >= *existing_epoch {
+                                *existing_epoch = epoch;
+                                *existing_source = source;
+                            }
+                        }
+                        None => self.pending_halt = Some((epoch, source)),
+                    }
+                    continue;
+                }
+                if let MeshClientFrame::Error { message } = frame {
+                    return Err(MeshError::RemoteError(message));
+                }
+                return Ok(frame);
+            }
+        })
+        .await
+        .map_err(|_| MeshError::Protocol("rpc timed out"))?
+    }
+
+    pub async fn ping(&mut self, seq: u64) -> Result<u64, MeshError> {
+        let sent_at_ms = unix_time_ms();
+        send_json(&mut self.ws, &WireRpcRequest::Ping { seq, sent_at_ms }).await?;
+        match self.recv_non_broadcast().await? {
+            MeshClientFrame::Pong {
+                seq: echoed_seq,
+                echoed_at_ms,
+            } if echoed_seq == seq => Ok(echoed_at_ms),
+            _ => Err(MeshError::Protocol("expected matching pong")),
+        }
+    }
+
+    pub async fn heartbeat(
+        &mut self,
+        spoke_id: SpokeId,
+        uptime_ms: u64,
+        halted: bool,
+    ) -> Result<u64, MeshError> {
+        self.send_heartbeat(spoke_id, uptime_ms, halted).await?;
+        match self.recv_non_broadcast().await? {
+            MeshClientFrame::HeartbeatAck { server_epoch } => Ok(server_epoch),
+            _ => Err(MeshError::Protocol("expected heartbeat_ack")),
+        }
+    }
+
+    pub async fn halt_immediate(
+        &mut self,
+        source: HaltSource,
+        epoch: u64,
+    ) -> Result<KillSwitchState, MeshError> {
+        send_json(&mut self.ws, &WireRpcRequest::HaltImmediate { source, epoch }).await?;
+        match self.recv_non_broadcast().await? {
+            MeshClientFrame::HaltAck { state } => Ok(state),
+            _ => Err(MeshError::Protocol("expected halt_ack")),
+        }
+    }
+
+    pub async fn get_capabilities(&mut self) -> Result<MeshCapabilities, MeshError> {
+        send_json(&mut self.ws, &WireRpcRequest::GetCapabilities).await?;
+        match self.recv_non_broadcast().await? {
+            MeshClientFrame::Capabilities { capabilities } => Ok(capabilities),
+            _ => Err(MeshError::Protocol("expected capabilities")),
+        }
+    }
+
+    #[cfg(feature = "secrets")]
+    pub async fn deliver_mcu_lease(
+        &mut self,
+        lease: EncryptedEphemeralLease,
+    ) -> Result<bool, MeshError> {
+        send_json(&mut self.ws, &WireRpcRequest::DeliverMcuLease { lease }).await?;
+        match self.recv_non_broadcast().await? {
+            MeshClientFrame::LeaseAck { accepted } => Ok(accepted),
+            _ => Err(MeshError::Protocol("expected lease_ack")),
+        }
+    }
+}
+
+pub async fn probe_route_candidates(
+    local_target: Option<(&str, u16)>,
+    mesh_addr: Option<MeshBindAddr>,
+    bridge_spoke: Option<SpokeId>,
+    policy: RoutePolicy,
+    tier: DeviceTier,
+    connect_timeout: Duration,
+) -> ResolvedRoute {
+    let local_rtt_ms = match local_target {
+        Some((host, port)) => tcp_probe_rtt_ms(&format!("{host}:{port}"), connect_timeout).await,
+        None => None,
+    };
+    let mesh_rtt_ms = match mesh_addr {
+        Some(addr) => tcp_probe_rtt_ms(&addr.socket_addr().to_string(), connect_timeout).await,
+        None => None,
+    };
+
+    let probes = RouteProbeState {
+        mesh_addr: mesh_addr.filter(|_| mesh_rtt_ms.is_some()),
+        mesh_rtt_ms,
+        local_host: local_target
+            .filter(|_| local_rtt_ms.is_some())
+            .map(|(host, _)| host.to_string()),
+        local_rtt_ms,
+        bridge_spoke,
+    };
+    resolve_route(tier, policy, &probes)
+}
+
+async fn tcp_probe_rtt_ms(target: &str, connect_timeout: Duration) -> Option<u16> {
+    let start = Instant::now();
+    let stream = timeout(connect_timeout, TcpStream::connect(target))
+        .await
+        .ok()?
+        .ok()?;
+    drop(stream);
+    Some(u16::try_from(start.elapsed().as_millis()).unwrap_or(u16::MAX))
+}
+
+fn check_clock_skew(now_ms: u64, peer_ts_ms: u64) -> Result<(), MeshError> {
+    let skew_ms = now_ms.abs_diff(peer_ts_ms);
+    if skew_ms > MAX_CLOCK_SKEW_MS {
+        return Err(MeshError::ClockSkew {
+            skew_ms,
+            max_ms: MAX_CLOCK_SKEW_MS,
+        });
+    }
+    Ok(())
+}
+
+fn update_optional_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update([1u8]);
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn client_auth_digest(
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    client_ts_ms: u64,
+    server_pubkey: &[u8; 32],
+    pair_token: Option<&str>,
+    requested_spoke_id: Option<&str>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CLIENT_SIG_DOMAIN);
+    hasher.update(server_nonce);
+    hasher.update(client_nonce);
+    hasher.update(client_ts_ms.to_be_bytes());
+    hasher.update(server_pubkey);
+    update_optional_str(&mut hasher, pair_token);
+    update_optional_str(&mut hasher, requested_spoke_id);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+fn server_auth_digest(
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    server_ts_ms: u64,
+    client_pubkey: &[u8; 32],
+    pair_token: Option<&str>,
+    requested_spoke_id: Option<&str>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SERVER_SIG_DOMAIN);
+    hasher.update(client_nonce);
+    hasher.update(server_nonce);
+    hasher.update(server_ts_ms.to_be_bytes());
+    hasher.update(client_pubkey);
+    update_optional_str(&mut hasher, pair_token);
+    update_optional_str(&mut hasher, requested_spoke_id);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), ()> {
+    let key = VerifyingKey::from_bytes(pubkey).map_err(|_| ())?;
+    let signature = Signature::from_bytes(sig);
+    key.verify(msg, &signature).map_err(|_| ())
+}
+
+fn derive_paired_spoke_id(pubkey: &[u8; 32]) -> SpokeId {
+    let mut hasher = Sha256::new();
+    hasher.update(pubkey);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    SpokeId::parse(&format!("peer-{hex}")).expect("derived spoke id is valid")
+}
+
+fn decode_fixed<const N: usize>(encoded: &str) -> Result<[u8; N], ()> {
+    let bytes = STANDARD.decode(encoded).map_err(|_| ())?;
+    bytes.try_into().map_err(|_| ())
+}
+
+fn wire_response_to_frame(resp: WireRpcResponse) -> MeshClientFrame {
+    match resp {
+        WireRpcResponse::Pong { seq, echoed_at_ms } => MeshClientFrame::Pong { seq, echoed_at_ms },
+        WireRpcResponse::HeartbeatAck { server_epoch } => {
+            MeshClientFrame::HeartbeatAck { server_epoch }
+        }
+        WireRpcResponse::HaltAck { state } => MeshClientFrame::HaltAck { state },
+        WireRpcResponse::HaltBroadcast { source, epoch } => {
+            MeshClientFrame::HaltImmediate { source, epoch }
+        }
+        WireRpcResponse::Capabilities { capabilities } => {
+            MeshClientFrame::Capabilities { capabilities }
+        }
+        #[cfg(feature = "secrets")]
+        WireRpcResponse::LeaseAck { accepted } => MeshClientFrame::LeaseAck { accepted },
+        WireRpcResponse::Error { message } => MeshClientFrame::Error { message },
+    }
+}
+
+const HEX_CHARS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
+
+pub fn encode_pubkey_hex(bytes: &[u8; 32]) -> String {
+    encode_hex(bytes)
+}
+
+pub fn decode_pubkey_hex(raw: &str) -> Result<[u8; 32], MeshError> {
+    decode_hex_32(raw).map_err(|_| MeshError::AuthFailed("invalid pubkey hex encoding"))
+}
+
+fn encode_hex(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX_CHARS[(byte >> 4) as usize]);
+        out.push(HEX_CHARS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
+fn encode_hex_zeroizing(bytes: &[u8; 32]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for byte in bytes {
+        out.push(HEX_CHARS[(byte >> 4) as usize]);
+        out.push(HEX_CHARS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
+fn decode_hex_32(raw: &str) -> Result<[u8; 32], ()> {
+    if raw.len() != 64 {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    let bytes = raw.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, ()> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(()),
+    }
+}
+
+async fn send_json<S, T>(stream: &mut S, value: &T) -> Result<(), MeshError>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::fmt::Display,
+    T: Serialize,
+{
+    let text = serde_json::to_string(value)?;
+    stream
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|err| MeshError::Ws(err.to_string()))
+}
+
+async fn recv_json<S, T>(stream: &mut S) -> Result<T, MeshError>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    loop {
+        let Some(frame) = stream.next().await else {
+            return Err(MeshError::Ws("connection closed".to_string()));
+        };
+        let msg = frame.map_err(|err| MeshError::Ws(err.to_string()))?;
+        match msg {
+            Message::Text(text) => return Ok(serde_json::from_str(&text)?),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(_) => return Err(MeshError::Ws("connection closed".to_string())),
+            _ => return Err(MeshError::Protocol("expected text frame")),
+        }
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}

@@ -1,0 +1,32 @@
+pub fn enabled_profile() -> &'static str {
+    if cfg!(feature = "brain-full") {
+        "brain-full"
+    } else if cfg!(feature = "spoke") {
+        "spoke"
+    } else if cfg!(feature = "edge") {
+        "edge"
+    } else {
+        "minimal"
+    }
+}
+
+#[cfg(any(feature = "secrets", feature = "mesh"))]
+pub mod fs_util;
+
+#[cfg(feature = "mesh")]
+pub mod mesh;
+
+#[cfg(feature = "secrets")]
+pub mod secrets;
+
+#[cfg(feature = "mcu")]
+pub mod mcu;
+
+#[cfg(feature = "orca")]
+pub mod orca;
+
+#[cfg(feature = "decisions")]
+pub mod decisions;
+
+#[cfg(feature = "voice")]
+pub mod voice;

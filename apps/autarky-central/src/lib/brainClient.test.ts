@@ -1,0 +1,501 @@
+import { describe, expect, test } from "bun:test";
+import type {
+  DeviceCardView,
+  DeviceClass,
+  NearbyCandidateView,
+  SessionSummaryView,
+  ThemePreset,
+  TurnSummary,
+  UiEvent,
+} from "../generated";
+import {
+  applyUiEvent,
+  buildPreviewInvite,
+  connectBrainClient,
+  isSnapshot,
+  isUiEvent,
+  MAX_RECENT_TURNS,
+  type ConnectionMode,
+  type FleetClientState,
+} from "./brainClient";
+import { THEME_ORDER } from "./catalog";
+import { PREVIEW_SNAPSHOT } from "./previewData";
+
+function makeState(): FleetClientState {
+  return {
+    mode: "live",
+    snapshot: structuredClone(PREVIEW_SNAPSHOT),
+    listening: false,
+    speaking: false,
+    pairInvite: null,
+  };
+}
+
+const SAMPLE_CARD: DeviceCardView = {
+  id: "edge-pi-02",
+  name: "Edge Pi Two",
+  class: "raspberry_pi",
+  tier: "tier_b_edge_sbc",
+  online: true,
+  meshIp: "100.96.0.19",
+  localHost: "edge-pi-02.local",
+  activeTransport: "Cloudflare One",
+  routePolicy: { mode: "cloudflare_one_only" },
+  latencyMs: 5,
+  activeOrcaSessions: 0,
+  evaristoActive: true,
+};
+
+const SAMPLE_CANDIDATE: NearbyCandidateView = {
+  candidateId: "mdns-node-11",
+  source: "lan_mdns",
+  suggestedName: "lab-laptop",
+  class: "linux_omarchy",
+  endpointHint: "lab-laptop.local:7421",
+  bridgeSpoke: null,
+};
+
+const SAMPLE_SESSION: SessionSummaryView = {
+  sessionId: "sess-101",
+  provider: "orca",
+  spokeId: "brain-mac",
+  title: "Verify live event reducer",
+  status: "running",
+  worktree: "feat/v2-ui-polish-visual",
+};
+
+const SAMPLE_TURN: TurnSummary = {
+  turnId: 900,
+  transcript: "Switch viewer theme to gruvbox.",
+  outcomeLabel: "theme_updated",
+  latencyMs: 42,
+};
+
+const INVITE_URI_RE =
+  /^evaristo:\/\/pair\?token=[^\s&]+&brain=100\.96\.0\.2:7421&exp=\d+&tier=(tier-a|tier-b|tier-c)&pk=[0-9a-f]{64}$/;
+
+describe("isSnapshot", () => {
+  test("accepts the preview snapshot fixture and every theme preset", () => {
+    expect(isSnapshot(PREVIEW_SNAPSHOT)).toBe(true);
+    for (const theme of THEME_ORDER) {
+      expect(isSnapshot({ ...PREVIEW_SNAPSHOT, theme })).toBe(true);
+    }
+  });
+
+  test("rejects unknown themes, arrays, and missing required fields", () => {
+    expect(isSnapshot(null)).toBe(false);
+    expect(isSnapshot([])).toBe(false);
+    expect(isSnapshot({ ...PREVIEW_SNAPSHOT, theme: "solarized" })).toBe(false);
+
+    const missingBadge: Record<string, unknown> = { ...PREVIEW_SNAPSHOT };
+    delete missingBadge.securityBadge;
+    expect(isSnapshot(missingBadge)).toBe(false);
+
+    const missingKillSwitch: Record<string, unknown> = { ...PREVIEW_SNAPSHOT };
+    delete missingKillSwitch.killSwitch;
+    expect(isSnapshot(missingKillSwitch)).toBe(false);
+
+    const badKillSwitch = {
+      ...PREVIEW_SNAPSHOT,
+      killSwitch: { halted: true, epoch: 2, source: "unknown_source" },
+    };
+    expect(isSnapshot(badKillSwitch)).toBe(false);
+
+    const badLibrary = {
+      ...PREVIEW_SNAPSHOT,
+      library: [{ id: "broken-card" }],
+    };
+    expect(isSnapshot(badLibrary)).toBe(false);
+
+    const badTurns = {
+      ...PREVIEW_SNAPSHOT,
+      recentTurns: [{ turnId: "not-a-number", transcript: "x", outcomeLabel: "y", latencyMs: 1 }],
+    };
+    expect(isSnapshot(badTurns)).toBe(false);
+  });
+});
+
+describe("isUiEvent", () => {
+  test("accepts all 10 valid UiEvent variants", () => {
+    const validEvents: UiEvent[] = [
+      { type: "library_updated", devices: [SAMPLE_CARD] },
+      { type: "nearby_updated", candidates: [SAMPLE_CANDIDATE] },
+      { type: "sessions_updated", sessions: [SAMPLE_SESSION] },
+      {
+        type: "kill_switch_changed",
+        state: { halted: true, epoch: 5, source: "ui_button" },
+      },
+      {
+        type: "secret_plane_updated",
+        secretPlane: {
+          backend: "op-cli",
+          vaultName: "Autarky",
+          sshAgentDetected: true,
+          rateLimitRemaining: 95,
+          bindings: [
+            {
+              refUri: "op://Autarky/runtime/token",
+              healthy: true,
+              rateLimitRemaining: 95,
+            },
+          ],
+        },
+      },
+      { type: "voice_state_changed", listening: true, speaking: false },
+      {
+        type: "pair_invite_issued",
+        uri: buildPreviewInvite("linux_omarchy", 1_700_000_000_000).uri,
+        shellCommand: 'autarky-one spoke join "evaristo://pair?..."',
+      },
+      { type: "theme_changed", theme: "everforest" },
+      { type: "turn_recorded", turn: SAMPLE_TURN },
+      { type: "error", message: "pairing token expired" },
+    ];
+
+    for (const event of validEvents) {
+      expect(isUiEvent(event)).toBe(true);
+    }
+  });
+
+  test("rejects unknown types and malformed variant payloads", () => {
+    expect(isUiEvent(null)).toBe(false);
+    expect(isUiEvent([])).toBe(false);
+    expect(isUiEvent({ type: "device_status_changed" })).toBe(false);
+    expect(isUiEvent({ type: "library_updated", devices: [{ id: "x" }] })).toBe(false);
+    expect(
+      isUiEvent({
+        type: "nearby_updated",
+        candidates: [{ ...SAMPLE_CANDIDATE, source: "carrier_pigeon" }],
+      }),
+    ).toBe(false);
+    expect(
+      isUiEvent({
+        type: "sessions_updated",
+        sessions: [{ ...SAMPLE_SESSION, status: "paused" }],
+      }),
+    ).toBe(false);
+    expect(isUiEvent({ type: "kill_switch_changed" })).toBe(false);
+    expect(
+      isUiEvent({
+        type: "kill_switch_changed",
+        state: { halted: true, epoch: 2, source: "invalid" },
+      }),
+    ).toBe(false);
+    expect(
+      isUiEvent({
+        type: "secret_plane_updated",
+        secretPlane: { backend: "op-cli" },
+      }),
+    ).toBe(false);
+    expect(
+      isUiEvent({ type: "voice_state_changed", listening: "yes", speaking: false }),
+    ).toBe(false);
+    expect(
+      isUiEvent({ type: "pair_invite_issued", uri: "evaristo://pair?x=1" }),
+    ).toBe(false);
+    expect(isUiEvent({ type: "theme_changed", theme: "nord" })).toBe(false);
+    expect(isUiEvent({ type: "turn_recorded" })).toBe(false);
+    expect(
+      isUiEvent({
+        type: "turn_recorded",
+        turn: { ...SAMPLE_TURN, latencyMs: Number.NaN },
+      }),
+    ).toBe(false);
+    expect(isUiEvent({ type: "error", message: 42 })).toBe(false);
+  });
+});
+
+describe("applyUiEvent", () => {
+  test("updates state across all 10 UiEvent variants", () => {
+    let state = makeState();
+
+    state = applyUiEvent(state, { type: "library_updated", devices: [SAMPLE_CARD] }, "raspberry_pi");
+    expect(state.snapshot.library).toEqual([SAMPLE_CARD]);
+
+    state = applyUiEvent(
+      state,
+      { type: "nearby_updated", candidates: [SAMPLE_CANDIDATE] },
+      "linux_omarchy",
+    );
+    expect(state.snapshot.nearby).toEqual([SAMPLE_CANDIDATE]);
+
+    state = applyUiEvent(
+      state,
+      { type: "sessions_updated", sessions: [SAMPLE_SESSION] },
+      "linux_omarchy",
+    );
+    expect(state.snapshot.sessions).toEqual([SAMPLE_SESSION]);
+
+    state = applyUiEvent(
+      state,
+      {
+        type: "kill_switch_changed",
+        state: { halted: true, epoch: 9, source: "voice_command" },
+      },
+      "linux_omarchy",
+    );
+    expect(state.snapshot.killSwitch).toEqual({
+      halted: true,
+      epoch: 9,
+      source: "voice_command",
+    });
+
+    const updatedSecretPlane = {
+      backend: "op-cli",
+      vaultName: "Autarky",
+      sshAgentDetected: true,
+      rateLimitRemaining: 77,
+      bindings: [
+        {
+          refUri: "op://Autarky/runtime/token",
+          healthy: true,
+          rateLimitRemaining: 77,
+        },
+      ],
+    };
+    state = applyUiEvent(
+      state,
+      { type: "secret_plane_updated", secretPlane: updatedSecretPlane },
+      "linux_omarchy",
+    );
+    expect(state.snapshot.secretPlane).toEqual(updatedSecretPlane);
+
+    state = applyUiEvent(
+      state,
+      { type: "voice_state_changed", listening: true, speaking: true },
+      "linux_omarchy",
+    );
+    expect(state.listening).toBe(true);
+    expect(state.speaking).toBe(true);
+
+    const invite = buildPreviewInvite("windows_pc", 1_700_000_000_000);
+    state = applyUiEvent(
+      state,
+      {
+        type: "pair_invite_issued",
+        uri: invite.uri,
+        shellCommand: invite.shellCommand,
+      },
+      "windows_pc",
+    );
+    expect(state.pairInvite).toEqual(invite);
+
+    const nextTheme: ThemePreset = "gruvbox";
+    state = applyUiEvent(state, { type: "theme_changed", theme: nextTheme }, "windows_pc");
+    expect(state.snapshot.theme).toBe("gruvbox");
+
+    state = applyUiEvent(state, { type: "turn_recorded", turn: SAMPLE_TURN }, "windows_pc");
+    expect(state.snapshot.recentTurns[0]).toEqual(SAMPLE_TURN);
+
+    const beforeError = state;
+    state = applyUiEvent(state, { type: "error", message: "boom" }, "windows_pc");
+    expect(state).toBe(beforeError);
+  });
+
+  test("caps recentTurns to MAX_RECENT_TURNS and deduplicates by turnId", () => {
+    let state = makeState();
+    state = {
+      ...state,
+      snapshot: { ...state.snapshot, recentTurns: [] },
+    };
+
+    for (let i = 1; i <= MAX_RECENT_TURNS + 5; i += 1) {
+      state = applyUiEvent(
+        state,
+        {
+          type: "turn_recorded",
+          turn: {
+            turnId: i,
+            transcript: `turn ${i}`,
+            outcomeLabel: "ok",
+            latencyMs: 10 + i,
+          },
+        },
+        "linux_omarchy",
+      );
+    }
+
+    expect(state.snapshot.recentTurns).toHaveLength(MAX_RECENT_TURNS);
+    expect(state.snapshot.recentTurns[0]?.turnId).toBe(MAX_RECENT_TURNS + 5);
+    expect(state.snapshot.recentTurns[MAX_RECENT_TURNS - 1]?.turnId).toBe(6);
+
+    const updatedTurn: TurnSummary = {
+      turnId: 20,
+      transcript: "turn 20 updated",
+      outcomeLabel: "deduped",
+      latencyMs: 99,
+    };
+    state = applyUiEvent(state, { type: "turn_recorded", turn: updatedTurn }, "linux_omarchy");
+    expect(state.snapshot.recentTurns).toHaveLength(MAX_RECENT_TURNS);
+    expect(state.snapshot.recentTurns[0]).toEqual(updatedTurn);
+    expect(
+      state.snapshot.recentTurns.filter((turn) => turn.turnId === 20),
+    ).toHaveLength(1);
+  });
+});
+
+describe("buildPreviewInvite", () => {
+  test("matches PairInviteUri format and Rust CLI commands across device classes", () => {
+    const fixedNow = 1_700_000_000_000;
+    const cases: readonly (readonly [DeviceClass, string])[] = [
+      ["mac_studio_or_book", "tier-a"],
+      ["linux_omarchy", "tier-a"],
+      ["windows_pc", "tier-a"],
+      ["server", "tier-a"],
+      ["raspberry_pi", "tier-b"],
+      ["microcontroller", "tier-c"],
+    ];
+
+    for (const [deviceClass, expectedTier] of cases) {
+      const invite = buildPreviewInvite(deviceClass, fixedNow);
+      expect(invite.deviceClass).toBe(deviceClass);
+      expect(invite.uri).toMatch(INVITE_URI_RE);
+      expect(invite.uri).toContain(`&tier=${expectedTier}&pk=`);
+      expect(invite.uri).toContain(`&exp=${fixedNow + 10 * 60 * 1000}&`);
+
+      const expectedSpokeIds: Partial<Record<DeviceClass, string>> = {
+        mac_studio_or_book: "mac-node",
+        linux_omarchy: "linux-node",
+        windows_pc: "win-node",
+        server: "server-node",
+        raspberry_pi: "pi-node",
+      };
+
+      if (deviceClass === "microcontroller") {
+        expect(invite.shellCommand).toBe(
+          "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby",
+        );
+      } else {
+        expect(invite.shellCommand).toBe(
+          `autarky-one spoke join "${invite.uri}" --spoke-id ${expectedSpokeIds[deviceClass]}`,
+        );
+      }
+    }
+  });
+});
+
+describe("connectBrainClient reconnect behavior", () => {
+  test("schedules reconnect instead of switching to preview after a live session fails refresh", async () => {
+    const originalWindow = globalThis.window;
+    const originalFetch = globalThis.fetch;
+    const originalWebSocket = globalThis.WebSocket;
+
+    const scheduledDelays: number[] = [];
+    const modes: ConnectionMode[] = [];
+    let fetchCount = 0;
+
+    const fakeSockets: Array<{
+      onopen: (() => void) | null;
+      onclose: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+    }> = [];
+
+    class FakeWebSocket {
+      static readonly OPEN = 1;
+      readyState = FakeWebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        fakeSockets.push(this);
+      }
+      send(_data: string): void {}
+      close(): void {
+        this.readyState = 3;
+      }
+    }
+
+    const reconnectCallbacks: Array<() => void> = [];
+    const fakeWindow = {
+      location: { search: "", protocol: "http:", host: "127.0.0.1:7421" },
+      setTimeout: (fn: () => void, ms: number) => {
+        if (ms < 1500) {
+          scheduledDelays.push(ms);
+          reconnectCallbacks.push(fn);
+        }
+        return scheduledDelays.length;
+      },
+      clearTimeout: (_id: number) => {},
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+      },
+    };
+
+    Object.defineProperty(globalThis, "window", {
+      value: fakeWindow,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: FakeWebSocket,
+      configurable: true,
+      writable: true,
+    });
+
+    Object.defineProperty(globalThis, "fetch", {
+      value: async () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return new Response(JSON.stringify(PREVIEW_SNAPSHOT), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error("brain restarting");
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const handle = connectBrainClient({
+        onLiveSnapshot: () => {},
+        onEvent: () => {},
+        onMode: (mode) => modes.push(mode),
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(modes).toEqual(["live"]);
+      expect(fakeSockets).toHaveLength(1);
+
+      fakeSockets[0]?.onclose?.();
+      expect(reconnectCallbacks).toHaveLength(1);
+      expect(scheduledDelays[0]).toBe(500);
+
+      reconnectCallbacks.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(fetchCount).toBe(2);
+      expect(modes).toEqual(["live"]);
+      expect(reconnectCallbacks).toHaveLength(1);
+      expect(scheduledDelays[1]).toBe(1000);
+
+      handle.close();
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "fetch", {
+        value: originalFetch,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: originalWebSocket,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});

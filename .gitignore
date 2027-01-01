@@ -1,0 +1,4 @@
+/target/
+/apps/autarky-central/node_modules/
+/apps/autarky-central/dist/
+.DS_Store

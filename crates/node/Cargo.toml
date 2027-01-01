@@ -1,0 +1,54 @@
+[package]
+name = "autarky-one"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["brain-full"]
+brain-full = ["autarky-runtime/brain-full", "spoke", "webui"]
+spoke = ["autarky-runtime/spoke", "edge"]
+edge = ["autarky-runtime/edge", "dep:serde", "dep:serde_json", "dep:tokio"]
+test-support = ["edge", "autarky-runtime/test-support"]
+webui = [
+    "dep:axum",
+    "dep:futures-util",
+    "dep:mime_guess",
+    "dep:rand_core",
+    "dep:rust-embed",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:subtle",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+]
+
+[dependencies]
+anyhow.workspace = true
+autarky-core.workspace = true
+autarky-runtime = { path = "../runtime", default-features = false }
+clap.workspace = true
+
+axum = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+mime_guess = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+rust-embed = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["signal"] }
+tokio-tungstenite = { workspace = true, optional = true }
+
+[dev-dependencies]
+autarky-one = { path = ".", default-features = false, features = ["test-support"] }
+autarky-runtime = { path = "../runtime", default-features = false, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = [] }
+
+[[test]]
+name = "brain_e2e"
+required-features = ["webui"]

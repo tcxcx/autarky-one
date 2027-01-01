@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "meshProvider": "cloudflare-one",
+  "syncIntervalSec": 120,
+  "hub": {
+    "hostSpokeId": "node2-mac",
+    "host": "100.96.0.3",
+    "user": "operator",
+    "bareRoot": "/var/lib/autarky/bare",
+    "transport": {
+      "kind": "openssh-git-shell",
+      "port": 22,
+      "gitShellPath": "/usr/bin/git-shell"
+    }
+  },
+  "compute": {
+    "spokeId": "node3-omarchy",
+    "host": "100.96.0.4",
+    "user": "admin",
+    "transport": "openssh",
+    "port": 22
+  },
+  "spokes": {
+    "autarky-hub": {
+      "id": "autarky-hub",
+      "os": "linux",
+      "dualBootPair": null
+    },
+    "node1-mac": {
+      "id": "node1-mac",
+      "os": "darwin",
+      "dualBootPair": null
+    },
+    "node2-mac": {
+      "id": "node2-mac",
+      "os": "darwin",
+      "dualBootPair": null
+    },
+    "node3-win": {
+      "id": "node3-win",
+      "os": "win32",
+      "dualBootPair": "node3-omarchy"
+    },
+    "node3-omarchy": {
+      "id": "node3-omarchy",
+      "os": "linux",
+      "dualBootPair": "node3-win"
+    }
+  },
+  "repos": {
+    "app-core": {
+      "id": "app-core",
+      "bareName": "app-core.git",
+      "sharedBranches": ["development"]
+    },
+    "fleet-ops": {
+      "id": "fleet-ops",
+      "bareName": "fleet-ops.git",
+      "sharedBranches": ["main"]
+    },
+    "sensor-fw": {
+      "id": "sensor-fw",
+      "bareName": "sensor-fw.git",
+      "sharedBranches": ["main"]
+    },
+    "autarky-central": {
+      "id": "autarky-central",
+      "bareName": "autarky-central.git",
+      "sharedBranches": ["main"]
+    }
+  },
+  "deskflow": {
+    "serverSpokeId": "node3-win",
+    "serverHost": "workstation-win.local",
+    "port": 24800,
+    "mode": "full-kvm-edges",
+    "screens": [
+      { "name": "node1-mac", "spokes": ["node1-mac"], "hotkey": "Control+Alt+1" },
+      { "name": "node2-mac", "spokes": ["node2-mac"], "hotkey": "Control+Alt+2" },
+      { "name": "node3", "spokes": ["node3-win", "node3-omarchy"], "hotkey": "Control+Alt+3" }
+    ]
+  }
+}

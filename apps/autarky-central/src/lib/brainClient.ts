@@ -1,0 +1,780 @@
+import type {
+  CapabilityAction,
+  DeviceCardView,
+  DeviceClass,
+  DeviceDetailView,
+  DeviceTier,
+  DiscoverySource,
+  HaltSource,
+  KillSwitchState,
+  NearbyCandidateView,
+  RoutePolicy,
+  RoutePreference,
+  SecretBindingHealthView,
+  SecretPlaneStatus,
+  SessionStatus,
+  SessionSummaryView,
+  ThemePreset,
+  TurnSummary,
+  UiCommand,
+  UiEvent,
+  UiSnapshot,
+} from "../generated";
+import { CLASS_META, THEME_ORDER, TIER_URI_SLUG } from "./catalog";
+import { buildFallbackDetail, PREVIEW_SNAPSHOT } from "./previewData";
+
+export type ConnectionMode = "connecting" | "live" | "preview";
+
+export const MAX_RECENT_TURNS = 25;
+const PREVIEW_BRAIN_MESH_ADDR = "100.96.0.2:7421";
+const PREVIEW_BRAIN_PUBKEY_HEX = "0123456789abcdef".repeat(4);
+const PREVIEW_INVITE_TTL_MS = 10 * 60 * 1000;
+
+export interface PairInviteState {
+  uri: string;
+  shellCommand: string;
+  deviceClass: DeviceClass;
+}
+
+export interface FleetClientState {
+  mode: ConnectionMode;
+  snapshot: UiSnapshot;
+  listening: boolean;
+  speaking: boolean;
+  pairInvite: PairInviteState | null;
+}
+
+export const THEME_STORAGE_KEY = "autarky-central.theme";
+
+export function loadStoredTheme(): ThemePreset | null {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return THEME_ORDER.find((preset) => preset === raw) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredTheme(theme: ThemePreset): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    return;
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isNullableNumber(value: unknown): value is number | null {
+  return value === null || isFiniteNumber(value);
+}
+
+function makeEnumSet<T extends string>(map: Record<T, true>): ReadonlySet<string> {
+  return new Set<string>(Object.keys(map));
+}
+
+const THEME_SET: ReadonlySet<string> = new Set<string>(THEME_ORDER);
+
+const DEVICE_CLASS_SET = makeEnumSet<DeviceClass>({
+  mac_studio_or_book: true,
+  linux_omarchy: true,
+  windows_pc: true,
+  raspberry_pi: true,
+  microcontroller: true,
+  server: true,
+});
+
+const DEVICE_TIER_SET = makeEnumSet<DeviceTier>({
+  tier_a_compute: true,
+  tier_b_edge_sbc: true,
+  tier_c_microcontroller: true,
+});
+
+const DISCOVERY_SOURCE_SET = makeEnumSet<DiscoverySource>({
+  cloudflare_one_team: true,
+  lan_mdns: true,
+  usb_serial: true,
+  ble_beacon: true,
+});
+
+const SESSION_STATUS_SET = makeEnumSet<SessionStatus>({
+  running: true,
+  idle: true,
+  needs_attention: true,
+  blocked: true,
+});
+
+const HALT_SOURCE_SET = makeEnumSet<HaltSource>({
+  local_hotkey: true,
+  ui_button: true,
+  voice_command: true,
+  brain_broadcast: true,
+  panic_guard: true,
+});
+
+const CAPABILITY_ACTION_SET = makeEnumSet<CapabilityAction>({
+  screen_share: true,
+  ssh_terminal: true,
+  orca_sessions: true,
+  deskflow_input: true,
+  autarky_git_sync: true,
+  gpio_sensors: true,
+  services_logs: true,
+  ota_deploy: true,
+  serial_monitor: true,
+  pin_controls: true,
+  flash_firmware: true,
+  telemetry_stream: true,
+});
+
+const ROUTE_PREFERENCE_SET = makeEnumSet<RoutePreference>({
+  local_first: true,
+  cloudflare_one_first: true,
+});
+
+function isThemePreset(value: unknown): value is ThemePreset {
+  return typeof value === "string" && THEME_SET.has(value);
+}
+
+function isRoutePolicy(value: unknown): value is RoutePolicy {
+  if (!isObject(value) || typeof value.mode !== "string") {
+    return false;
+  }
+  switch (value.mode) {
+    case "automatic":
+      return typeof value.prefer === "string" && ROUTE_PREFERENCE_SET.has(value.prefer);
+    case "cloudflare_one_only":
+    case "local_only":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isDeviceCardView(value: unknown): value is DeviceCardView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.class === "string" &&
+    DEVICE_CLASS_SET.has(value.class) &&
+    typeof value.tier === "string" &&
+    DEVICE_TIER_SET.has(value.tier) &&
+    typeof value.online === "boolean" &&
+    isNullableString(value.meshIp) &&
+    isNullableString(value.localHost) &&
+    typeof value.activeTransport === "string" &&
+    isRoutePolicy(value.routePolicy) &&
+    isNullableNumber(value.latencyMs) &&
+    isFiniteNumber(value.activeOrcaSessions) &&
+    typeof value.evaristoActive === "boolean"
+  );
+}
+
+function isNearbyCandidateView(value: unknown): value is NearbyCandidateView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.candidateId === "string" &&
+    typeof value.source === "string" &&
+    DISCOVERY_SOURCE_SET.has(value.source) &&
+    typeof value.suggestedName === "string" &&
+    typeof value.class === "string" &&
+    DEVICE_CLASS_SET.has(value.class) &&
+    typeof value.endpointHint === "string" &&
+    isNullableString(value.bridgeSpoke)
+  );
+}
+
+function isSessionSummaryView(value: unknown): value is SessionSummaryView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.sessionId === "string" &&
+    typeof value.provider === "string" &&
+    typeof value.spokeId === "string" &&
+    typeof value.title === "string" &&
+    typeof value.status === "string" &&
+    SESSION_STATUS_SET.has(value.status) &&
+    isNullableString(value.worktree)
+  );
+}
+
+function isTurnSummary(value: unknown): value is TurnSummary {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    isFiniteNumber(value.turnId) &&
+    typeof value.transcript === "string" &&
+    typeof value.outcomeLabel === "string" &&
+    isFiniteNumber(value.latencyMs)
+  );
+}
+
+function isKillSwitchState(value: unknown): value is KillSwitchState {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.halted === "boolean" &&
+    isFiniteNumber(value.epoch) &&
+    (value.source === null ||
+      (typeof value.source === "string" && HALT_SOURCE_SET.has(value.source)))
+  );
+}
+
+function isSecretBindingHealthView(value: unknown): value is SecretBindingHealthView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.refUri === "string" &&
+    typeof value.healthy === "boolean" &&
+    isNullableNumber(value.rateLimitRemaining)
+  );
+}
+
+function isSecretPlaneStatus(value: unknown): value is SecretPlaneStatus {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.backend === "string" &&
+    typeof value.vaultName === "string" &&
+    typeof value.sshAgentDetected === "boolean" &&
+    isNullableNumber(value.rateLimitRemaining) &&
+    Array.isArray(value.bindings) &&
+    value.bindings.every(isSecretBindingHealthView)
+  );
+}
+
+export function isSnapshot(value: unknown): value is UiSnapshot {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    isFiniteNumber(value.version) &&
+    isThemePreset(value.theme) &&
+    isKillSwitchState(value.killSwitch) &&
+    isSecretPlaneStatus(value.secretPlane) &&
+    Array.isArray(value.library) &&
+    value.library.every(isDeviceCardView) &&
+    Array.isArray(value.nearby) &&
+    value.nearby.every(isNearbyCandidateView) &&
+    Array.isArray(value.sessions) &&
+    value.sessions.every(isSessionSummaryView) &&
+    Array.isArray(value.recentTurns) &&
+    value.recentTurns.every(isTurnSummary) &&
+    typeof value.securityBadge === "string"
+  );
+}
+
+export function isUiEvent(value: unknown): value is UiEvent {
+  if (!isObject(value) || typeof value.type !== "string") {
+    return false;
+  }
+  switch (value.type) {
+    case "library_updated":
+      return Array.isArray(value.devices) && value.devices.every(isDeviceCardView);
+    case "nearby_updated":
+      return Array.isArray(value.candidates) && value.candidates.every(isNearbyCandidateView);
+    case "sessions_updated":
+      return Array.isArray(value.sessions) && value.sessions.every(isSessionSummaryView);
+    case "kill_switch_changed":
+      return isKillSwitchState(value.state);
+    case "secret_plane_updated":
+      return isSecretPlaneStatus(value.secretPlane);
+    case "voice_state_changed":
+      return typeof value.listening === "boolean" && typeof value.speaking === "boolean";
+    case "pair_invite_issued":
+      return typeof value.uri === "string" && typeof value.shellCommand === "string";
+    case "theme_changed":
+      return isThemePreset(value.theme);
+    case "turn_recorded":
+      return isTurnSummary(value.turn);
+    case "error":
+      return typeof value.message === "string";
+    default:
+      return false;
+  }
+}
+
+function isDeviceDetail(value: unknown): value is DeviceDetailView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    isDeviceCardView(value.card) &&
+    typeof value.osSummary === "string" &&
+    isNullableString(value.chipSummary) &&
+    isNullableNumber(value.loadPct) &&
+    isNullableNumber(value.batteryPct) &&
+    Array.isArray(value.capabilities) &&
+    value.capabilities.every(
+      (item) => typeof item === "string" && CAPABILITY_ACTION_SET.has(item),
+    ) &&
+    Array.isArray(value.secretHealth) &&
+    value.secretHealth.every(isSecretBindingHealthView) &&
+    isNullableString(value.dualBootPair) &&
+    typeof value.securityFooter === "string"
+  );
+}
+
+function prependTurn(
+  turns: readonly TurnSummary[],
+  next: TurnSummary,
+): TurnSummary[] {
+  return [next, ...turns.filter((item) => item.turnId !== next.turnId)].slice(
+    0,
+    MAX_RECENT_TURNS,
+  );
+}
+
+export function applyUiEvent(
+  state: FleetClientState,
+  event: UiEvent,
+  pendingClass: DeviceClass,
+): FleetClientState {
+  switch (event.type) {
+    case "library_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, library: event.devices },
+      };
+    case "nearby_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, nearby: event.candidates },
+      };
+    case "sessions_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, sessions: event.sessions },
+      };
+    case "kill_switch_changed":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, killSwitch: event.state },
+      };
+    case "secret_plane_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, secretPlane: event.secretPlane },
+      };
+    case "voice_state_changed":
+      return {
+        ...state,
+        listening: event.listening,
+        speaking: event.speaking,
+      };
+    case "pair_invite_issued":
+      return {
+        ...state,
+        pairInvite: {
+          uri: event.uri,
+          shellCommand: event.shellCommand,
+          deviceClass: pendingClass,
+        },
+      };
+    case "theme_changed":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, theme: event.theme },
+      };
+    case "turn_recorded":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          recentTurns: prependTurn(state.snapshot.recentTurns, event.turn),
+        },
+      };
+    case "error":
+      return state;
+  }
+}
+
+function transportForPolicy(card: DeviceCardView, policy: RoutePolicy): string {
+  if (!card.online) {
+    return "Offline";
+  }
+  if (card.tier === "tier_c_microcontroller") {
+    return "Bridge Serial";
+  }
+  if (policy.mode === "cloudflare_one_only") {
+    return "Cloudflare One";
+  }
+  if (policy.mode === "local_only") {
+    return "Local mDNS";
+  }
+  return policy.prefer === "local_first" ? "Local mDNS" : "Cloudflare One";
+}
+
+const SUGGESTED_SPOKE_ID: Record<Exclude<DeviceClass, "microcontroller">, string> = {
+  mac_studio_or_book: "mac-node",
+  linux_omarchy: "linux-node",
+  windows_pc: "win-node",
+  server: "server-node",
+  raspberry_pi: "pi-node",
+};
+
+export function buildPreviewInvite(
+  deviceClass: DeviceClass,
+  nowMs: number = Date.now(),
+): PairInviteState {
+  const token = `tok_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const exp = nowMs + PREVIEW_INVITE_TTL_MS;
+  const tier = TIER_URI_SLUG[CLASS_META[deviceClass].tier];
+  const uri = `evaristo://pair?token=${token}&brain=${PREVIEW_BRAIN_MESH_ADDR}&exp=${exp}&tier=${tier}&pk=${PREVIEW_BRAIN_PUBKEY_HEX}`;
+  if (deviceClass === "microcontroller") {
+    return {
+      uri,
+      deviceClass,
+      shellCommand:
+        "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby",
+    };
+  }
+  return {
+    uri,
+    deviceClass,
+    shellCommand: `autarky-one spoke join "${uri}" --spoke-id ${SUGGESTED_SPOKE_ID[deviceClass]}`,
+  };
+}
+
+export function applyLocalCommand(
+  state: FleetClientState,
+  command: UiCommand,
+): FleetClientState {
+  switch (command.type) {
+    case "set_theme":
+      saveStoredTheme(command.theme);
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, theme: command.theme },
+      };
+    case "set_route":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) =>
+            card.id === command.spokeId
+              ? {
+                  ...card,
+                  routePolicy: command.route,
+                  activeTransport: transportForPolicy(card, command.route),
+                }
+              : card,
+          ),
+        },
+      };
+    case "toggle_mic":
+      return {
+        ...state,
+        listening: !state.listening,
+      };
+    case "trigger_kill_switch":
+      return {
+        ...state,
+        listening: false,
+        speaking: false,
+        snapshot: {
+          ...state.snapshot,
+          killSwitch: {
+            halted: true,
+            epoch: state.snapshot.killSwitch.epoch + 1,
+            source: "ui_button",
+          },
+        },
+      };
+    case "reset_kill_switch":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          killSwitch: {
+            halted: false,
+            epoch: state.snapshot.killSwitch.epoch + 1,
+            source: null,
+          },
+        },
+      };
+    case "start_pair":
+      return {
+        ...state,
+        pairInvite: buildPreviewInvite(command.class),
+      };
+    case "pair_nearby": {
+      const candidate = state.snapshot.nearby.find(
+        (item) => item.candidateId === command.candidateId,
+      );
+      if (!candidate) {
+        return state;
+      }
+      const meta = CLASS_META[candidate.class];
+      const nextCard: DeviceCardView = {
+        id: candidate.candidateId,
+        name: command.name.trim() || candidate.suggestedName,
+        class: candidate.class,
+        tier: meta.tier,
+        online: true,
+        meshIp: candidate.endpointHint.startsWith("100.96.")
+          ? candidate.endpointHint
+          : null,
+        localHost: candidate.bridgeSpoke
+          ? `${candidate.bridgeSpoke} ${candidate.endpointHint}`
+          : candidate.endpointHint,
+        activeTransport: candidate.bridgeSpoke
+          ? "Bridge Serial"
+          : candidate.source === "cloudflare_one_team"
+            ? "Cloudflare One"
+            : "Local mDNS",
+        routePolicy:
+          meta.tier === "tier_c_microcontroller"
+            ? { mode: "local_only" }
+            : { mode: "automatic", prefer: "local_first" },
+        latencyMs: candidate.bridgeSpoke ? 9 : 4,
+        activeOrcaSessions: 0,
+        evaristoActive: false,
+      };
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          nearby: state.snapshot.nearby.filter(
+            (item) => item.candidateId !== command.candidateId,
+          ),
+          library: [...state.snapshot.library, nextCard],
+        },
+      };
+    }
+    case "broadcast_command": {
+      const nextTurnId =
+        state.snapshot.recentTurns.reduce(
+          (max, turn) => (turn.turnId > max ? turn.turnId : max),
+          0,
+        ) + 1;
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          recentTurns: prependTurn(state.snapshot.recentTurns, {
+            turnId: nextTurnId,
+            transcript: command.text,
+            outcomeLabel: "broadcast_preview",
+            latencyMs: 142,
+          }),
+        },
+      };
+    }
+  }
+}
+
+export function createInitialClientState(): FleetClientState {
+  const stored = loadStoredTheme();
+  return {
+    mode: "connecting",
+    snapshot: {
+      ...PREVIEW_SNAPSHOT,
+      theme: stored ?? PREVIEW_SNAPSHOT.theme,
+    },
+    listening: false,
+    speaking: false,
+    pairInvite: null,
+  };
+}
+
+export async function fetchDeviceDetail(
+  mode: ConnectionMode,
+  card: DeviceCardView,
+  secretPlane: SecretPlaneStatus,
+): Promise<DeviceDetailView> {
+  if (mode !== "live") {
+    return buildFallbackDetail(card, secretPlane);
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 1600);
+    const response = await fetch(`/api/devices/${encodeURIComponent(card.id)}`, {
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+    window.clearTimeout(timeout);
+    if (!response.ok) {
+      return buildFallbackDetail(card, secretPlane);
+    }
+    const payload: unknown = await response.json();
+    return isDeviceDetail(payload) ? payload : buildFallbackDetail(card, secretPlane);
+  } catch {
+    return buildFallbackDetail(card, secretPlane);
+  }
+}
+
+export interface BrainConnectionHandle {
+  send: (command: UiCommand) => void;
+  close: () => void;
+}
+
+export function connectBrainClient(callbacks: {
+  onLiveSnapshot: (snapshot: UiSnapshot) => void;
+  onEvent: (event: UiEvent) => void;
+  onMode: (mode: ConnectionMode) => void;
+}): BrainConnectionHandle {
+  let closed = false;
+  let hasBeenLive = false;
+  let socket: WebSocket | null = null;
+  let activeFetchController: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+  let backoffMs = 500;
+
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer !== null) {
+      return;
+    }
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      void openSocket();
+    }, backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 5000);
+  };
+
+  const handleFetchFailure = () => {
+    if (closed) {
+      return;
+    }
+    if (hasBeenLive) {
+      scheduleReconnect();
+      return;
+    }
+    callbacks.onMode("preview");
+  };
+
+  const openSocket = async () => {
+    if (closed) {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token");
+    const snapshotUrl = token
+      ? `/api/snapshot?token=${encodeURIComponent(token)}`
+      : "/api/snapshot";
+
+    const controller = new AbortController();
+    activeFetchController = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 1500);
+    try {
+      const response = await fetch(snapshotUrl, {
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeout);
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+      }
+      if (closed) {
+        return;
+      }
+
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok || !contentType.includes("application/json")) {
+        handleFetchFailure();
+        return;
+      }
+
+      const payload: unknown = await response.json();
+      if (closed) {
+        return;
+      }
+      if (!isSnapshot(payload)) {
+        handleFetchFailure();
+        return;
+      }
+
+      hasBeenLive = true;
+      callbacks.onLiveSnapshot(payload);
+      callbacks.onMode("live");
+
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = token
+        ? `${wsProto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`
+        : `${wsProto}//${window.location.host}/ws`;
+
+      const nextSocket = new WebSocket(wsUrl);
+      socket = nextSocket;
+      nextSocket.onopen = () => {
+        if (closed) {
+          nextSocket.close();
+          return;
+        }
+        backoffMs = 500;
+        callbacks.onMode("live");
+      };
+      nextSocket.onmessage = (message) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const parsed: unknown = JSON.parse(String(message.data));
+          if (isUiEvent(parsed)) {
+            callbacks.onEvent(parsed);
+          }
+        } catch {
+          return;
+        }
+      };
+      nextSocket.onclose = () => {
+        if (socket === nextSocket) {
+          socket = null;
+        }
+        if (!closed) {
+          scheduleReconnect();
+        }
+      };
+      nextSocket.onerror = () => {
+        nextSocket.close();
+      };
+    } catch {
+      window.clearTimeout(timeout);
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+      }
+      handleFetchFailure();
+    }
+  };
+
+  void openSocket();
+
+  return {
+    send: (command: UiCommand) => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify(command));
+      }
+    },
+    close: () => {
+      closed = true;
+      activeFetchController?.abort();
+      activeFetchController = null;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      socket?.close();
+      socket = null;
+    },
+  };
+}

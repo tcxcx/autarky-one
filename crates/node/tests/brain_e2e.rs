@@ -1,0 +1,1625 @@
+use autarky_core::{
+    AutarkyManifest, DeviceClass, DeviceTier, KillSwitchLatch, MeshBindAddr, PairInviteUri,
+    RoutePolicy, RoutePreference, SecretRedactor, SpokeId, ThemePreset, UiCommand,
+};
+use autarky_one::actors::{BrainConfig, BrainRuntime};
+use autarky_one::web;
+use autarky_runtime::decisions::{DecisionEngine, DecisionEngineConfig};
+use autarky_runtime::mesh::{
+    MeshClient, MeshClientFrame, MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity,
+};
+use autarky_runtime::voice::{
+    AudioPlaybackSink, VoiceRuntime, VoiceWorkerConfig, DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+};
+use axum::routing::post;
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{header, HeaderValue, StatusCode as WsStatus};
+use tokio_tungstenite::tungstenite::Message;
+
+type WsReader = futures_util::stream::SplitStream<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+>;
+type WsWriter = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Message,
+>;
+
+fn load_fixture_manifest() -> AutarkyManifest {
+    let raw = include_str!("../../core/tests/fixtures/autarky.manifest.json");
+    AutarkyManifest::parse_json(raw).expect("valid fixture manifest")
+}
+
+fn temp_test_dir(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_nanos();
+    std::env::temp_dir().join(format!("autarky-e2e-{label}-{}-{stamp}", std::process::id()))
+}
+
+fn extract_cookie_pair(set_cookie: &str) -> String {
+    set_cookie
+        .split(';')
+        .next()
+        .expect("cookie name=value")
+        .to_string()
+}
+
+fn extract_asset_href(html: &str, ext: &str) -> String {
+    let needle = "/assets/index-";
+    let mut rest = html;
+    while let Some(idx) = rest.find(needle) {
+        let slice = &rest[idx..];
+        let end = slice.find(['"', '\'', ' ']).unwrap_or(slice.len());
+        let candidate = &slice[..end];
+        if candidate.ends_with(ext) {
+            return candidate.to_string();
+        }
+        rest = &slice[end..];
+    }
+    panic!("missing embedded asset ending with {ext} in html: {html}");
+}
+
+async fn login_and_connect_ws(server: &web::WebServerHandle) -> (String, WsWriter, WsReader) {
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest client");
+    let login = client
+        .get(format!("{base}/?token={}", server.launch_token))
+        .send()
+        .await
+        .expect("launch token login");
+    assert_eq!(login.status(), reqwest::StatusCode::FOUND);
+    let set_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header present")
+        .to_string();
+    let cookie = extract_cookie_pair(&set_cookie);
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.addr.port());
+    let mut req = ws_url.into_client_request().expect("ws req");
+    req.headers_mut()
+        .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    req.headers_mut()
+        .insert(header::ORIGIN, HeaderValue::from_str(&base).unwrap());
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("valid local ws connects");
+    let (write, read) = ws_stream.split();
+    (cookie, write, read)
+}
+
+async fn recv_event(read: &mut WsReader) -> serde_json::Value {
+    let msg = tokio::time::timeout(Duration::from_secs(2), read.next())
+        .await
+        .expect("ws event timeout")
+        .expect("ws stream open")
+        .expect("ws frame ok");
+    let text = match msg {
+        Message::Text(t) => t.to_string(),
+        other => panic!("expected text frame, got {other:?}"),
+    };
+    serde_json::from_str::<serde_json::Value>(&text).expect("parse UiEvent json")
+}
+
+#[tokio::test]
+async fn brain_http_csrf_cookie_embed_and_ws_e2e() {
+    let manifest = load_fixture_manifest();
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(manifest),
+        brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest client");
+
+    let unauth = client
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .expect("unauth snapshot request");
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let login = client
+        .get(format!("{base}/?token={}", server.launch_token))
+        .send()
+        .await
+        .expect("launch token login");
+    assert_eq!(login.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        login
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        login
+            .headers()
+            .get(reqwest::header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        login
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    let set_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header present")
+        .to_string();
+    assert!(set_cookie.starts_with("autarky_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/"));
+    let cookie = extract_cookie_pair(&set_cookie);
+
+    let index = client
+        .get(format!("{base}/"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("authenticated index");
+    assert_eq!(index.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        index
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        index
+            .headers()
+            .get(reqwest::header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let html = index.text().await.expect("index html text");
+    assert!(html.contains("autarky-central") || html.contains("/assets/index-"));
+
+    let js_path = extract_asset_href(&html, ".js");
+    let css_path = extract_asset_href(&html, ".css");
+
+    let js_resp = client
+        .get(format!("{base}{js_path}"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("js asset request");
+    assert_eq!(js_resp.status(), reqwest::StatusCode::OK);
+    let js_ct = js_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(js_ct.contains("application/javascript"), "got {js_ct}");
+
+    let css_resp = client
+        .get(format!("{base}{css_path}"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("css asset request");
+    assert_eq!(css_resp.status(), reqwest::StatusCode::OK);
+    let css_ct = css_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(css_ct.contains("text/css"), "got {css_ct}");
+
+    let snap_resp = client
+        .get(format!("{base}/api/snapshot"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("auth snapshot");
+    assert_eq!(snap_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        snap_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let snap_text = snap_resp.text().await.expect("snapshot json text");
+    assert!(!snap_text.contains("ops_secret_leak_42"));
+    let snap_json: serde_json::Value =
+        serde_json::from_str(&snap_text).expect("parse snapshot json");
+    assert_eq!(snap_json["secretPlane"]["vaultName"], "Autarky");
+    assert_eq!(snap_json["secretPlane"]["backend"], "op-cli");
+    for binding in snap_json["secretPlane"]["bindings"]
+        .as_array()
+        .expect("bindings array")
+    {
+        assert_eq!(binding["healthy"], false);
+    }
+    let ids: Vec<&str> = snap_json["library"]
+        .as_array()
+        .expect("library array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    for expected in ["node1-mac", "node2-mac", "node3-win", "node3-omarchy"] {
+        assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+    }
+
+    let dev_ok = client
+        .get(format!("{base}/api/devices/node1-mac"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("device detail ok");
+    assert_eq!(dev_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        dev_ok
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let dev_json: serde_json::Value = dev_ok.json().await.expect("parse device detail");
+    assert_eq!(dev_json["card"]["id"], "node1-mac");
+
+    let dev_404 = client
+        .get(format!("{base}/api/devices/unknown-node"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("device detail 404");
+    assert_eq!(dev_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws", server.addr.port());
+    let mut bad_req = ws_url.clone().into_client_request().expect("ws req");
+    bad_req
+        .headers_mut()
+        .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    bad_req.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://evil.example"),
+    );
+    let bad_err = tokio_tungstenite::connect_async(bad_req)
+        .await
+        .expect_err("foreign origin must be rejected");
+    match bad_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), WsStatus::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403 for foreign Origin, got {other:?}"),
+    }
+
+    let mut good_req = ws_url.into_client_request().expect("ws req");
+    good_req
+        .headers_mut()
+        .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    good_req
+        .headers_mut()
+        .insert(header::ORIGIN, HeaderValue::from_str(&base).unwrap());
+    let (ws_stream, _) = tokio_tungstenite::connect_async(good_req)
+        .await
+        .expect("valid local ws connects");
+    let (mut write, mut read) = ws_stream.split();
+
+    let send_cmd = |cmd: UiCommand| serde_json::to_string(&cmd).unwrap();
+
+    write
+        .send(Message::Text(
+            send_cmd(UiCommand::StartPair {
+                class: DeviceClass::RaspberryPi,
+            })
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let pair_evt = recv_event(&mut read).await;
+    assert_eq!(pair_evt["type"], "pair_invite_issued");
+    assert!(pair_evt["uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("evaristo://pair?"));
+
+    write
+        .send(Message::Text(
+            send_cmd(UiCommand::SetRoute {
+                spoke_id: SpokeId::parse("node2-mac").unwrap(),
+                route: RoutePolicy::Automatic {
+                    prefer: RoutePreference::LocalFirst,
+                },
+            })
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let lib_evt = recv_event(&mut read).await;
+    assert_eq!(lib_evt["type"], "library_updated");
+    let node2 = lib_evt["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "node2-mac")
+        .expect("node2-mac in library_updated");
+    assert_eq!(node2["routePolicy"]["mode"], "automatic");
+    assert_eq!(node2["routePolicy"]["prefer"], "local_first");
+
+    write
+        .send(Message::Text(
+            send_cmd(UiCommand::SetTheme {
+                theme: ThemePreset::Everforest,
+            })
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let theme_evt = recv_event(&mut read).await;
+    assert_eq!(theme_evt["type"], "theme_changed");
+    assert_eq!(theme_evt["theme"], "everforest");
+
+    let trip_started = Instant::now();
+    write
+        .send(Message::Text(send_cmd(UiCommand::TriggerKillSwitch).into()))
+        .await
+        .unwrap();
+    let halt_evt = recv_event(&mut read).await;
+    let halt_elapsed = trip_started.elapsed();
+    assert_eq!(halt_evt["type"], "kill_switch_changed");
+    assert_eq!(halt_evt["state"]["halted"], true);
+    assert!(
+        halt_elapsed < Duration::from_millis(10),
+        "kill switch round-trip must be <10ms, got {halt_elapsed:?}"
+    );
+    let voice_evt = recv_event(&mut read).await;
+    assert_eq!(voice_evt["type"], "voice_state_changed");
+    assert_eq!(voice_evt["listening"], false);
+
+    write
+        .send(Message::Text(send_cmd(UiCommand::ResetKillSwitch).into()))
+        .await
+        .unwrap();
+    let reset_evt = recv_event(&mut read).await;
+    assert_eq!(reset_evt["type"], "kill_switch_changed");
+    assert_eq!(reset_evt["state"]["halted"], false);
+
+    write
+        .send(Message::Text(
+            send_cmd(UiCommand::BroadcastCommand {
+                text: "status ops_secret_leak_42 on node two".to_string(),
+            })
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let turn_evt = recv_event(&mut read).await;
+    assert_eq!(turn_evt["type"], "turn_recorded");
+    let turn_transcript = turn_evt["turn"]["transcript"]
+        .as_str()
+        .expect("turn transcript");
+    assert!(
+        !turn_transcript.contains("ops_secret_leak_42"),
+        "secret leaked in event: {turn_transcript}"
+    );
+    assert!(
+        turn_transcript.contains("[REDACTED]"),
+        "expected [REDACTED] in event: {turn_transcript}"
+    );
+
+    let post_snap = runtime.ui_snapshot();
+    assert_eq!(post_snap.theme, ThemePreset::Everforest);
+    assert_eq!(post_snap.recent_turns.len(), 1);
+    let stored = post_snap.recent_turns[0].transcript.as_str();
+    assert!(!stored.contains("ops_secret_leak_42"), "secret leaked: {stored}");
+    assert!(stored.contains("[REDACTED]"), "expected [REDACTED]: {stored}");
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn ws_lagged_client_disconnects_cleanly_for_resync() {
+    let runtime = BrainRuntime::spawn(BrainConfig::default());
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, _write, mut read) = login_and_connect_ws(&server).await;
+
+    for i in 0..270 {
+        let theme = if i % 2 == 0 {
+            ThemePreset::Catppuccin
+        } else {
+            ThemePreset::Gruvbox
+        };
+        runtime.publish_event(autarky_core::UiEvent::ThemeChanged { theme });
+    }
+
+    let mut seen = 0usize;
+    let disconnected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read.next().await {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => return true,
+                Some(Ok(_)) => seen += 1,
+            }
+        }
+    })
+    .await
+    .expect("lagged websocket must terminate cleanly instead of hanging");
+    assert!(disconnected);
+    assert!(seen < 270, "expected lag disconnect before 270 events, saw {seen}");
+
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_brain_spoke_pair_heartbeat_and_halt_under_10ms() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_test_dir("mesh-pair");
+    let state_dir = base.join("state");
+    let allowlist_path = state_dir.join("allowlist.json");
+    let kill_switch = KillSwitchLatch::new();
+    let pair_ledger = PairTokenLedger::new();
+    let brain_identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+
+    let mesh_server = MeshServer::bind_loopback_for_tests(
+        brain_identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind loopback mesh server");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh server"));
+    let mesh_addr = mesh_handle.local_addr();
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        state_dir: Some(state_dir.clone()),
+        brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
+        brain_pubkey: brain_identity.public_key_bytes(),
+        kill_switch: Some(kill_switch.clone()),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(mesh_handle),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(allowlist_path.clone()),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::StartPair {
+                class: DeviceClass::RaspberryPi,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let pair_evt = recv_event(&mut read).await;
+    assert_eq!(pair_evt["type"], "pair_invite_issued");
+    let uri = pair_evt["uri"].as_str().expect("pair uri");
+    let invite = PairInviteUri::parse(uri).expect("parse pair uri");
+
+    let spoke_identity = PeerIdentity::generate();
+    let spoke_id = SpokeId::parse("pi-e2e-1").expect("valid spoke id");
+    let (mut spoke_client, verified_brain_pk) =
+        MeshClient::pair_with_invite_at(&invite, &spoke_identity, spoke_id.clone(), mesh_addr)
+            .await
+            .expect("spoke pairs with brain");
+    assert_eq!(verified_brain_pk, brain_identity.public_key_bytes());
+
+    let allowlist_deadline = Instant::now() + Duration::from_secs(2);
+    while !allowlist_path.exists() && Instant::now() < allowlist_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(allowlist_path.exists(), "allowlist.json must be persisted");
+    let mode = std::fs::metadata(&allowlist_path)
+        .expect("allowlist metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let paired_evt = recv_event(&mut read).await;
+    assert_eq!(paired_evt["type"], "library_updated");
+    let snap = runtime.ui_snapshot();
+    assert!(
+        snap.library.iter().any(|d| d.id == spoke_id && d.online),
+        "paired spoke must appear online in UiSnapshot"
+    );
+
+    let epoch = spoke_client
+        .heartbeat(spoke_id.clone(), 1234, false)
+        .await
+        .expect("spoke heartbeat succeeds");
+    assert_eq!(epoch, 0);
+
+    let trip_started = Instant::now();
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerKillSwitch)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let spoke_frame = tokio::time::timeout(Duration::from_millis(500), spoke_client.recv_frame())
+        .await
+        .expect("spoke halt frame timeout")
+        .expect("spoke frame ok");
+    let halt_elapsed = trip_started.elapsed();
+    assert!(
+        matches!(spoke_frame, MeshClientFrame::HaltImmediate { .. }),
+        "expected HaltImmediate, got {spoke_frame:?}"
+    );
+    assert!(
+        halt_elapsed < Duration::from_millis(10),
+        "spoke halt propagation must be <10ms, got {halt_elapsed:?}"
+    );
+
+    server.shutdown();
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persist_fleet_state_enforces_0600_and_ignores_symlink_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_test_dir("persist-symlink");
+    let state_dir = base.join("state");
+    let victim = base.join("victim.txt");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    std::fs::write(&victim, b"untouched").expect("write victim");
+    let planted_tmp = state_dir.join("fleet-state.json.tmp");
+    std::os::unix::fs::symlink(&victim, &planted_tmp).expect("plant symlink tmp");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        state_dir: Some(state_dir.clone()),
+        ..BrainConfig::default()
+    });
+    let _ = runtime
+        .handle_ui_command(UiCommand::SetTheme {
+            theme: ThemePreset::Catppuccin,
+        })
+        .await;
+
+    let fleet_path = state_dir.join("fleet-state.json");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fleet_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+    let meta = std::fs::symlink_metadata(&fleet_path).expect("fleet state metadata");
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let body = std::fs::read_to_string(&fleet_path).expect("read fleet state");
+    assert!(body.contains("catppuccin"), "unexpected body: {body}");
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn broadcast_command_executes_decision_halt_and_emits_turn_recorded() {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock llm");
+    let mock_addr = listener.local_addr().expect("mock llm addr");
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(serde_json::json!({
+                "choices": [{
+                    "logprobs": {
+                        "content": [{
+                            "top_logprobs": [
+                                { "token": "H", "logprob": -0.01 },
+                                { "token": "S", "logprob": -4.0 }
+                            ]
+                        }]
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let kill_switch = KillSwitchLatch::new();
+    let engine = DecisionEngine::with_endpoint(
+        format!("http://{mock_addr}"),
+        DecisionEngineConfig::phase1_qwen3_local(),
+        kill_switch.clone(),
+    )
+    .expect("construct decision engine");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        kill_switch: Some(kill_switch.clone()),
+        decisions: Some(Arc::new(engine)),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::BroadcastCommand {
+                text: "stop everything right now".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_halt = false;
+    let mut saw_turn = false;
+    for _ in 0..4 {
+        let ev = recv_event(&mut read).await;
+        match ev["type"].as_str() {
+            Some("kill_switch_changed") => {
+                assert_eq!(ev["state"]["halted"], true);
+                saw_halt = true;
+            }
+            Some("turn_recorded") => {
+                assert_eq!(ev["turn"]["outcomeLabel"], "halt_automation");
+                saw_turn = true;
+            }
+            _ => {}
+        }
+        if saw_halt && saw_turn {
+            break;
+        }
+    }
+
+    assert!(saw_halt, "expected kill_switch_changed event");
+    assert!(saw_turn, "expected turn_recorded event");
+    assert!(kill_switch.is_halted());
+
+    let pair_err = runtime
+        .handle_ui_command(UiCommand::StartPair {
+            class: DeviceClass::RaspberryPi,
+        })
+        .await;
+    assert_eq!(pair_err.len(), 1);
+    assert!(matches!(pair_err[0], autarky_core::UiEvent::Error { .. }));
+
+    server.shutdown();
+    mock_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spoke_join_cli_path_pairs_persists_heartbeats_halts_and_shuts_down() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_test_dir("spoke-join-cli");
+    let brain_state_dir = base.join("brain-state");
+    let spoke_state_dir = base.join("spoke-state");
+    let allowlist_path = brain_state_dir.join("allowlist.json");
+    let spoke_key_path = spoke_state_dir.join("spoke-identity.key");
+    let spoke_enrollment_path = spoke_state_dir.join("brain-enrollment.json");
+
+    let kill_switch = KillSwitchLatch::new();
+    let pair_ledger = PairTokenLedger::new();
+    let brain_identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+
+    let mesh_server = MeshServer::bind_loopback_for_tests(
+        brain_identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind loopback mesh server");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh server"));
+    let mesh_addr = mesh_handle.local_addr();
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        state_dir: Some(brain_state_dir.clone()),
+        brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
+        brain_pubkey: brain_identity.public_key_bytes(),
+        kill_switch: Some(kill_switch.clone()),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(mesh_handle),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(allowlist_path.clone()),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::StartPair {
+                class: DeviceClass::RaspberryPi,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let pair_evt = recv_event(&mut read).await;
+    assert_eq!(pair_evt["type"], "pair_invite_issued");
+    let uri = pair_evt["uri"].as_str().expect("pair uri").to_string();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let spoke_dir_clone = spoke_state_dir.clone();
+    let join_task = tokio::spawn(async move {
+        autarky_one::spoke::run_spoke_join_with_options_for_tests(
+            &uri,
+            Some("edge-node-1".to_string()),
+            spoke_dir_clone,
+            1,
+            autarky_one::spoke::TestReconnectOptions {
+                connect_override: mesh_addr,
+                initial_backoff: Duration::from_secs(1),
+                max_backoff: Duration::from_secs(30),
+            },
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!allowlist_path.exists() || !spoke_enrollment_path.exists() || !spoke_key_path.exists())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    for path in [&allowlist_path, &spoke_enrollment_path, &spoke_key_path] {
+        assert!(path.exists(), "missing persisted file {}", path.display());
+        let mode = std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "unexpected mode for {}", path.display());
+    }
+
+    let paired_evt = recv_event(&mut read).await;
+    assert_eq!(paired_evt["type"], "library_updated");
+    let snap = runtime.ui_snapshot();
+    let paired = snap
+        .library
+        .iter()
+        .find(|d| d.id.as_str() == "edge-node-1")
+        .expect("paired edge-node-1 in snapshot");
+    assert!(paired.online);
+    assert_eq!(paired.tier, DeviceTier::TierBEdgeSbc);
+    assert_eq!(paired.class, DeviceClass::RaspberryPi);
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let trip_started = Instant::now();
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerKillSwitch)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let halt_evt = recv_event(&mut read).await;
+    let halt_elapsed = trip_started.elapsed();
+    assert_eq!(halt_evt["type"], "kill_switch_changed");
+    assert_eq!(halt_evt["state"]["halted"], true);
+    assert!(
+        halt_elapsed < Duration::from_millis(10),
+        "halt round-trip must be <10ms, got {halt_elapsed:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let join_res = tokio::time::timeout(Duration::from_secs(3), join_task)
+        .await
+        .expect("spoke shutdown timeout")
+        .expect("spoke task join");
+    assert!(join_res.is_ok(), "spoke join exited with error: {join_res:?}");
+
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_turn_actor_full_pipeline_transcribe_decide_speak_and_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = temp_test_dir("voice-pipeline");
+    let parakeet_dir = base.join("parakeet");
+    std::fs::create_dir_all(&parakeet_dir).expect("create parakeet dir");
+    for file in [
+        "encoder.int8.onnx",
+        "decoder.int8.onnx",
+        "joiner.int8.onnx",
+        "tokens.txt",
+    ] {
+        std::fs::write(parakeet_dir.join(file), b"").expect("write dummy parakeet file");
+    }
+    let kokoro_model = base.join("kokoro.onnx");
+    let kokoro_voices = base.join("voices.bin");
+    std::fs::write(&kokoro_model, b"").expect("write dummy kokoro model");
+    std::fs::write(&kokoro_voices, b"").expect("write dummy kokoro voices");
+
+    let pid_file = base.join("worker.pid");
+    let mock_py = base.join("mock-voice-worker");
+    let expected_tts: [f32; 4] = [0.25, -0.5, 0.75, -0.25];
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64
+import json
+import os
+import struct
+import sys
+
+with open({pid_path:?}, "w") as f:
+    f.write(str(os.getpid()))
+
+print(json.dumps({{"event": "ready"}}), flush=True)
+expected_tts = [0.25, -0.5, 0.75, -0.25]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    op = req["op"]
+    if op == "shutdown":
+        print(json.dumps({{"id": rid, "ok": True}}), flush=True)
+        break
+    if op == "stt":
+        print(json.dumps({{"id": rid, "ok": True, "text": "focus node2-mac"}}), flush=True)
+    elif op == "tts":
+        raw = struct.pack("<4f", *expected_tts)
+        encoded = base64.b64encode(raw).decode("ascii")
+        print(json.dumps({{"id": rid, "ok": True, "pcm_f32_b64": encoded}}), flush=True)
+    else:
+        print(json.dumps({{"id": rid, "ok": False, "error": f"unknown {{op}}"}}), flush=True)
+"#,
+        pid_path = pid_file.display().to_string()
+    );
+    std::fs::write(&mock_py, script).expect("write mock worker");
+    let mut perms = std::fs::metadata(&mock_py).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_py, perms).expect("chmod mock worker");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock llm");
+    let mock_addr = listener.local_addr().expect("mock llm addr");
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(serde_json::json!({
+                "choices": [{
+                    "logprobs": {
+                        "content": [{
+                            "top_logprobs": [
+                                { "token": "F", "logprob": -0.01 },
+                                { "token": "S", "logprob": -4.0 }
+                            ]
+                        }]
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let kill_switch = KillSwitchLatch::new();
+    let engine = DecisionEngine::with_endpoint(
+        format!("http://{mock_addr}"),
+        DecisionEngineConfig::phase1_qwen3_local(),
+        kill_switch.clone(),
+    )
+    .expect("construct decision engine");
+
+    let (sink, mut ring) =
+        AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch.clone())
+            .expect("headless playback ring");
+    let config = VoiceWorkerConfig::new(mock_py, parakeet_dir, kokoro_model, kokoro_voices);
+    let voice_runtime =
+        VoiceRuntime::with_persistent_onnx(config, sink, SecretRedactor::with_default_blocklist())
+            .expect("spawn mock voice runtime");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        kill_switch: Some(kill_switch),
+        decisions: Some(Arc::new(engine)),
+        voice_runtime: Some(voice_runtime),
+        ..BrainConfig::default()
+    });
+
+    let mut events_rx = runtime.subscribe_events();
+    let turn = runtime
+        .voice
+        .process_utterance_pcm(&[0.2f32; 3_200])
+        .await
+        .expect("voice turn completes");
+    assert_eq!(turn.transcript.as_str(), "focus node2-mac");
+
+    let mut saw_turn = false;
+    let mut speaking_transitions = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        match ev {
+            autarky_core::UiEvent::TurnRecorded { turn: t } => {
+                assert_eq!(t.transcript.as_str(), "focus node2-mac");
+                saw_turn = true;
+            }
+            autarky_core::UiEvent::VoiceStateChanged { speaking, .. } => {
+                speaking_transitions.push(speaking);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_turn, "expected TurnRecorded event");
+    assert_eq!(
+        speaking_transitions,
+        vec![true, false],
+        "expected speaking true then false transitions"
+    );
+
+    let mut out = vec![0.0f32; expected_tts.len()];
+    let stats = ring.render_audio_frame(&mut out);
+    assert_eq!(stats.samples_written, expected_tts.len());
+    for (got, want) in out.iter().zip(expected_tts.iter()) {
+        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+    }
+
+    let worker_pid = std::fs::read_to_string(&pid_file)
+        .expect("read worker pid")
+        .trim()
+        .to_string();
+    runtime.shutdown().await;
+
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &worker_pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(!alive, "voice worker pid {worker_pid} must not remain alive after shutdown");
+
+    mock_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn voice_halt_via_forward_loop_emits_events_and_preserves_runtime_after_reset() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let base = temp_test_dir("voice-halt-reset");
+    let parakeet_dir = base.join("parakeet");
+    std::fs::create_dir_all(&parakeet_dir).expect("create parakeet dir");
+    for file in [
+        "encoder.int8.onnx",
+        "decoder.int8.onnx",
+        "joiner.int8.onnx",
+        "tokens.txt",
+    ] {
+        std::fs::write(parakeet_dir.join(file), b"").expect("write dummy parakeet file");
+    }
+    let kokoro_model = base.join("kokoro.onnx");
+    let kokoro_voices = base.join("voices.bin");
+    std::fs::write(&kokoro_model, b"").expect("write dummy kokoro model");
+    std::fs::write(&kokoro_voices, b"").expect("write dummy kokoro voices");
+
+    let lang_file = base.join("tts_lang.txt");
+    let mock_py = base.join("mock-voice-halt");
+    let expected_tts: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64
+import json
+import struct
+import sys
+
+print(json.dumps({{"event": "ready"}}), flush=True)
+stt_count = 0
+expected_tts = [0.1, 0.2, 0.3, 0.4]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req["id"]
+    op = req["op"]
+    if op == "shutdown":
+        print(json.dumps({{"id": rid, "ok": True}}), flush=True)
+        break
+    if op == "stt":
+        stt_count += 1
+        if stt_count == 1:
+            print(json.dumps({{"id": rid, "ok": True, "text": "deten todo ahora"}}), flush=True)
+        else:
+            print(json.dumps({{"id": rid, "ok": True, "text": "enfoca el nodo2-mac"}}), flush=True)
+    elif op == "tts":
+        with open({lang_path:?}, "w") as f:
+            f.write(req.get("lang", ""))
+        raw = struct.pack("<4f", *expected_tts)
+        encoded = base64.b64encode(raw).decode("ascii")
+        print(json.dumps({{"id": rid, "ok": True, "pcm_f32_b64": encoded}}), flush=True)
+    else:
+        print(json.dumps({{"id": rid, "ok": False, "error": f"unknown {{op}}"}}), flush=True)
+"#,
+        lang_path = lang_file.display().to_string()
+    );
+    std::fs::write(&mock_py, script).expect("write mock worker");
+    let mut perms = std::fs::metadata(&mock_py).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_py, perms).expect("chmod mock worker");
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_srv = Arc::clone(&call_count);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock llm");
+    let mock_addr = listener.local_addr().expect("mock llm addr");
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let token = if n == 0 { "H" } else { "F" };
+                Json(serde_json::json!({
+                    "choices": [{
+                        "logprobs": {
+                            "content": [{
+                                "top_logprobs": [
+                                    { "token": token, "logprob": -0.01 },
+                                    { "token": "S", "logprob": -4.0 }
+                                ]
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let kill_switch = KillSwitchLatch::new();
+    let engine = DecisionEngine::with_endpoint(
+        format!("http://{mock_addr}"),
+        DecisionEngineConfig::phase1_qwen3_local(),
+        kill_switch.clone(),
+    )
+    .expect("construct decision engine");
+
+    let (sink, mut ring) =
+        AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch.clone())
+            .expect("headless playback ring");
+    let config = VoiceWorkerConfig::new(mock_py, parakeet_dir, kokoro_model, kokoro_voices);
+    let voice_runtime =
+        VoiceRuntime::with_persistent_onnx(config, sink, SecretRedactor::with_default_blocklist())
+            .expect("spawn mock voice runtime");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        kill_switch: Some(kill_switch.clone()),
+        decisions: Some(Arc::new(engine)),
+        voice_runtime: Some(voice_runtime),
+        ..BrainConfig::default()
+    });
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+    let (_cookie, _write, mut read) = login_and_connect_ws(&server).await;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<f32>>(4);
+    let actor_for_loop = runtime.voice.clone();
+    let forward_handle = tokio::spawn(async move {
+        actor_for_loop.drive_utterance_loop(rx).await;
+    });
+
+    tx.send(vec![0.25f32; 3_200]).await.expect("send halt utterance");
+
+    let mut saw_halt = false;
+    let mut saw_halt_turn = false;
+    for _ in 0..4 {
+        let ev = recv_event(&mut read).await;
+        match ev["type"].as_str() {
+            Some("kill_switch_changed") if ev["state"]["halted"] == true => {
+                saw_halt = true;
+            }
+            Some("turn_recorded") if ev["turn"]["outcomeLabel"] == "halt_automation" => {
+                saw_halt_turn = true;
+            }
+            _ => {}
+        }
+        if saw_halt && saw_halt_turn {
+            break;
+        }
+    }
+    assert!(saw_halt, "expected KillSwitchChanged event on WS");
+    assert!(saw_halt_turn, "expected TurnRecorded event for halt_automation on WS");
+    assert!(kill_switch.is_halted());
+
+    runtime.voice.force_stop_now();
+    let _ = runtime.handle_ui_command(UiCommand::ResetKillSwitch).await;
+    assert!(!kill_switch.is_halted());
+
+    tx.send(vec![0.25f32; 3_200])
+        .await
+        .expect("send post-reset utterance");
+    let mut saw_second_turn = false;
+    for _ in 0..6 {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "turn_recorded" && ev["turn"]["transcript"] == "enfoca el nodo2-mac" {
+            saw_second_turn = true;
+            break;
+        }
+    }
+    assert!(saw_second_turn, "voice runtime must stay usable after halt and reset");
+
+    let lang_deadline = Instant::now() + Duration::from_secs(2);
+    while !lang_file.exists() && Instant::now() < lang_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&lang_file).expect("read tts lang"),
+        "es",
+        "Spanish transcript must synthesize with ES voice"
+    );
+
+    let mut out = vec![0.0f32; expected_tts.len()];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_samples = 0usize;
+    while got_samples < expected_tts.len() && Instant::now() < deadline {
+        let stats = ring.render_audio_frame(&mut out[got_samples..]);
+        got_samples += stats.samples_written;
+        if got_samples < expected_tts.len() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(got_samples, expected_tts.len(), "expected post-reset TTS samples");
+
+    drop(tx);
+    let _ = forward_handle.await;
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    mock_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spoke_join_disconnect_marks_offline_then_auto_reconnects_enrolled() {
+    use tokio::io::copy_bidirectional;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    let base = temp_test_dir("spoke-reconnect");
+    let brain_state_dir = base.join("brain-state");
+    let spoke_state_dir = base.join("spoke-state");
+    let enrollment_path = spoke_state_dir.join("brain-enrollment.json");
+
+    let kill_switch = KillSwitchLatch::new();
+    let pair_ledger = PairTokenLedger::new();
+    let brain_identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+
+    let mesh_server = MeshServer::bind_loopback_for_tests(
+        brain_identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind loopback mesh server");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh server"));
+    let real_mesh_addr = mesh_handle.local_addr();
+
+    let proxy_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind tcp proxy");
+    let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+    let active_relays: Arc<AsyncMutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(AsyncMutex::new(Vec::new()));
+    let active_relays_accept = Arc::clone(&active_relays);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let Ok(mut outbound) = tokio::net::TcpStream::connect(real_mesh_addr).await else {
+                break;
+            };
+            let relay = tokio::spawn(async move {
+                let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+            active_relays_accept.lock().await.push(relay);
+        }
+    });
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        state_dir: Some(brain_state_dir.clone()),
+        brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
+        brain_pubkey: brain_identity.public_key_bytes(),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(mesh_handle),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(brain_state_dir.join("allowlist.json")),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::StartPair {
+                class: DeviceClass::RaspberryPi,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let pair_evt = recv_event(&mut read).await;
+    assert_eq!(pair_evt["type"], "pair_invite_issued");
+    let uri = pair_evt["uri"].as_str().expect("pair uri").to_string();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let spoke_dir_clone = spoke_state_dir.clone();
+    let join_task = tokio::spawn(async move {
+        autarky_one::spoke::run_spoke_join_with_options_for_tests(
+            &uri,
+            Some("edge-reconn-1".to_string()),
+            spoke_dir_clone,
+            1,
+            autarky_one::spoke::TestReconnectOptions {
+                connect_override: proxy_addr,
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(100),
+            },
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    let paired_evt = recv_event(&mut read).await;
+    assert_eq!(paired_evt["type"], "library_updated");
+    assert!(
+        paired_evt["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "edge-reconn-1" && d["online"] == true),
+        "expected edge-reconn-1 online after pair"
+    );
+    assert!(
+        enrollment_path.exists(),
+        "brain-enrollment.json must be persisted"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&enrollment_path)
+            .expect("enrollment metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "unexpected mode for brain-enrollment.json");
+    }
+
+    for relay in active_relays.lock().await.drain(..) {
+        relay.abort();
+    }
+
+    let mut saw_offline = false;
+    let mut saw_reconnected_online = false;
+    let transition_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < transition_deadline && !(saw_offline && saw_reconnected_online) {
+        let ev = tokio::time::timeout(
+            transition_deadline.saturating_duration_since(Instant::now()),
+            recv_event(&mut read),
+        )
+        .await
+        .expect("timed out waiting for offline then reconnect events");
+        if ev["type"] == "library_updated" {
+            if let Some(dev) = ev["devices"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|d| d["id"] == "edge-reconn-1"))
+            {
+                if !saw_offline && dev["online"] == false {
+                    saw_offline = true;
+                } else if saw_offline && dev["online"] == true {
+                    saw_reconnected_online = true;
+                }
+            }
+        }
+    }
+    assert!(saw_offline, "expected Brain WS to emit online=false on disconnect");
+    assert!(
+        saw_reconnected_online,
+        "expected Brain WS to emit online=true after enrolled auto-reconnect"
+    );
+
+    let trip_started = Instant::now();
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerKillSwitch)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let halt_evt = recv_event(&mut read).await;
+    let halt_elapsed = trip_started.elapsed();
+    assert_eq!(halt_evt["type"], "kill_switch_changed");
+    assert_eq!(halt_evt["state"]["halted"], true);
+    assert!(
+        halt_elapsed < Duration::from_millis(10),
+        "kill switch round-trip must be <10ms, got {halt_elapsed:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let join_res = tokio::time::timeout(Duration::from_secs(3), join_task)
+        .await
+        .expect("spoke shutdown timeout")
+        .expect("spoke task join");
+    assert!(join_res.is_ok(), "spoke loop exited with error: {join_res:?}");
+
+    proxy_task.abort();
+    for relay in active_relays.lock().await.drain(..) {
+        relay.abort();
+    }
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn secret_plane_actor_refresh_emits_secret_plane_updated_over_ws() {
+    use autarky_core::{OpSecretRef, SealedSecret};
+    use autarky_runtime::secrets::{
+        HealthCheckFuture, ResolveFuture, SecretResolverBackend, SecretVault, SecretsError,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleHealthBackend {
+        healthy: Arc<AtomicBool>,
+    }
+
+    impl SecretResolverBackend for ToggleHealthBackend {
+        fn backend_label(&self) -> &'static str {
+            "toggle-health-mock"
+        }
+
+        fn resolve_all<'a>(&'a self, refs: &'a [OpSecretRef]) -> ResolveFuture<'a> {
+            Box::pin(async move {
+                if !self.healthy.load(Ordering::Acquire) {
+                    return Err(SecretsError::Sdk("mock unhealthy".to_string()));
+                }
+                Ok(refs
+                    .iter()
+                    .map(|_| SealedSecret::new("synthetic-ok-value".to_string()))
+                    .collect())
+            })
+        }
+
+        fn health_check(&self) -> HealthCheckFuture<'_> {
+            Box::pin(async move { Ok(self.healthy.load(Ordering::Acquire)) })
+        }
+    }
+
+    let mut manifest = load_fixture_manifest();
+    manifest.secrets.insert(
+        "runtime_token".to_string(),
+        OpSecretRef::parse("op://Autarky/runtime-e2e/api_token").expect("valid ref"),
+    );
+
+    let healthy = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(ToggleHealthBackend {
+        healthy: Arc::clone(&healthy),
+    });
+    let vault = SecretVault::open_with_backend(
+        "Autarky",
+        SecretRedactor::with_default_blocklist(),
+        backend,
+    )
+    .expect("open mock secret vault");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(manifest),
+        vault_name: "Autarky".to_string(),
+        enable_background_probes: true,
+        secret_refresh_interval: Duration::from_millis(50),
+        secret_vault: Some(Arc::new(vault)),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, _write, mut read) = login_and_connect_ws(&server).await;
+    let initial = runtime.ui_snapshot();
+    assert_eq!(initial.secret_plane.bindings.len(), 1);
+    assert!(!initial.secret_plane.bindings[0].healthy);
+
+    healthy.store(true, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_healthy_event = false;
+    while Instant::now() < deadline {
+        let ev = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            recv_event(&mut read),
+        )
+        .await
+        .expect("timed out waiting for secret_plane_updated");
+        if ev["type"] == "secret_plane_updated"
+            && ev["secretPlane"]["bindings"][0]["healthy"] == true
+        {
+            saw_healthy_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_healthy_event,
+        "expected WS SecretPlaneUpdated event with bindings[0].healthy == true"
+    );
+
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+}
+
+#[test]
+fn cli_binary_subprocess_smoke_commands() {
+    let bin = env!("CARGO_BIN_EXE_autarky-one");
+    let empty_dir = temp_test_dir("cli-smoke-empty");
+    std::fs::create_dir_all(&empty_dir).expect("create empty temp dir");
+
+    let join_help = std::process::Command::new(bin)
+        .args(["spoke", "join", "--help"])
+        .output()
+        .expect("run spoke join --help");
+    assert!(
+        join_help.status.success(),
+        "spoke join --help failed: {}",
+        String::from_utf8_lossy(&join_help.stderr)
+    );
+
+    let connect_help = std::process::Command::new(bin)
+        .args(["spoke", "connect", "--help"])
+        .output()
+        .expect("run spoke connect --help");
+    assert!(
+        connect_help.status.success(),
+        "spoke connect --help failed: {}",
+        String::from_utf8_lossy(&connect_help.stderr)
+    );
+
+    let connect_empty = std::process::Command::new(bin)
+        .args([
+            "spoke",
+            "connect",
+            "--state-dir",
+            empty_dir.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run spoke connect on empty dir");
+    assert!(!connect_empty.status.success(), "expected non-zero exit");
+    let connect_err = String::from_utf8_lossy(&connect_empty.stderr).to_lowercase();
+    assert!(
+        connect_err.contains("not enrolled"),
+        "expected not enrolled error, got: {connect_err}"
+    );
+
+    let pair_empty = std::process::Command::new(bin)
+        .args([
+            "pair",
+            "--state-dir",
+            empty_dir.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run pair on empty dir");
+    assert!(!pair_empty.status.success(), "expected non-zero exit");
+    let pair_err = String::from_utf8_lossy(&pair_empty.stderr).to_lowercase();
+    assert!(
+        pair_err.contains("no running brain"),
+        "expected no running brain error, got: {pair_err}"
+    );
+
+    let doctor = std::process::Command::new(bin)
+        .arg("doctor")
+        .output()
+        .expect("run doctor");
+    assert!(
+        doctor.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}

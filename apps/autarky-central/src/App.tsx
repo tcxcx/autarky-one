@@ -1,0 +1,652 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  CapabilityAction,
+  DeviceCardView,
+  DeviceClass,
+  DeviceDetailView,
+  DeviceTier,
+  RoutePolicy,
+  ThemePreset,
+  UiCommand,
+} from "./generated";
+import { AddDeviceModal } from "./components/AddDeviceModal";
+import { BottomDock, type ActiveTab } from "./components/BottomDock";
+import { DeviceCard } from "./components/DeviceCard";
+import { DeviceSheet } from "./components/DeviceSheet";
+import { NearbyView } from "./components/NearbyView";
+import { SearchModal } from "./components/SearchModal";
+import { SessionsView } from "./components/SessionsView";
+import { SettingsDrawer } from "./components/SettingsDrawer";
+import { TopBar, type ViewMode } from "./components/TopBar";
+import {
+  applyLocalCommand,
+  applyUiEvent,
+  connectBrainClient,
+  createInitialClientState,
+  fetchDeviceDetail,
+  loadStoredTheme,
+  saveStoredTheme,
+  THEME_STORAGE_KEY,
+  type BrainConnectionHandle,
+  type FleetClientState,
+} from "./lib/brainClient";
+import {
+  THEME_META,
+  THEME_ORDER,
+  TIER_META,
+  TIER_ORDER,
+} from "./lib/catalog";
+
+interface ToastState {
+  message: string;
+  tone: "info" | "error";
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    target.isContentEditable
+  );
+}
+
+export function App() {
+  const [client, setClient] = useState<FleetClientState>(() =>
+    createInitialClientState(),
+  );
+  const [activeTab, setActiveTab] = useState<ActiveTab>("library");
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
+  const [tierFilter, setTierFilter] = useState<DeviceTier | "all">("all");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
+  const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
+  const [addDeviceOpen, setAddDeviceOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [sessionSpokeFilter, setSessionSpokeFilter] = useState<string | null>(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<DeviceDetailView | null>(
+    null,
+  );
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const connectionRef = useRef<BrainConnectionHandle | null>(null);
+  const pendingPairClassRef = useRef<DeviceClass>("linux_omarchy");
+  const selectedDeviceIdRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (message: string, tone: "info" | "error" = "info") => {
+      setToast({ message, tone });
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        toastTimerRef.current = null;
+      }, 2800);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const handle = connectBrainClient({
+      onLiveSnapshot: (snapshot) => {
+        setClient((prev) => ({
+          ...prev,
+          snapshot,
+        }));
+      },
+      onEvent: (event) => {
+        setClient((prev) =>
+          applyUiEvent(prev, event, pendingPairClassRef.current),
+        );
+        if (event.type === "theme_changed") {
+          saveStoredTheme(event.theme);
+        } else if (event.type === "error") {
+          showToast(event.message, "error");
+        }
+      },
+      onMode: (mode) => {
+        setClient((prev) => ({
+          ...prev,
+          mode,
+        }));
+      },
+    });
+    connectionRef.current = handle;
+    return () => {
+      handle.close();
+      connectionRef.current = null;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== THEME_STORAGE_KEY) {
+        return;
+      }
+      const nextTheme = loadStoredTheme();
+      if (!nextTheme) {
+        return;
+      }
+      setClient((prev) =>
+        prev.snapshot.theme === nextTheme
+          ? prev
+          : { ...prev, snapshot: { ...prev.snapshot, theme: nextTheme } },
+      );
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  const dispatchCommand = useCallback(
+    (command: UiCommand) => {
+      if (command.type === "start_pair") {
+        pendingPairClassRef.current = command.class;
+      }
+      if (command.type === "set_theme") {
+        saveStoredTheme(command.theme);
+      }
+      if (client.mode === "live") {
+        connectionRef.current?.send(command);
+        setClient((prev) => {
+          if (command.type === "set_theme") {
+            return { ...prev, snapshot: { ...prev.snapshot, theme: command.theme } };
+          }
+          if (command.type === "set_route") {
+            return applyLocalCommand(prev, command);
+          }
+          return prev;
+        });
+      } else {
+        setClient((prev) => applyLocalCommand(prev, command));
+      }
+    },
+    [client.mode],
+  );
+
+  const visibleLibrary = useMemo(() => {
+    if (tierFilter === "all") {
+      return client.snapshot.library;
+    }
+    return client.snapshot.library.filter((card) => card.tier === tierFilter);
+  }, [client.snapshot.library, tierFilter]);
+
+  const onlineCount = useMemo(
+    () => client.snapshot.library.filter((card) => card.online).length,
+    [client.snapshot.library],
+  );
+
+  const runningSessionsCount = useMemo(
+    () =>
+      client.snapshot.sessions.filter(
+        (session) =>
+          session.status === "running" || session.status === "needs_attention",
+      ).length,
+    [client.snapshot.sessions],
+  );
+
+  const closeDevice = useCallback(() => {
+    selectedDeviceIdRef.current = null;
+    setSelectedDeviceId(null);
+    setSelectedDetail(null);
+  }, []);
+
+  const openDevice = useCallback(
+    (card: DeviceCardView) => {
+      setOpenCardMenuId(null);
+      selectedDeviceIdRef.current = card.id;
+      setSelectedDeviceId(card.id);
+      setSelectedDetail(null);
+      void fetchDeviceDetail(client.mode, card, client.snapshot.secretPlane).then(
+        (detail) => {
+          if (selectedDeviceIdRef.current === detail.card.id) {
+            setSelectedDetail(detail);
+          }
+        },
+      );
+    },
+    [client.mode, client.snapshot.secretPlane],
+  );
+
+  const activeDeviceCard = useMemo(
+    () =>
+      selectedDeviceId
+        ? client.snapshot.library.find((card) => card.id === selectedDeviceId) ??
+          null
+        : null,
+    [client.snapshot.library, selectedDeviceId],
+  );
+
+  const activeDeviceDetail = useMemo(() => {
+    if (!activeDeviceCard || !selectedDetail) {
+      return null;
+    }
+    if (selectedDetail.card.id !== activeDeviceCard.id) {
+      return null;
+    }
+    return {
+      ...selectedDetail,
+      card: activeDeviceCard,
+    };
+  }, [activeDeviceCard, selectedDetail]);
+
+  const cycleTheme = useCallback(() => {
+    const idx = THEME_ORDER.indexOf(client.snapshot.theme);
+    const nextTheme = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+    dispatchCommand({ type: "set_theme", theme: nextTheme });
+    showToast(`Theme: ${THEME_META[nextTheme].label}`);
+  }, [client.snapshot.theme, dispatchCommand, showToast]);
+
+  const selectTheme = useCallback(
+    (theme: ThemePreset) => {
+      dispatchCommand({ type: "set_theme", theme });
+    },
+    [dispatchCommand],
+  );
+
+  const handleToggleKillSwitch = useCallback(() => {
+    if (client.snapshot.killSwitch.halted) {
+      dispatchCommand({ type: "reset_kill_switch" });
+      showToast("Kill-switch reset. Fleet active.");
+    } else {
+      dispatchCommand({ type: "trigger_kill_switch" });
+      showToast("Global kill-switch triggered (<10ms).", "error");
+    }
+  }, [client.snapshot.killSwitch.halted, dispatchCommand, showToast]);
+
+  const handleToggleMic = useCallback(() => {
+    dispatchCommand({ type: "toggle_mic" });
+    showToast(
+      client.listening ? "Evaristo mic muted." : "Evaristo listening (EN / ES).",
+    );
+  }, [client.listening, dispatchCommand, showToast]);
+
+  const handleCopy = useCallback(
+    (text: string, label: string) => {
+      if (navigator.clipboard) {
+        void navigator.clipboard.writeText(text).then(
+          () => showToast(`${label} copied.`),
+          () => showToast(`Copy failed for ${label}.`, "error"),
+        );
+      } else {
+        showToast(`${label} ready to copy.`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleSetRoute = useCallback(
+    (spokeId: string, route: RoutePolicy) => {
+      dispatchCommand({ type: "set_route", spokeId, route });
+      showToast(`Route updated for ${spokeId}.`);
+    },
+    [dispatchCommand, showToast],
+  );
+
+  const handleTriggerCapability = useCallback(
+    (spokeId: string, capability: CapabilityAction) => {
+      if (capability === "orca_sessions") {
+        setOpenCardMenuId(null);
+        closeDevice();
+        setSessionSpokeFilter(spokeId);
+        setActiveTab("sessions");
+      }
+    },
+    [closeDevice],
+  );
+
+  const handleSelectTierFilter = useCallback((tier: DeviceTier | "all") => {
+    setOpenCardMenuId(null);
+    setTierFilter(tier);
+  }, []);
+
+  const handleSelectTab = useCallback((tab: ActiveTab) => {
+    setOpenCardMenuId(null);
+    if (tab === "sessions") {
+      setSessionSpokeFilter(null);
+    }
+    setActiveTab(tab);
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen((open) => !open);
+        return;
+      }
+
+      if (event.key === "Escape") {
+        if (searchOpen) {
+          setSearchOpen(false);
+        } else if (selectedDeviceId) {
+          closeDevice();
+        } else if (addDeviceOpen) {
+          setAddDeviceOpen(false);
+        } else if (settingsOpen) {
+          setSettingsOpen(false);
+        } else if (quickActionsOpen) {
+          setQuickActionsOpen(false);
+        } else if (
+          openCardMenuId &&
+          activeTab === "library" &&
+          visibleLibrary.some((card) => card.id === openCardMenuId)
+        ) {
+          setOpenCardMenuId(null);
+        } else if (
+          !event.repeat &&
+          !event.isComposing &&
+          !event.shiftKey &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !isEditableTarget(event.target) &&
+          !isEditableTarget(document.activeElement) &&
+          !client.snapshot.killSwitch.halted
+        ) {
+          event.preventDefault();
+          dispatchCommand({ type: "trigger_kill_switch" });
+          showToast("Global kill-switch triggered (Esc).", "error");
+        }
+        return;
+      }
+
+      if (isEditableTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+
+      if (event.key === "/") {
+        event.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+
+      if (event.key === "+") {
+        event.preventDefault();
+        setAddDeviceOpen(true);
+        return;
+      }
+
+      if (event.key.toLowerCase() === "t") {
+        event.preventDefault();
+        cycleTheme();
+        return;
+      }
+
+      if (/^[1-9]$/.test(event.key)) {
+        const index = Number(event.key) - 1;
+        const target = visibleLibrary[index];
+        if (target) {
+          event.preventDefault();
+          openDevice(target);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    activeTab,
+    addDeviceOpen,
+    client.snapshot.killSwitch.halted,
+    closeDevice,
+    cycleTheme,
+    dispatchCommand,
+    openCardMenuId,
+    openDevice,
+    quickActionsOpen,
+    searchOpen,
+    selectedDeviceId,
+    settingsOpen,
+    showToast,
+    visibleLibrary,
+  ]);
+
+  return (
+    <div className="app-shell" data-theme={client.snapshot.theme}>
+      <TopBar
+        mode={client.mode}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        listening={client.listening}
+        speaking={client.speaking}
+        killSwitch={client.snapshot.killSwitch}
+        quickOpen={quickActionsOpen}
+        onQuickOpenChange={setQuickActionsOpen}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenAddDevice={() => setAddDeviceOpen(true)}
+        onToggleMic={handleToggleMic}
+        onToggleKillSwitch={handleToggleKillSwitch}
+        onBroadcast={(text) => {
+          dispatchCommand({ type: "broadcast_command", text });
+          showToast(`Broadcast sent: ${text}`);
+        }}
+      />
+
+      {toast && (
+        <div
+          className="toast-bar"
+          data-tone={toast.tone}
+          role="status"
+          aria-live="polite"
+        >
+          {toast.message}
+        </div>
+      )}
+
+      <main className="main-content">
+        {activeTab === "library" && (
+          <section aria-label="Paired fleet devices">
+            <div className="section-header">
+              <div className="section-title-block">
+                <h1>Fleet Library</h1>
+                <p className="section-subtitle">
+                  {onlineCount} of {client.snapshot.library.length} devices online ·{" "}
+                  {client.snapshot.securityBadge}
+                </p>
+              </div>
+
+              <div
+                className="filter-row"
+                role="tablist"
+                aria-label="Filter devices by tier"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tierFilter === "all"}
+                  className="filter-pill"
+                  data-active={tierFilter === "all"}
+                  onClick={() => handleSelectTierFilter("all")}
+                >
+                  <span>All</span>
+                  <span className="pill-count">
+                    {client.snapshot.library.length}
+                  </span>
+                </button>
+                {TIER_ORDER.map((tier) => {
+                  const count = client.snapshot.library.filter(
+                    (card) => card.tier === tier,
+                  ).length;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      role="tab"
+                      aria-selected={tierFilter === tier}
+                      className="filter-pill"
+                      data-active={tierFilter === tier}
+                      onClick={() => handleSelectTierFilter(tier)}
+                    >
+                      <span>{TIER_META[tier].label}</span>
+                      <span className="pill-count">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {visibleLibrary.length === 0 ? (
+              <div className="panel">
+                <div className="empty-state">
+                  <strong>No devices in this tier yet.</strong>
+                  <span>
+                    Click + Add Device or check Nearby to pair hardware in one click.
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className={viewMode === "grid" ? "device-grid" : "device-list"}>
+                {visibleLibrary.map((card, index) => (
+                  <DeviceCard
+                    key={card.id}
+                    card={card}
+                    shortcutIndex={index < 9 ? index + 1 : null}
+                    viewMode={viewMode}
+                    menuOpen={openCardMenuId === card.id}
+                    onMenuOpenChange={(open) =>
+                      setOpenCardMenuId(open ? card.id : null)
+                    }
+                    onOpen={(target) => {
+                      setOpenCardMenuId(null);
+                      openDevice(target);
+                    }}
+                    onSetLocalFirst={(target) =>
+                      handleSetRoute(target.id, {
+                        mode: "automatic",
+                        prefer: "local_first",
+                      })
+                    }
+                    onSetCloudflareFirst={(target) =>
+                      handleSetRoute(target.id, {
+                        mode: "automatic",
+                        prefer: "cloudflare_one_first",
+                      })
+                    }
+                    onCopyEndpoint={(endpoint) => handleCopy(endpoint, "Endpoint")}
+                  />
+                ))}
+              </div>
+            )}
+
+            <div className="kbd-hint-bar" aria-label="Keyboard shortcuts">
+              <span className="kbd-hint">
+                <span className="kbd-cap">1–9</span>
+                <span>Open device</span>
+              </span>
+              <span className="kbd-hint">
+                <span className="kbd-cap">/</span>
+                <span>Search</span>
+              </span>
+              <span className="kbd-hint">
+                <span className="kbd-cap">+</span>
+                <span>Add device</span>
+              </span>
+              <span className="kbd-hint">
+                <span className="kbd-cap">t</span>
+                <span>Cycle theme ({THEME_META[client.snapshot.theme].label})</span>
+              </span>
+              <span className="kbd-hint">
+                <span className="kbd-cap">Esc</span>
+                <span>Close overlay / Halt fleet</span>
+              </span>
+            </div>
+          </section>
+        )}
+
+        {activeTab === "nearby" && (
+          <NearbyView
+            candidates={client.snapshot.nearby}
+            onPair={(candidateId, name) => {
+              dispatchCommand({ type: "pair_nearby", candidateId, name });
+              showToast(`Paired ${name} into Library.`);
+            }}
+          />
+        )}
+
+        {activeTab === "sessions" && (
+          <SessionsView
+            sessions={client.snapshot.sessions}
+            recentTurns={client.snapshot.recentTurns}
+            spokeFilter={sessionSpokeFilter}
+            onClearSpokeFilter={() => setSessionSpokeFilter(null)}
+            onOpenSpoke={(spokeId) => {
+              const found = client.snapshot.library.find(
+                (card) => card.id === spokeId,
+              );
+              if (found) {
+                openDevice(found);
+              }
+            }}
+          />
+        )}
+      </main>
+
+      <BottomDock
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        onOpenSearch={() => setSearchOpen(true)}
+        nearbyCount={client.snapshot.nearby.length}
+        runningSessionsCount={runningSessionsCount}
+      />
+
+      {activeDeviceDetail && (
+        <DeviceSheet
+          detail={activeDeviceDetail}
+          onClose={closeDevice}
+          onSetRoute={handleSetRoute}
+          onTriggerCapability={handleTriggerCapability}
+        />
+      )}
+
+      {addDeviceOpen && (
+        <AddDeviceModal
+          invite={client.pairInvite}
+          onMintInvite={(deviceClass) => {
+            dispatchCommand({ type: "start_pair", class: deviceClass });
+            showToast("Single-use pairing invite minted.");
+          }}
+          onCopy={handleCopy}
+          onClose={() => setAddDeviceOpen(false)}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsDrawer
+          theme={client.snapshot.theme}
+          onSelectTheme={selectTheme}
+          mode={client.mode}
+          secretPlane={client.snapshot.secretPlane}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {searchOpen && (
+        <SearchModal
+          library={client.snapshot.library}
+          nearby={client.snapshot.nearby}
+          sessions={client.snapshot.sessions}
+          listening={client.listening}
+          halted={client.snapshot.killSwitch.halted}
+          onOpenDevice={openDevice}
+          onJumpNearby={() => handleSelectTab("nearby")}
+          onJumpSessions={() => handleSelectTab("sessions")}
+          onToggleMic={handleToggleMic}
+          onToggleKillSwitch={handleToggleKillSwitch}
+          onCycleTheme={cycleTheme}
+          onOpenAddDevice={() => setAddDeviceOpen(true)}
+          onClose={() => setSearchOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

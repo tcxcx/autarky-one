@@ -1,0 +1,2661 @@
+use anyhow::{Context, Result};
+use autarky_core::{
+    AutarkyManifest, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
+    DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetIntent, FleetRoster, HaltSource,
+    KillSwitchLatch, MeshBindAddr, MeshIpAddr, NearbyCandidateView, OpSecretRef, RoutePolicy,
+    RoutePreference, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
+    SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary,
+    UiCommand, UiEvent, UiSnapshot,
+};
+use autarky_runtime::decisions::DecisionEngine;
+use autarky_runtime::fs_util::atomic_write_private;
+use autarky_runtime::mcu::McuBridge;
+use autarky_runtime::mesh::{MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist};
+use autarky_runtime::orca::{AgentFleet, AgentProvider, OrcaProvider, OrcaProviderConfig};
+use autarky_runtime::secrets::SecretVault;
+use autarky_runtime::voice::{
+    CpalOutputHandle, MicCaptureStream, VadAction, VadConfig, VadUtteranceDetector, VoiceEvent,
+    VoiceHandle, VoiceRuntime,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex};
+
+const MAX_RECENT_TURNS: usize = 50;
+const DEFAULT_PAIR_TTL_SECS: u64 = 600;
+const SECRET_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const USB_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_SPEAKING_DRAIN_WINDOW_MS: u64 = 15_000;
+const SECURITY_BADGE: &str = "Cloudflare One Mesh · Ed25519 · 1Password Autarky";
+const SECURITY_FOOTER: &str = "End-to-end Ed25519 mutual auth over 100.96.0.0/12 · zero plaintext secrets";
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn monotonic_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedFleetState {
+    theme: Option<ThemePreset>,
+    #[serde(default)]
+    route_overrides: BTreeMap<String, RoutePolicy>,
+    #[serde(default)]
+    added_devices: Vec<DeviceCardView>,
+}
+
+fn persist_fleet_state(path: &Path, state: &PersistedFleetState) -> Result<()> {
+    let body = serde_json::to_vec_pretty(state).context("serialize fleet state")?;
+    atomic_write_private(path, &body)
+        .with_context(|| format!("atomic write fleet state {}", path.display()))?;
+    Ok(())
+}
+
+fn load_fleet_state(path: &Path) -> PersistedFleetState {
+    let Ok(bytes) = std::fs::read(path) else {
+        return PersistedFleetState::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn class_for_os(os: DeviceOs, id: &str) -> DeviceClass {
+    match os {
+        DeviceOs::Darwin => DeviceClass::MacStudioOrBook,
+        DeviceOs::Win32 => DeviceClass::WindowsPc,
+        DeviceOs::Linux => {
+            if id.contains("pi") {
+                DeviceClass::RaspberryPi
+            } else {
+                DeviceClass::LinuxOmarchy
+            }
+        }
+        DeviceOs::BareMetal => DeviceClass::Microcontroller,
+    }
+}
+
+fn class_for_paired_tier(tier: DeviceTier) -> DeviceClass {
+    match tier {
+        DeviceTier::TierACompute => DeviceClass::LinuxOmarchy,
+        DeviceTier::TierBEdgeSbc => DeviceClass::RaspberryPi,
+        DeviceTier::TierCMicrocontroller => DeviceClass::Microcontroller,
+    }
+}
+
+fn tier_for_class(class: DeviceClass) -> DeviceTier {
+    match class {
+        DeviceClass::RaspberryPi => DeviceTier::TierBEdgeSbc,
+        DeviceClass::Microcontroller => DeviceTier::TierCMicrocontroller,
+        DeviceClass::MacStudioOrBook
+        | DeviceClass::LinuxOmarchy
+        | DeviceClass::WindowsPc
+        | DeviceClass::Server => DeviceTier::TierACompute,
+    }
+}
+
+fn os_summary_for_class(class: DeviceClass) -> &'static str {
+    match class {
+        DeviceClass::MacStudioOrBook => "macOS · Darwin arm64",
+        DeviceClass::LinuxOmarchy => "Omarchy Linux · Arch x86_64",
+        DeviceClass::WindowsPc => "Windows 11 · x86_64",
+        DeviceClass::RaspberryPi => "Raspberry Pi OS · Linux arm64",
+        DeviceClass::Microcontroller => "Bare-metal MCU · Serial/BLE",
+        DeviceClass::Server => "Linux Server · x86_64",
+    }
+}
+
+fn capabilities_for_class(class: DeviceClass) -> Vec<CapabilityAction> {
+    match class {
+        DeviceClass::MacStudioOrBook | DeviceClass::LinuxOmarchy | DeviceClass::WindowsPc => vec![
+            CapabilityAction::ScreenShare,
+            CapabilityAction::SshTerminal,
+            CapabilityAction::OrcaSessions,
+            CapabilityAction::DeskflowInput,
+            CapabilityAction::AutarkyGitSync,
+        ],
+        DeviceClass::RaspberryPi | DeviceClass::Server => vec![
+            CapabilityAction::SshTerminal,
+            CapabilityAction::GpioSensors,
+            CapabilityAction::ServicesLogs,
+            CapabilityAction::OtaDeploy,
+        ],
+        DeviceClass::Microcontroller => vec![
+            CapabilityAction::SerialMonitor,
+            CapabilityAction::PinControls,
+            CapabilityAction::FlashFirmware,
+            CapabilityAction::TelemetryStream,
+        ],
+    }
+}
+
+fn transport_label(card: &DeviceCardView) -> String {
+    if !card.online {
+        return "Offline".to_string();
+    }
+    if card.tier == DeviceTier::TierCMicrocontroller {
+        return "Bridge Serial".to_string();
+    }
+    match card.route_policy {
+        RoutePolicy::CloudflareOneOnly => "Cloudflare One".to_string(),
+        RoutePolicy::LocalOnly => "Local mDNS".to_string(),
+        RoutePolicy::Automatic {
+            prefer: RoutePreference::LocalFirst,
+        } => {
+            if card.local_host.is_some() {
+                "Local mDNS".to_string()
+            } else {
+                "Cloudflare One".to_string()
+            }
+        }
+        RoutePolicy::Automatic {
+            prefer: RoutePreference::CloudflareOneFirst,
+        } => {
+            if card.mesh_ip.is_some() {
+                "Cloudflare One".to_string()
+            } else {
+                "Local mDNS".to_string()
+            }
+        }
+    }
+}
+
+pub fn build_pair_shell_command(class: DeviceClass, uri: &str, bridge_spoke: &str) -> String {
+    match class {
+        DeviceClass::Microcontroller => {
+            format!("Connect MCU via USB to Brain host ({bridge_spoke}); auto-detected in Nearby")
+        }
+        DeviceClass::RaspberryPi => {
+            format!("autarky-one spoke join \"{uri}\" --spoke-id pi-node")
+        }
+        DeviceClass::MacStudioOrBook => {
+            format!("autarky-one spoke join \"{uri}\" --spoke-id mac-node")
+        }
+        DeviceClass::LinuxOmarchy => {
+            format!("autarky-one spoke join \"{uri}\" --spoke-id linux-node")
+        }
+        DeviceClass::WindowsPc => {
+            format!("autarky-one spoke join \"{uri}\" --spoke-id win-node")
+        }
+        DeviceClass::Server => {
+            format!("autarky-one spoke join \"{uri}\" --spoke-id server-node")
+        }
+    }
+}
+
+fn extract_node_ordinal(spoke_id: &str) -> Option<u8> {
+    let digits: String = spoke_id
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u8>().ok()
+    }
+}
+
+fn sanitize_candidate_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = true;
+    for byte in raw.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower as char);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 58 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "device".to_string()
+    } else {
+        out
+    }
+}
+
+fn default_detail(
+    card: DeviceCardView,
+    dual_boot_pair: Option<SpokeId>,
+    secret_health: Vec<SecretBindingHealthView>,
+) -> DeviceDetailView {
+    let class = card.class;
+    DeviceDetailView {
+        os_summary: os_summary_for_class(class).to_string(),
+        chip_summary: None,
+        load_pct: None,
+        battery_pct: None,
+        capabilities: capabilities_for_class(class),
+        secret_health,
+        dual_boot_pair,
+        security_footer: SECURITY_FOOTER.to_string(),
+        card,
+    }
+}
+
+fn seed_from_manifest(
+    manifest: &AutarkyManifest,
+    local_spoke_id: &SpokeId,
+    brain_mesh_addr: Option<MeshBindAddr>,
+) -> (
+    Vec<DeviceCardView>,
+    BTreeMap<String, DeviceDetailView>,
+    Vec<OpSecretRef>,
+) {
+    let mut binding_refs: Vec<OpSecretRef> = manifest.secrets.values().cloned().collect();
+    binding_refs.sort_by_key(OpSecretRef::canonical_uri);
+    let binding_views: Vec<SecretBindingHealthView> = binding_refs
+        .iter()
+        .map(|r| SecretBindingHealthView {
+            ref_uri: r.canonical_uri(),
+            healthy: false,
+            rate_limit_remaining: None,
+        })
+        .collect();
+
+    let mut cards = Vec::with_capacity(manifest.spokes.len());
+    let mut details = BTreeMap::new();
+
+    for spoke in manifest.spokes.values() {
+        let is_local = spoke.id == *local_spoke_id;
+        let class = class_for_os(spoke.os, spoke.id.as_str());
+        let tier = tier_for_class(class);
+        let mesh_ip = if is_local {
+            brain_mesh_addr.map(|addr| addr.ip().ipv4().to_string())
+        } else {
+            None
+        }
+        .or_else(|| {
+            if manifest.hub.host_spoke_id == spoke.id {
+                Some(manifest.hub.host.ipv4().to_string())
+            } else if manifest
+                .compute
+                .as_ref()
+                .is_some_and(|c| c.spoke_id == spoke.id)
+            {
+                manifest.compute.as_ref().map(|c| c.host.ipv4().to_string())
+            } else if manifest
+                .deskflow
+                .as_ref()
+                .is_some_and(|d| d.server_spoke_id == spoke.id)
+            {
+                manifest
+                    .deskflow
+                    .as_ref()
+                    .and_then(|d| MeshIpAddr::parse(&d.server_host).ok())
+                    .map(|ip| ip.ipv4().to_string())
+            } else {
+                None
+            }
+        });
+        let route_policy = if mesh_ip.is_some() {
+            RoutePolicy::Automatic {
+                prefer: RoutePreference::CloudflareOneFirst,
+            }
+        } else {
+            RoutePolicy::Automatic {
+                prefer: RoutePreference::LocalFirst,
+            }
+        };
+        let mut card = DeviceCardView {
+            id: spoke.id.clone(),
+            name: spoke.id.as_str().to_string(),
+            class,
+            tier,
+            online: is_local,
+            mesh_ip,
+            local_host: Some(format!("{}.local", spoke.id.as_str())),
+            active_transport: String::new(),
+            route_policy,
+            latency_ms: None,
+            active_orca_sessions: 0,
+            evaristo_active: is_local,
+        };
+        card.active_transport = transport_label(&card);
+        let detail = default_detail(
+            card.clone(),
+            spoke.dual_boot_pair.clone(),
+            binding_views.clone(),
+        );
+        details.insert(card.id.as_str().to_string(), detail);
+        cards.push(card);
+    }
+
+    (cards, details, binding_refs)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RegistrySnapshot {
+    version: u64,
+    theme: ThemePreset,
+    library: Vec<DeviceCardView>,
+    details: BTreeMap<String, DeviceDetailView>,
+    roster: FleetRoster,
+}
+
+enum RegistryCmd {
+    SetRoute {
+        spoke_id: SpokeId,
+        route: RoutePolicy,
+        reply: oneshot::Sender<Option<Vec<DeviceCardView>>>,
+    },
+    SetTheme {
+        theme: ThemePreset,
+        reply: oneshot::Sender<()>,
+    },
+    FocusNode {
+        spoke_id: SpokeId,
+        reply: oneshot::Sender<Option<Vec<DeviceCardView>>>,
+    },
+    AddDevice {
+        card: DeviceCardView,
+        secret_health: Vec<SecretBindingHealthView>,
+        reply: oneshot::Sender<Vec<DeviceCardView>>,
+    },
+    UpsertPeerOnline {
+        spoke_id: SpokeId,
+        tier: DeviceTier,
+        mesh_ip: Option<MeshIpAddr>,
+        secret_health: Vec<SecretBindingHealthView>,
+        reply: oneshot::Sender<Vec<DeviceCardView>>,
+    },
+    UpdatePeerOnline {
+        spoke_id: SpokeId,
+        online: bool,
+        mesh_ip: Option<MeshIpAddr>,
+        reply: oneshot::Sender<Option<Vec<DeviceCardView>>>,
+    },
+    IssuePair {
+        class: DeviceClass,
+        reply: oneshot::Sender<Option<(String, String)>>,
+    },
+    ApplySessionCounts {
+        counts: BTreeMap<String, u16>,
+    },
+}
+
+struct RegistryOwner {
+    snapshot: RegistrySnapshot,
+    tx_watch: watch::Sender<Arc<RegistrySnapshot>>,
+    ledger: PairTokenLedger,
+    brain_mesh_addr: Option<MeshBindAddr>,
+    brain_pubkey: [u8; 32],
+    local_spoke_id: SpokeId,
+    persist_tx: Option<watch::Sender<PersistedFleetState>>,
+    persisted: PersistedFleetState,
+}
+
+impl RegistryOwner {
+    fn bump_and_publish(&mut self) {
+        self.snapshot.version = self.snapshot.version.saturating_add(1);
+        self.snapshot.roster.generation = self.snapshot.version;
+        self.snapshot.roster.nodes = self
+            .snapshot
+            .library
+            .iter()
+            .map(|card| TopologyNode {
+                id: card.id.clone(),
+                display_name: card.name.clone(),
+                ordinal: extract_node_ordinal(card.id.as_str()),
+                aliases: vec![card.id.as_str().to_string(), card.name.clone()],
+                dual_boot_pair: self
+                    .snapshot
+                    .details
+                    .get(card.id.as_str())
+                    .and_then(|d| d.dual_boot_pair.clone()),
+                online: card.online,
+            })
+            .collect();
+        let _ = self.tx_watch.send(Arc::new(self.snapshot.clone()));
+    }
+
+    fn persist_if_configured(&self) {
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(self.persisted.clone());
+        }
+    }
+
+    fn handle(&mut self, cmd: RegistryCmd) {
+        match cmd {
+            RegistryCmd::SetRoute {
+                spoke_id,
+                route,
+                reply,
+            } => {
+                let mut found = false;
+                for card in &mut self.snapshot.library {
+                    if card.id == spoke_id {
+                        card.route_policy = route;
+                        card.active_transport = transport_label(card);
+                        if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
+                            detail.card = card.clone();
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    self.persisted
+                        .route_overrides
+                        .insert(spoke_id.as_str().to_string(), route);
+                    self.persist_if_configured();
+                    self.bump_and_publish();
+                    let _ = reply.send(Some(self.snapshot.library.clone()));
+                } else {
+                    let _ = reply.send(None);
+                }
+            }
+            RegistryCmd::SetTheme { theme, reply } => {
+                self.snapshot.theme = theme;
+                self.persisted.theme = Some(theme);
+                self.persist_if_configured();
+                self.bump_and_publish();
+                let _ = reply.send(());
+            }
+            RegistryCmd::FocusNode { spoke_id, reply } => {
+                let exists = self.snapshot.library.iter().any(|c| c.id == spoke_id);
+                if exists {
+                    for card in &mut self.snapshot.library {
+                        card.evaristo_active = card.id == spoke_id;
+                        if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
+                            detail.card = card.clone();
+                        }
+                    }
+                    self.bump_and_publish();
+                    let _ = reply.send(Some(self.snapshot.library.clone()));
+                } else {
+                    let _ = reply.send(None);
+                }
+            }
+            RegistryCmd::AddDevice {
+                card,
+                secret_health,
+                reply,
+            } => {
+                if let Some(existing) = self
+                    .snapshot
+                    .library
+                    .iter_mut()
+                    .find(|item| item.id == card.id)
+                {
+                    *existing = card.clone();
+                } else {
+                    self.snapshot.library.push(card.clone());
+                }
+                self.snapshot.details.insert(
+                    card.id.as_str().to_string(),
+                    default_detail(card.clone(), None, secret_health),
+                );
+                self.persisted.added_devices.retain(|d| d.id != card.id);
+                self.persisted.added_devices.push(card);
+                self.persist_if_configured();
+                self.bump_and_publish();
+                let _ = reply.send(self.snapshot.library.clone());
+            }
+            RegistryCmd::UpsertPeerOnline {
+                spoke_id,
+                tier,
+                mesh_ip,
+                secret_health,
+                reply,
+            } => {
+                if let Some(existing) = self
+                    .snapshot
+                    .library
+                    .iter_mut()
+                    .find(|item| item.id == spoke_id)
+                {
+                    existing.online = true;
+                    if let Some(ip) = mesh_ip {
+                        existing.mesh_ip = Some(ip.ipv4().to_string());
+                    }
+                    existing.active_transport = transport_label(existing);
+                    let updated = existing.clone();
+                    if let Some(detail) = self.snapshot.details.get_mut(spoke_id.as_str()) {
+                        detail.card = updated;
+                    }
+                } else {
+                    let class = class_for_paired_tier(tier);
+                    let mut card = DeviceCardView {
+                        id: spoke_id.clone(),
+                        name: spoke_id.as_str().to_string(),
+                        class,
+                        tier,
+                        online: true,
+                        mesh_ip: mesh_ip.map(|ip| ip.ipv4().to_string()),
+                        local_host: Some(format!("{}.local", spoke_id.as_str())),
+                        active_transport: String::new(),
+                        route_policy: RoutePolicy::Automatic {
+                            prefer: RoutePreference::CloudflareOneFirst,
+                        },
+                        latency_ms: None,
+                        active_orca_sessions: 0,
+                        evaristo_active: false,
+                    };
+                    card.active_transport = transport_label(&card);
+                    self.snapshot.details.insert(
+                        spoke_id.as_str().to_string(),
+                        default_detail(card.clone(), None, secret_health),
+                    );
+                    self.snapshot.library.push(card.clone());
+                    self.persisted.added_devices.retain(|d| d.id != card.id);
+                    self.persisted.added_devices.push(card);
+                    self.persist_if_configured();
+                }
+                self.bump_and_publish();
+                let _ = reply.send(self.snapshot.library.clone());
+            }
+            RegistryCmd::UpdatePeerOnline {
+                spoke_id,
+                online,
+                mesh_ip,
+                reply,
+            } => {
+                let mut changed = false;
+                for card in &mut self.snapshot.library {
+                    if card.id == spoke_id {
+                        let prev_online = card.online;
+                        let prev_mesh_ip = card.mesh_ip.clone();
+                        let prev_transport = card.active_transport.clone();
+                        card.online = online;
+                        if let Some(ip) = mesh_ip {
+                            card.mesh_ip = Some(ip.ipv4().to_string());
+                        }
+                        card.active_transport = transport_label(card);
+                        if card.online != prev_online
+                            || card.mesh_ip != prev_mesh_ip
+                            || card.active_transport != prev_transport
+                        {
+                            if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
+                                detail.card = card.clone();
+                            }
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+                if changed {
+                    self.bump_and_publish();
+                    let _ = reply.send(Some(self.snapshot.library.clone()));
+                } else {
+                    let _ = reply.send(None);
+                }
+            }
+            RegistryCmd::IssuePair { class, reply } => {
+                let Some(mesh_addr) = self.brain_mesh_addr else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                let tier = tier_for_class(class);
+                let invite = self.ledger.mint(
+                    mesh_addr,
+                    self.brain_pubkey,
+                    tier,
+                    Duration::from_secs(DEFAULT_PAIR_TTL_SECS),
+                    now_epoch_ms(),
+                );
+                let uri = invite.format();
+                let shell = build_pair_shell_command(class, &uri, self.local_spoke_id.as_str());
+                let _ = reply.send(Some((uri, shell)));
+            }
+            RegistryCmd::ApplySessionCounts { counts } => {
+                let mut changed = false;
+                for card in &mut self.snapshot.library {
+                    let next = counts.get(card.id.as_str()).copied().unwrap_or(0);
+                    if card.active_orca_sessions != next {
+                        card.active_orca_sessions = next;
+                        if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
+                            detail.card = card.clone();
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.bump_and_publish();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FleetRegistryActor {
+    cmd_tx: mpsc::Sender<RegistryCmd>,
+    watch_rx: watch::Receiver<Arc<RegistrySnapshot>>,
+    ledger: PairTokenLedger,
+}
+
+impl FleetRegistryActor {
+    pub fn spawn(
+        manifest: Option<&AutarkyManifest>,
+        brain_mesh_addr: Option<MeshBindAddr>,
+        brain_pubkey: [u8; 32],
+        local_spoke_id: &SpokeId,
+        state_dir: Option<&Path>,
+        ledger_override: Option<PairTokenLedger>,
+    ) -> (Self, Vec<OpSecretRef>) {
+        let state_path = state_dir.map(|dir| dir.join("fleet-state.json"));
+        let persisted = state_path
+            .as_deref()
+            .map(load_fleet_state)
+            .unwrap_or_default();
+
+        let (mut library, mut details, binding_refs) = match manifest {
+            Some(m) => seed_from_manifest(m, local_spoke_id, brain_mesh_addr),
+            None => (Vec::new(), BTreeMap::new(), Vec::new()),
+        };
+
+        let binding_views: Vec<SecretBindingHealthView> = binding_refs
+            .iter()
+            .map(|r| SecretBindingHealthView {
+                ref_uri: r.canonical_uri(),
+                healthy: false,
+                rate_limit_remaining: None,
+            })
+            .collect();
+
+        for added in &persisted.added_devices {
+            if !library.iter().any(|c| c.id == added.id) {
+                details.insert(
+                    added.id.as_str().to_string(),
+                    default_detail(added.clone(), None, binding_views.clone()),
+                );
+                library.push(added.clone());
+            }
+        }
+
+        for card in &mut library {
+            if let Some(override_policy) = persisted.route_overrides.get(card.id.as_str()) {
+                card.route_policy = *override_policy;
+                card.active_transport = transport_label(card);
+                if let Some(detail) = details.get_mut(card.id.as_str()) {
+                    detail.card = card.clone();
+                }
+            }
+        }
+
+        let theme = persisted.theme.unwrap_or(ThemePreset::TokyoNight);
+        let roster = FleetRoster {
+            generation: 1,
+            nodes: library
+                .iter()
+                .map(|card| TopologyNode {
+                    id: card.id.clone(),
+                    display_name: card.name.clone(),
+                    ordinal: extract_node_ordinal(card.id.as_str()),
+                    aliases: vec![card.id.as_str().to_string(), card.name.clone()],
+                    dual_boot_pair: details
+                        .get(card.id.as_str())
+                        .and_then(|d| d.dual_boot_pair.clone()),
+                    online: card.online,
+                })
+                .collect(),
+        };
+
+        let initial = Arc::new(RegistrySnapshot {
+            version: 1,
+            theme,
+            library,
+            details,
+            roster,
+        });
+
+        let persist_tx = state_path.map(|path| {
+            let (tx, mut rx) = watch::channel(persisted.clone());
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let latest = rx.borrow_and_update().clone();
+                    let target = path.clone();
+                    match tokio::task::spawn_blocking(move || persist_fleet_state(&target, &latest))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            eprintln!("failed to persist fleet state {}: {err:#}", path.display());
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "fleet state persistence task failed for {}: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            });
+            tx
+        });
+
+        let (tx_watch, watch_rx) = watch::channel(initial.clone());
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(64);
+        let ledger = ledger_override.unwrap_or_default();
+
+        let mut owner = RegistryOwner {
+            snapshot: (*initial).clone(),
+            tx_watch,
+            ledger: ledger.clone(),
+            brain_mesh_addr,
+            brain_pubkey,
+            local_spoke_id: local_spoke_id.clone(),
+            persist_tx,
+            persisted,
+        };
+
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                owner.handle(cmd);
+            }
+        });
+
+        (
+            Self {
+                cmd_tx,
+                watch_rx,
+                ledger,
+            },
+            binding_refs,
+        )
+    }
+
+    pub fn ledger(&self) -> PairTokenLedger {
+        self.ledger.clone()
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<RegistrySnapshot> {
+        self.watch_rx.borrow().clone()
+    }
+
+    pub async fn set_route(
+        &self,
+        spoke_id: SpokeId,
+        route: RoutePolicy,
+    ) -> Option<Vec<DeviceCardView>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RegistryCmd::SetRoute {
+                spoke_id,
+                route,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
+    pub async fn set_theme(&self, theme: ThemePreset) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(RegistryCmd::SetTheme { theme, reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    pub async fn focus_node(&self, spoke_id: SpokeId) -> Option<Vec<DeviceCardView>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RegistryCmd::FocusNode { spoke_id, reply })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
+    pub async fn add_device(
+        &self,
+        card: DeviceCardView,
+        secret_health: Vec<SecretBindingHealthView>,
+    ) -> Vec<DeviceCardView> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(RegistryCmd::AddDevice {
+                card,
+                secret_health,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return self.snapshot().library.clone();
+        }
+        rx.await
+            .unwrap_or_else(|_| self.snapshot().library.clone())
+    }
+
+    pub async fn upsert_peer_online(
+        &self,
+        spoke_id: SpokeId,
+        tier: DeviceTier,
+        mesh_ip: Option<MeshIpAddr>,
+        secret_health: Vec<SecretBindingHealthView>,
+    ) -> Vec<DeviceCardView> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(RegistryCmd::UpsertPeerOnline {
+                spoke_id,
+                tier,
+                mesh_ip,
+                secret_health,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return self.snapshot().library.clone();
+        }
+        rx.await
+            .unwrap_or_else(|_| self.snapshot().library.clone())
+    }
+
+    pub async fn update_peer_online(
+        &self,
+        spoke_id: SpokeId,
+        online: bool,
+        mesh_ip: Option<MeshIpAddr>,
+    ) -> Option<Vec<DeviceCardView>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RegistryCmd::UpdatePeerOnline {
+                spoke_id,
+                online,
+                mesh_ip,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
+    pub async fn issue_pair(&self, class: DeviceClass) -> Option<(String, String)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RegistryCmd::IssuePair { class, reply })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
+    pub async fn apply_session_counts(&self, counts: BTreeMap<String, u16>) {
+        let _ = self
+            .cmd_tx
+            .send(RegistryCmd::ApplySessionCounts { counts })
+            .await;
+    }
+}
+
+enum DiscoveryCmd {
+    Add {
+        candidate: NearbyCandidateView,
+        reply: oneshot::Sender<Vec<NearbyCandidateView>>,
+    },
+    ReplaceUsb {
+        usb_candidates: Vec<NearbyCandidateView>,
+        reply: oneshot::Sender<Option<Vec<NearbyCandidateView>>>,
+    },
+    Take {
+        candidate_id: String,
+        reply: oneshot::Sender<(Option<NearbyCandidateView>, Vec<NearbyCandidateView>)>,
+    },
+}
+
+#[derive(Clone)]
+pub struct DiscoveryActor {
+    cmd_tx: mpsc::Sender<DiscoveryCmd>,
+    watch_rx: watch::Receiver<Arc<Vec<NearbyCandidateView>>>,
+}
+
+impl DiscoveryActor {
+    pub fn spawn(initial: Vec<NearbyCandidateView>) -> Self {
+        Self::spawn_with_scanner(initial, None, None, None)
+    }
+
+    pub fn spawn_with_scanner(
+        initial: Vec<NearbyCandidateView>,
+        local_spoke_id: Option<SpokeId>,
+        events_tx: Option<broadcast::Sender<UiEvent>>,
+        scan_interval: Option<Duration>,
+    ) -> Self {
+        let (tx_watch, watch_rx) = watch::channel(Arc::new(initial.clone()));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+
+        tokio::spawn(async move {
+            let mut candidates = initial;
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    DiscoveryCmd::Add { candidate, reply } => {
+                        if let Some(existing) = candidates
+                            .iter_mut()
+                            .find(|c| c.candidate_id == candidate.candidate_id)
+                        {
+                            *existing = candidate;
+                        } else {
+                            candidates.push(candidate);
+                        }
+                        let _ = tx_watch.send(Arc::new(candidates.clone()));
+                        let _ = reply.send(candidates.clone());
+                    }
+                    DiscoveryCmd::ReplaceUsb {
+                        usb_candidates,
+                        reply,
+                    } => {
+                        let mut next: Vec<NearbyCandidateView> = candidates
+                            .iter()
+                            .filter(|c| c.source != DiscoverySource::UsbSerial)
+                            .cloned()
+                            .collect();
+                        next.extend(usb_candidates);
+                        if next != candidates {
+                            candidates = next;
+                            let _ = tx_watch.send(Arc::new(candidates.clone()));
+                            let _ = reply.send(Some(candidates.clone()));
+                        } else {
+                            let _ = reply.send(None);
+                        }
+                    }
+                    DiscoveryCmd::Take {
+                        candidate_id,
+                        reply,
+                    } => {
+                        let taken = candidates
+                            .iter()
+                            .position(|c| c.candidate_id == candidate_id)
+                            .map(|idx| candidates.remove(idx));
+                        if taken.is_some() {
+                            let _ = tx_watch.send(Arc::new(candidates.clone()));
+                        }
+                        let _ = reply.send((taken, candidates.clone()));
+                    }
+                }
+            }
+        });
+
+        let actor = Self { cmd_tx, watch_rx };
+
+        if let (Some(spoke_id), Some(interval)) = (local_spoke_id, scan_interval) {
+            let scanner_actor = actor.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                loop {
+                    ticker.tick().await;
+                    let bridge_spoke = spoke_id.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        McuBridge::scan_usb_serial_ports()
+                            .into_iter()
+                            .map(|desc| NearbyCandidateView {
+                                candidate_id: format!("usb-{}", sanitize_candidate_id(&desc.label)),
+                                source: DiscoverySource::UsbSerial,
+                                suggested_name: desc.label,
+                                class: DeviceClass::Microcontroller,
+                                endpoint_hint: desc.port.as_str().to_string(),
+                                bridge_spoke: Some(bridge_spoke.clone()),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    if let Some(updated) = scanner_actor.replace_usb_candidates(found).await {
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(UiEvent::NearbyUpdated {
+                                candidates: updated,
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        actor
+    }
+
+    pub fn snapshot(&self) -> Arc<Vec<NearbyCandidateView>> {
+        self.watch_rx.borrow().clone()
+    }
+
+    pub async fn add_candidate(&self, candidate: NearbyCandidateView) -> Vec<NearbyCandidateView> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DiscoveryCmd::Add { candidate, reply })
+            .await
+            .is_err()
+        {
+            return (*self.snapshot()).clone();
+        }
+        rx.await.unwrap_or_else(|_| (*self.snapshot()).clone())
+    }
+
+    pub async fn replace_usb_candidates(
+        &self,
+        usb_candidates: Vec<NearbyCandidateView>,
+    ) -> Option<Vec<NearbyCandidateView>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DiscoveryCmd::ReplaceUsb {
+                usb_candidates,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()?
+    }
+
+    pub async fn take_candidate(
+        &self,
+        candidate_id: String,
+    ) -> (Option<NearbyCandidateView>, Vec<NearbyCandidateView>) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DiscoveryCmd::Take {
+                candidate_id,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return (None, (*self.snapshot()).clone());
+        }
+        rx.await
+            .unwrap_or_else(|_| (None, (*self.snapshot()).clone()))
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionHubActor {
+    watch_rx: watch::Receiver<Arc<Vec<SessionSummaryView>>>,
+}
+
+impl SessionHubActor {
+    pub fn spawn(
+        fleet: Option<Arc<AgentFleet>>,
+        kill_switch: KillSwitchLatch,
+        registry: FleetRegistryActor,
+        events_tx: broadcast::Sender<UiEvent>,
+        poll_interval: Duration,
+    ) -> Self {
+        let (tx_watch, watch_rx) = watch::channel(Arc::new(Vec::new()));
+
+        if let Some(fleet) = fleet {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(poll_interval);
+                loop {
+                    ticker.tick().await;
+                    if kill_switch.is_halted() {
+                        continue;
+                    }
+                    let merged = fleet.merged_sessions().await;
+                    let mut counts: BTreeMap<String, u16> = BTreeMap::new();
+                    for session in &merged.sessions {
+                        let entry = counts
+                            .entry(session.spoke_id.as_str().to_string())
+                            .or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    let snapshot = Arc::new(merged.sessions.clone());
+                    let _ = tx_watch.send(snapshot);
+                    let _ = events_tx.send(UiEvent::SessionsUpdated {
+                        sessions: merged.sessions,
+                    });
+                    registry.apply_session_counts(counts).await;
+                }
+            });
+        }
+
+        Self { watch_rx }
+    }
+
+    pub fn snapshot(&self) -> Arc<Vec<SessionSummaryView>> {
+        self.watch_rx.borrow().clone()
+    }
+}
+
+#[derive(Clone)]
+struct TurnExecutorContext {
+    kill_switch: KillSwitchLatch,
+    registry: FleetRegistryActor,
+    decisions: Option<Arc<DecisionEngine>>,
+    orca_provider: Option<Arc<OrcaProvider>>,
+    mesh_handle: Option<Weak<MeshServerHandle>>,
+    redactor: SecretRedactor,
+    events_tx: broadcast::Sender<UiEvent>,
+}
+
+impl TurnExecutorContext {
+    async fn decide_and_execute(
+        &self,
+        scrubbed: &ScrubbedText,
+        emitted: &mut Vec<UiEvent>,
+    ) -> String {
+        let roster = self.registry.snapshot().roster.clone();
+        match &self.decisions {
+            Some(engine) => match engine.decide(scrubbed, &roster).await {
+                Ok(DecisionOutcome::Execute { intent, target, .. }) => {
+                    self.execute_decision_intent(intent, target, scrubbed, emitted)
+                        .await
+                }
+                Ok(DecisionOutcome::Clarify { candidates, .. }) => {
+                    format!("clarify:{candidates:?}")
+                }
+                Ok(DecisionOutcome::Abstain { .. }) => "abstain".to_string(),
+                Err(_) => "decision_unavailable".to_string(),
+            },
+            None => "broadcast_queued".to_string(),
+        }
+    }
+
+    async fn execute_decision_intent(
+        &self,
+        intent: FleetIntent,
+        target: Option<SpokeId>,
+        instruction: &ScrubbedText,
+        emitted: &mut Vec<UiEvent>,
+    ) -> String {
+        match intent {
+            FleetIntent::HaltAutomation => {
+                let state = self.kill_switch.trip(HaltSource::VoiceCommand);
+                if let Some(mesh) = self.mesh_handle.as_ref().and_then(Weak::upgrade) {
+                    mesh.broadcast_halt(HaltSource::VoiceCommand, state.epoch);
+                }
+                emitted.push(UiEvent::KillSwitchChanged { state });
+                emitted.push(UiEvent::VoiceStateChanged {
+                    listening: false,
+                    speaking: false,
+                });
+                "halt_automation".to_string()
+            }
+            FleetIntent::FocusNode => match target {
+                Some(spoke_id) => {
+                    if let Some(devices) = self.registry.focus_node(spoke_id.clone()).await {
+                        emitted.push(UiEvent::LibraryUpdated { devices });
+                        format!("focus_node:{}", spoke_id.as_str())
+                    } else {
+                        format!("focus_node_missing:{}", spoke_id.as_str())
+                    }
+                }
+                None => "focus_node:unresolved".to_string(),
+            },
+            FleetIntent::CheckTests | FleetIntent::InspectLogs | FleetIntent::StatusSummary => {
+                match &self.orca_provider {
+                    Some(orca) => {
+                        match orca
+                            .execute_intent(intent, target.as_ref(), instruction)
+                            .await
+                        {
+                            Ok(summary) => summary.as_str().to_string(),
+                            Err(err) => {
+                                let scrubbed = self.redactor.scrub(&err.to_string());
+                                format!("{intent:?}:unavailable ({})", scrubbed.as_str())
+                            }
+                        }
+                    }
+                    None => format!("{intent:?}:orca_unconfigured"),
+                }
+            }
+            FleetIntent::SyncGit => "sync_git:phase_2_unimplemented".to_string(),
+            FleetIntent::ScreenTriageActionable => "screen_triage:phase_2_unimplemented".to_string(),
+        }
+    }
+}
+
+pub fn detect_spoken_lang(text: &str) -> SpokenLang {
+    if text
+        .chars()
+        .any(|c| matches!(c, 'á' | 'é' | 'í' | 'ó' | 'ú' | 'ñ' | 'ü' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú' | 'Ñ' | 'Ü' | '¿' | '¡'))
+    {
+        return SpokenLang::Es;
+    }
+    const ES_KEYWORDS: &[&str] = &[
+        "revisa",
+        "revisar",
+        "nodo",
+        "deten",
+        "detener",
+        "detente",
+        "para",
+        "parar",
+        "sincroniza",
+        "sincronizar",
+        "enfoca",
+        "enfocar",
+        "registros",
+        "pruebas",
+        "estado",
+        "resumen",
+        "hola",
+        "los",
+        "las",
+        "en",
+        "el",
+        "la",
+        "por",
+        "favor",
+        "todo",
+        "ahora",
+    ];
+    let has_es_word = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|word| {
+            let lower = word.to_ascii_lowercase();
+            ES_KEYWORDS.contains(&lower.as_str())
+        });
+    if has_es_word {
+        SpokenLang::Es
+    } else {
+        SpokenLang::En
+    }
+}
+
+fn short_confirmation_for_outcome(outcome_label: &str, lang: SpokenLang) -> String {
+    if let Some(spoke) = outcome_label.strip_prefix("focus_node:") {
+        if spoke != "unresolved" {
+            return match lang {
+                SpokenLang::En => format!("Focused {spoke}."),
+                SpokenLang::Es => format!("Enfocado {spoke}."),
+            };
+        }
+        return match lang {
+            SpokenLang::En => "Which node should I focus?".to_string(),
+            SpokenLang::Es => "Que nodo debo enfocar?".to_string(),
+        };
+    }
+    if outcome_label.starts_with("clarify:") {
+        return match lang {
+            SpokenLang::En => "Which node did you mean?".to_string(),
+            SpokenLang::Es => "A que nodo te refieres?".to_string(),
+        };
+    }
+    match (outcome_label, lang) {
+        ("halt_automation", SpokenLang::En) => "Halt active.".to_string(),
+        ("halt_automation", SpokenLang::Es) => "Paro activo.".to_string(),
+        ("abstain", SpokenLang::En) => "Could you repeat that?".to_string(),
+        ("abstain", SpokenLang::Es) => "Puedes repetir eso?".to_string(),
+        ("decision_unavailable", SpokenLang::En) => "Decision engine unavailable.".to_string(),
+        ("decision_unavailable", SpokenLang::Es) => "Motor de decisiones no disponible.".to_string(),
+        ("broadcast_queued", SpokenLang::En) => "Command received.".to_string(),
+        ("broadcast_queued", SpokenLang::Es) => "Comando recibido.".to_string(),
+        ("sync_git:phase_2_unimplemented", SpokenLang::En) => {
+            "Git sync arrives in phase two.".to_string()
+        }
+        ("sync_git:phase_2_unimplemented", SpokenLang::Es) => {
+            "La sincronizacion git llega en la fase dos.".to_string()
+        }
+        ("screen_triage:phase_2_unimplemented", SpokenLang::En) => {
+            "Screen triage arrives in phase two.".to_string()
+        }
+        ("screen_triage:phase_2_unimplemented", SpokenLang::Es) => {
+            "El triaje de pantalla llega en la fase dos.".to_string()
+        }
+        (_, SpokenLang::En) => "Done.".to_string(),
+        (_, SpokenLang::Es) => "Listo.".to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceActorState {
+    listening: bool,
+    speaking: bool,
+    next_turn_id: u64,
+    turns: VecDeque<TurnSummary>,
+}
+
+enum VoiceCmd {
+    SetListening {
+        listening: bool,
+        reply: oneshot::Sender<(bool, bool)>,
+    },
+    SetSpeaking {
+        speaking: bool,
+        reply: oneshot::Sender<(bool, bool)>,
+    },
+    AllocTurnId {
+        min_epoch: u64,
+        reply: oneshot::Sender<TurnId>,
+    },
+    ForceStop,
+    RecordTurnWithId {
+        turn_id: TurnId,
+        text: ScrubbedText,
+        outcome_label: String,
+        latency_ms: u32,
+        reply: oneshot::Sender<TurnSummary>,
+    },
+    RecordTurn {
+        text: ScrubbedText,
+        outcome_label: String,
+        latency_ms: u32,
+        reply: oneshot::Sender<TurnSummary>,
+    },
+}
+
+#[derive(Clone)]
+pub struct VoiceTurnActor {
+    cmd_tx: mpsc::Sender<VoiceCmd>,
+    watch_rx: watch::Receiver<Arc<VoiceActorState>>,
+    voice_runtime: Arc<Mutex<Option<VoiceRuntime>>>,
+    voice_handle: Option<VoiceHandle>,
+    cpal_output: Arc<Mutex<Option<CpalOutputHandle>>>,
+    speaking_flag: Arc<AtomicBool>,
+    speaking_until_ms: Arc<AtomicU64>,
+    barge_in_rms_threshold: f32,
+    toggle_lock: Arc<AsyncMutex<()>>,
+    mic_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    mic_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    mic_forward_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    turn_ctx: Option<TurnExecutorContext>,
+}
+
+fn process_mic_chunk(
+    pcm_buf: &[f32],
+    vad: &mut VadUtteranceDetector,
+    speaking_flag: &AtomicBool,
+    speaking_until_ms: &AtomicU64,
+    now_ms: u64,
+    barge_in_rms_threshold: f32,
+    voice_handle: &VoiceHandle,
+) -> Option<Vec<f32>> {
+    let actively_speaking = speaking_flag.load(Ordering::Acquire)
+        || now_ms < speaking_until_ms.load(Ordering::Acquire);
+    if actively_speaking {
+        let rms = autarky_runtime::voice::chunk_rms(pcm_buf);
+        if rms < barge_in_rms_threshold {
+            vad.reset();
+            return None;
+        }
+        speaking_until_ms.store(0, Ordering::Release);
+        speaking_flag.store(false, Ordering::Release);
+        let next_epoch = voice_handle.active_turn().0.saturating_add(1);
+        voice_handle.interrupt_barge_in(TurnId(next_epoch));
+        vad.reset();
+    }
+    match vad.push_chunk(pcm_buf) {
+        VadAction::SpeechStarted => None,
+        VadAction::UtteranceReady(pcm) => Some(pcm),
+        VadAction::None => None,
+    }
+}
+
+fn update_speaking_drain_window(
+    speaking_until_ms: &AtomicU64,
+    voice_handle: Option<&VoiceHandle>,
+    turn_id: TurnId,
+    pushed_samples: usize,
+    halted_or_cancelled: bool,
+    now_ms: u64,
+) {
+    let turn_still_current = voice_handle.is_some_and(|h| h.sink().is_turn_current(turn_id));
+    if halted_or_cancelled || !turn_still_current || pushed_samples == 0 {
+        speaking_until_ms.store(0, Ordering::Release);
+        return;
+    }
+    let drain_ms = ((pushed_samples as u64).saturating_mul(1_000)
+        / u64::from(autarky_runtime::voice::KOKORO_SAMPLE_RATE_HZ))
+    .min(MAX_SPEAKING_DRAIN_WINDOW_MS);
+    if drain_ms == 0 {
+        speaking_until_ms.store(0, Ordering::Release);
+    } else {
+        speaking_until_ms.store(now_ms.saturating_add(drain_ms), Ordering::Release);
+    }
+}
+
+impl VoiceTurnActor {
+    fn spawn(
+        voice_runtime: Option<VoiceRuntime>,
+        cpal_output: Option<CpalOutputHandle>,
+        turn_ctx: Option<TurnExecutorContext>,
+    ) -> Self {
+        let voice_handle = voice_runtime.as_ref().map(VoiceRuntime::handle);
+        let initial = Arc::new(VoiceActorState {
+            listening: false,
+            speaking: false,
+            next_turn_id: 1,
+            turns: VecDeque::new(),
+        });
+        let (tx_watch, watch_rx) = watch::channel(initial.clone());
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(64);
+        let speaking_flag = Arc::new(AtomicBool::new(false));
+        let speaking_until_ms = Arc::new(AtomicU64::new(0));
+        let speaking_for_actor = Arc::clone(&speaking_flag);
+        let speaking_until_for_actor = Arc::clone(&speaking_until_ms);
+
+        tokio::spawn(async move {
+            let mut state = (*initial).clone();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    VoiceCmd::SetListening { listening, reply } => {
+                        state.listening = listening;
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                        let _ = reply.send((state.listening, state.speaking));
+                    }
+                    VoiceCmd::SetSpeaking { speaking, reply } => {
+                        state.speaking = speaking;
+                        speaking_for_actor.store(speaking, Ordering::Release);
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                        let _ = reply.send((state.listening, state.speaking));
+                    }
+                    VoiceCmd::AllocTurnId { min_epoch, reply } => {
+                        let chosen = state.next_turn_id.max(min_epoch).max(1);
+                        state.next_turn_id = chosen.saturating_add(1);
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                        let _ = reply.send(TurnId(chosen));
+                    }
+                    VoiceCmd::ForceStop => {
+                        state.listening = false;
+                        state.speaking = false;
+                        speaking_for_actor.store(false, Ordering::Release);
+                        speaking_until_for_actor.store(0, Ordering::Release);
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                    }
+                    VoiceCmd::RecordTurnWithId {
+                        turn_id,
+                        text,
+                        outcome_label,
+                        latency_ms,
+                        reply,
+                    } => {
+                        let summary = TurnSummary {
+                            turn_id,
+                            transcript: text,
+                            outcome_label,
+                            latency_ms,
+                        };
+                        state.next_turn_id = state.next_turn_id.max(turn_id.0.saturating_add(1));
+                        state.turns.push_front(summary.clone());
+                        while state.turns.len() > MAX_RECENT_TURNS {
+                            state.turns.pop_back();
+                        }
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                        let _ = reply.send(summary);
+                    }
+                    VoiceCmd::RecordTurn {
+                        text,
+                        outcome_label,
+                        latency_ms,
+                        reply,
+                    } => {
+                        let summary = TurnSummary {
+                            turn_id: TurnId(state.next_turn_id),
+                            transcript: text,
+                            outcome_label,
+                            latency_ms,
+                        };
+                        state.next_turn_id = state.next_turn_id.saturating_add(1);
+                        state.turns.push_front(summary.clone());
+                        while state.turns.len() > MAX_RECENT_TURNS {
+                            state.turns.pop_back();
+                        }
+                        let _ = tx_watch.send(Arc::new(state.clone()));
+                        let _ = reply.send(summary);
+                    }
+                }
+            }
+        });
+
+        Self {
+            cmd_tx,
+            watch_rx,
+            voice_runtime: Arc::new(Mutex::new(voice_runtime)),
+            voice_handle,
+            cpal_output: Arc::new(Mutex::new(cpal_output)),
+            speaking_flag,
+            speaking_until_ms,
+            barge_in_rms_threshold: autarky_runtime::voice::DEFAULT_BARGE_IN_RMS_THRESHOLD,
+            toggle_lock: Arc::new(AsyncMutex::new(())),
+            mic_stop: Arc::new(Mutex::new(None)),
+            mic_thread: Arc::new(Mutex::new(None)),
+            mic_forward_task: Arc::new(Mutex::new(None)),
+            turn_ctx,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<VoiceActorState> {
+        self.watch_rx.borrow().clone()
+    }
+
+    fn stop_mic_capture_signal(&self) {
+        if let Ok(mut guard) = self.mic_stop.lock() {
+            if let Some(flag) = guard.take() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    async fn join_mic_capture(&self) {
+        self.stop_mic_capture_signal();
+        let thread = self.mic_thread.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(handle) = thread {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        let forward_task = self
+            .mic_forward_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(task) = forward_task {
+            let _ = task.await;
+        }
+    }
+
+    pub async fn drive_utterance_loop(&self, mut utterance_rx: mpsc::Receiver<Vec<f32>>) {
+        while let Some(pcm) = utterance_rx.recv().await {
+            if self
+                .voice_handle
+                .as_ref()
+                .is_some_and(VoiceHandle::is_halted)
+            {
+                continue;
+            }
+            let _ = self.process_utterance_pcm(&pcm).await;
+        }
+    }
+
+    async fn set_listening(&self, listening: bool) -> (bool, bool) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(VoiceCmd::SetListening { listening, reply })
+            .await
+            .is_err()
+        {
+            return (false, false);
+        }
+        rx.await.unwrap_or((false, false))
+    }
+
+    async fn set_speaking(&self, speaking: bool) -> (bool, bool) {
+        self.speaking_flag.store(speaking, Ordering::Release);
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(VoiceCmd::SetSpeaking { speaking, reply })
+            .await
+            .is_err()
+        {
+            return (false, false);
+        }
+        rx.await.unwrap_or((false, false))
+    }
+
+    async fn alloc_turn_id(&self) -> Option<TurnId> {
+        let min_epoch = self
+            .voice_handle
+            .as_ref()
+            .map(|h| h.active_turn().0.saturating_add(1))
+            .unwrap_or(1);
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VoiceCmd::AllocTurnId { min_epoch, reply })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    fn emit_error(&self, raw: &str) {
+        if let Some(ctx) = &self.turn_ctx {
+            let _ = ctx.events_tx.send(UiEvent::Error {
+                message: ctx.redactor.scrub(raw),
+            });
+        }
+    }
+
+    pub async fn toggle_mic(&self, halted: bool) -> (bool, bool) {
+        let _toggle_guard = self.toggle_lock.lock().await;
+        if halted {
+            self.force_stop_now();
+            self.join_mic_capture().await;
+            return (false, false);
+        }
+        let currently_listening = self.snapshot().listening;
+        if currently_listening {
+            self.join_mic_capture().await;
+            return self.set_listening(false).await;
+        }
+        let Some(voice_handle) = self.voice_handle.clone() else {
+            eprintln!("mic toggle unavailable: voice runtime is disabled (start brain with --voice)");
+            self.emit_error("voice runtime disabled; restart brain with --voice");
+            return self.set_listening(false).await;
+        };
+
+        self.join_mic_capture().await;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop_flag);
+        let speaking_for_thread = Arc::clone(&self.speaking_flag);
+        let speaking_until_for_thread = Arc::clone(&self.speaking_until_ms);
+        let barge_in_rms_threshold = self.barge_in_rms_threshold;
+        let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
+        let (utterance_tx, utterance_rx) = mpsc::channel::<Vec<f32>>(8);
+
+        if let Ok(mut guard) = self.mic_stop.lock() {
+            *guard = Some(Arc::clone(&stop_flag));
+        }
+
+        let spawn_res = std::thread::Builder::new()
+            .name("autarky-mic-capture".to_string())
+            .spawn(move || {
+                let mut mic = match MicCaptureStream::start_cpal_input() {
+                    Ok(stream) => {
+                        let _ = open_tx.send(Ok(()));
+                        stream
+                    }
+                    Err(err) => {
+                        let _ = open_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let mut vad = VadUtteranceDetector::new(VadConfig::default());
+                let mut pcm_buf = Vec::with_capacity(1_600);
+                while !stop_for_thread.load(Ordering::Acquire) && !voice_handle.is_halted() {
+                    pcm_buf.clear();
+                    mic.drain_samples(&mut pcm_buf);
+                    if !pcm_buf.is_empty() {
+                        if let Some(pcm) = process_mic_chunk(
+                            &pcm_buf,
+                            &mut vad,
+                            &speaking_for_thread,
+                            &speaking_until_for_thread,
+                            monotonic_now_ms(),
+                            barge_in_rms_threshold,
+                            &voice_handle,
+                        ) {
+                            let _ = utterance_tx.try_send(pcm);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+
+        let thread_handle = match spawn_res {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.stop_mic_capture_signal();
+                eprintln!("failed to spawn mic capture thread: {err}");
+                self.emit_error(&format!("failed to start microphone capture: {err}"));
+                return self.set_listening(false).await;
+            }
+        };
+        if let Ok(mut guard) = self.mic_thread.lock() {
+            *guard = Some(thread_handle);
+        }
+
+        match open_rx.await {
+            Ok(Ok(())) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    self.join_mic_capture().await;
+                    return self.set_listening(false).await;
+                }
+                let actor = self.clone();
+                let forward_task = tokio::spawn(async move {
+                    actor.drive_utterance_loop(utterance_rx).await;
+                });
+                if let Ok(mut guard) = self.mic_forward_task.lock() {
+                    *guard = Some(forward_task);
+                }
+                self.set_listening(true).await
+            }
+            Ok(Err(err)) => {
+                self.join_mic_capture().await;
+                eprintln!("microphone capture unavailable: {err}");
+                self.emit_error(&format!("microphone unavailable: {err}"));
+                self.set_listening(false).await
+            }
+            Err(_) => {
+                self.join_mic_capture().await;
+                eprintln!("microphone capture thread exited unexpectedly");
+                self.emit_error("microphone capture thread exited unexpectedly");
+                self.set_listening(false).await
+            }
+        }
+    }
+
+    pub fn force_stop_now(&self) {
+        self.stop_mic_capture_signal();
+        self.speaking_flag.store(false, Ordering::Release);
+        self.speaking_until_ms.store(0, Ordering::Release);
+        let _ = self.cmd_tx.try_send(VoiceCmd::ForceStop);
+    }
+
+    pub async fn record_turn(
+        &self,
+        transcript: ScrubbedText,
+        outcome_label: String,
+        latency_ms: u32,
+    ) -> Option<TurnSummary> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VoiceCmd::RecordTurn {
+                text: transcript,
+                outcome_label,
+                latency_ms,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    async fn record_turn_with_id(
+        &self,
+        turn_id: TurnId,
+        transcript: ScrubbedText,
+        outcome_label: String,
+        latency_ms: u32,
+    ) -> Option<TurnSummary> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(VoiceCmd::RecordTurnWithId {
+                turn_id,
+                text: transcript,
+                outcome_label,
+                latency_ms,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    pub async fn process_utterance_pcm(&self, pcm_16k: &[f32]) -> Option<TurnSummary> {
+        let ctx = self.turn_ctx.as_ref()?;
+        if pcm_16k.is_empty() || ctx.kill_switch.is_halted() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let turn_id = self.alloc_turn_id().await?;
+
+        let pcm_owned = pcm_16k.to_vec();
+        let runtime_slot = Arc::clone(&self.voice_runtime);
+        let stt_result = tokio::task::spawn_blocking(move || {
+            let mut guard = runtime_slot.lock().ok()?;
+            let runtime = guard.as_mut()?;
+            Some(runtime.transcribe(turn_id, SpokenLang::En, &pcm_owned))
+        })
+        .await;
+
+        let stt_result = match stt_result {
+            Ok(Some(res)) => res,
+            Ok(None) => return None,
+            Err(err) => {
+                let scrubbed = ctx.redactor.scrub(&format!("voice stt task failed: {err}"));
+                eprintln!("{}", scrubbed.as_str());
+                let _ = ctx.events_tx.send(UiEvent::Error { message: scrubbed });
+                return None;
+            }
+        };
+
+        let transcript = match stt_result {
+            Ok(VoiceEvent::UtteranceReady { transcript, .. }) => transcript,
+            Ok(VoiceEvent::Halted { .. }) => return None,
+            Err(err) => {
+                let scrubbed = ctx.redactor.scrub(&format!("voice transcribe failed: {err}"));
+                eprintln!("{}", scrubbed.as_str());
+                let _ = ctx.events_tx.send(UiEvent::Error { message: scrubbed });
+                return None;
+            }
+        };
+        if transcript.as_str().trim().is_empty() {
+            return None;
+        }
+
+        let reply_lang = detect_spoken_lang(transcript.as_str());
+        let mut emitted = Vec::new();
+        let outcome_label = ctx.decide_and_execute(&transcript, &mut emitted).await;
+        let halted_now = ctx.kill_switch.is_halted() || outcome_label == "halt_automation";
+        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let turn = self
+            .record_turn_with_id(turn_id, transcript, outcome_label.clone(), latency_ms)
+            .await?;
+        emitted.push(UiEvent::TurnRecorded { turn: turn.clone() });
+        for ev in emitted {
+            let _ = ctx.events_tx.send(ev);
+        }
+        if halted_now {
+            self.force_stop_now();
+            return Some(turn);
+        }
+
+        let (listening, _) = self.set_speaking(true).await;
+        let _ = ctx.events_tx.send(UiEvent::VoiceStateChanged {
+            listening,
+            speaking: true,
+        });
+
+        let confirmation = ctx
+            .redactor
+            .scrub(&short_confirmation_for_outcome(&outcome_label, reply_lang));
+        let runtime_slot = Arc::clone(&self.voice_runtime);
+        let speak_result = tokio::task::spawn_blocking(move || {
+            let mut guard = runtime_slot.lock().ok()?;
+            let runtime = guard.as_mut()?;
+            Some(runtime.speak(turn_id, reply_lang, &confirmation))
+        })
+        .await;
+        match speak_result {
+            Ok(Some(Ok(report))) => {
+                let halted_or_cancelled =
+                    report.halted || report.cancelled || ctx.kill_switch.is_halted();
+                update_speaking_drain_window(
+                    &self.speaking_until_ms,
+                    self.voice_handle.as_ref(),
+                    turn_id,
+                    report.pushed_samples,
+                    halted_or_cancelled,
+                    monotonic_now_ms(),
+                );
+            }
+            Ok(Some(Err(err))) => {
+                self.speaking_until_ms.store(0, Ordering::Release);
+                let scrubbed = ctx.redactor.scrub(&format!("voice speak failed: {err}"));
+                eprintln!("{}", scrubbed.as_str());
+                let _ = ctx.events_tx.send(UiEvent::Error { message: scrubbed });
+            }
+            Err(err) => {
+                self.speaking_until_ms.store(0, Ordering::Release);
+                let scrubbed = ctx.redactor.scrub(&format!("voice tts task failed: {err}"));
+                eprintln!("{}", scrubbed.as_str());
+                let _ = ctx.events_tx.send(UiEvent::Error { message: scrubbed });
+            }
+            Ok(None) => {
+                self.speaking_until_ms.store(0, Ordering::Release);
+            }
+        }
+
+        let (listening_after, _) = self.set_speaking(false).await;
+        let _ = ctx.events_tx.send(UiEvent::VoiceStateChanged {
+            listening: listening_after,
+            speaking: false,
+        });
+
+        Some(turn)
+    }
+
+    pub async fn shutdown(&self) {
+        self.force_stop_now();
+        self.join_mic_capture().await;
+        let runtime_slot = Arc::clone(&self.voice_runtime);
+        let _ = tokio::task::spawn_blocking(move || {
+            let taken = runtime_slot.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(runtime) = taken {
+                let _ = runtime.shutdown();
+            }
+        })
+        .await;
+        if let Ok(mut guard) = self.cpal_output.lock() {
+            guard.take();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SecretPlaneActor {
+    watch_rx: watch::Receiver<Arc<SecretPlaneStatus>>,
+}
+
+impl SecretPlaneActor {
+    pub fn spawn(
+        vault_name: String,
+        bindings: Vec<OpSecretRef>,
+        vault: Option<Arc<SecretVault>>,
+        events_tx: Option<broadcast::Sender<UiEvent>>,
+        enable_refresh: bool,
+        refresh_interval: Duration,
+    ) -> Self {
+        let initial = build_secret_plane_status(&vault_name, &bindings, false);
+        let (tx_watch, watch_rx) = watch::channel(Arc::new(initial.clone()));
+
+        if enable_refresh {
+            tokio::spawn(async move {
+                let mut last = initial;
+                let mut ticker = tokio::time::interval(refresh_interval);
+                loop {
+                    ticker.tick().await;
+                    let ssh = SecretVault::probe_ssh_agent();
+                    let healthy = match &vault {
+                        Some(v) => v.health_check().await.unwrap_or(false),
+                        None => false,
+                    };
+                    let next = SecretPlaneStatus {
+                        backend: "op-cli".to_string(),
+                        vault_name: vault_name.clone(),
+                        ssh_agent_detected: ssh.available,
+                        rate_limit_remaining: None,
+                        bindings: bindings
+                            .iter()
+                            .map(|r| SecretBindingHealthView {
+                                ref_uri: r.canonical_uri(),
+                                healthy,
+                                rate_limit_remaining: None,
+                            })
+                            .collect(),
+                    };
+                    if next != last {
+                        last = next.clone();
+                        let _ = tx_watch.send(Arc::new(next.clone()));
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(UiEvent::SecretPlaneUpdated { secret_plane: next });
+                        }
+                    }
+                }
+            });
+        }
+
+        Self { watch_rx }
+    }
+
+    pub fn snapshot(&self) -> Arc<SecretPlaneStatus> {
+        self.watch_rx.borrow().clone()
+    }
+}
+
+pub fn build_secret_plane_status(
+    vault_name: &str,
+    bindings: &[OpSecretRef],
+    healthy: bool,
+) -> SecretPlaneStatus {
+    let ssh = SecretVault::probe_ssh_agent();
+    SecretPlaneStatus {
+        backend: "op-cli".to_string(),
+        vault_name: vault_name.to_string(),
+        ssh_agent_detected: ssh.available,
+        rate_limit_remaining: None,
+        bindings: bindings
+            .iter()
+            .map(|r| SecretBindingHealthView {
+                ref_uri: r.canonical_uri(),
+                healthy,
+                rate_limit_remaining: None,
+            })
+            .collect(),
+    }
+}
+
+pub struct BrainConfig {
+    pub manifest: Option<AutarkyManifest>,
+    pub state_dir: Option<PathBuf>,
+    pub brain_mesh_addr: Option<MeshBindAddr>,
+    pub brain_pubkey: [u8; 32],
+    pub vault_name: String,
+    pub local_spoke_id: SpokeId,
+    pub enable_orca_polling: bool,
+    pub orca_poll_interval: Duration,
+    pub enable_background_probes: bool,
+    pub secret_refresh_interval: Duration,
+    pub kill_switch: Option<KillSwitchLatch>,
+    pub pair_ledger: Option<PairTokenLedger>,
+    pub mesh_handle: Option<Arc<MeshServerHandle>>,
+    pub allowlist: Option<PeerAllowlist>,
+    pub allowlist_path: Option<PathBuf>,
+    pub decisions: Option<Arc<DecisionEngine>>,
+    pub voice_runtime: Option<VoiceRuntime>,
+    pub voice_output: Option<CpalOutputHandle>,
+    pub orca_provider: Option<Arc<OrcaProvider>>,
+    pub secret_vault: Option<Arc<SecretVault>>,
+    pub redactor: SecretRedactor,
+}
+
+impl Default for BrainConfig {
+    fn default() -> Self {
+        Self {
+            manifest: None,
+            state_dir: None,
+            brain_mesh_addr: None,
+            brain_pubkey: [0u8; 32],
+            vault_name: "Autarky".to_string(),
+            local_spoke_id: SpokeId::parse("local").expect("valid default spoke id"),
+            enable_orca_polling: false,
+            orca_poll_interval: Duration::from_secs(15),
+            enable_background_probes: false,
+            secret_refresh_interval: SECRET_REFRESH_INTERVAL,
+            kill_switch: None,
+            pair_ledger: None,
+            mesh_handle: None,
+            allowlist: None,
+            allowlist_path: None,
+            decisions: None,
+            voice_runtime: None,
+            voice_output: None,
+            orca_provider: None,
+            secret_vault: None,
+            redactor: SecretRedactor::with_default_blocklist(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BrainRuntime {
+    pub kill_switch: KillSwitchLatch,
+    pub registry: FleetRegistryActor,
+    pub discovery: DiscoveryActor,
+    pub sessions: SessionHubActor,
+    pub voice: VoiceTurnActor,
+    pub secrets: SecretPlaneActor,
+    turn_ctx: TurnExecutorContext,
+    mesh_handle: Option<Arc<MeshServerHandle>>,
+    mesh_bridge_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    redactor: SecretRedactor,
+    events_tx: broadcast::Sender<UiEvent>,
+}
+
+impl BrainRuntime {
+    pub fn spawn(config: BrainConfig) -> Self {
+        let kill_switch = config.kill_switch.unwrap_or_default();
+        let (events_tx, _) = broadcast::channel(128);
+        let (registry, binding_refs) = FleetRegistryActor::spawn(
+            config.manifest.as_ref(),
+            config.brain_mesh_addr,
+            config.brain_pubkey,
+            &config.local_spoke_id,
+            config.state_dir.as_deref(),
+            config.pair_ledger,
+        );
+        let usb_interval = config.enable_background_probes.then_some(USB_SCAN_INTERVAL);
+        let discovery = DiscoveryActor::spawn_with_scanner(
+            Vec::new(),
+            Some(config.local_spoke_id.clone()),
+            Some(events_tx.clone()),
+            usb_interval,
+        );
+        let orca_provider = config.orca_provider.or_else(|| {
+            config.enable_orca_polling.then(|| {
+                let orca_cfg = OrcaProviderConfig::local_default(config.local_spoke_id.clone())
+                    .with_redactor(config.redactor.clone());
+                Arc::new(OrcaProvider::new(orca_cfg))
+            })
+        });
+        let fleet = if config.enable_orca_polling {
+            orca_provider.as_ref().map(|provider| {
+                let mut agent_fleet = AgentFleet::new().with_redactor(config.redactor.clone());
+                agent_fleet.register(provider.clone());
+                Arc::new(agent_fleet)
+            })
+        } else {
+            None
+        };
+        let sessions = SessionHubActor::spawn(
+            fleet,
+            kill_switch.clone(),
+            registry.clone(),
+            events_tx.clone(),
+            config.orca_poll_interval,
+        );
+        let turn_ctx = TurnExecutorContext {
+            kill_switch: kill_switch.clone(),
+            registry: registry.clone(),
+            decisions: config.decisions,
+            orca_provider,
+            mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
+            redactor: config.redactor.clone(),
+            events_tx: events_tx.clone(),
+        };
+        let voice = VoiceTurnActor::spawn(
+            config.voice_runtime,
+            config.voice_output,
+            Some(turn_ctx.clone()),
+        );
+        let secrets = SecretPlaneActor::spawn(
+            config.vault_name,
+            binding_refs,
+            config.secret_vault,
+            Some(events_tx.clone()),
+            config.enable_background_probes,
+            config.secret_refresh_interval,
+        );
+
+        let mesh_bridge_task = if let Some(mesh_handle) = &config.mesh_handle {
+            let mut mesh_rx = mesh_handle.subscribe_events();
+            let mesh_broadcast = Arc::downgrade(mesh_handle);
+            let mesh_registry = registry.clone();
+            let mesh_secrets = secrets.clone();
+            let mesh_voice = voice.clone();
+            let mesh_kill_switch = kill_switch.clone();
+            let mesh_events_tx = events_tx.clone();
+            let mesh_allowlist = config.allowlist;
+            let mesh_allowlist_path = config.allowlist_path;
+            Some(tokio::spawn(async move {
+                loop {
+                    match mesh_rx.recv().await {
+                        Ok(MeshEvent::PeerPaired {
+                            spoke_id,
+                            pubkey: _,
+                            tier,
+                            peer_mesh_ip,
+                        }) => {
+                            if let (Some(allowlist), Some(path)) =
+                                (&mesh_allowlist, &mesh_allowlist_path)
+                            {
+                                let allowlist = allowlist.clone();
+                                let path = path.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    allowlist.save_atomic(&path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        eprintln!("failed to save allowlist: {err}");
+                                    }
+                                    Err(err) => {
+                                        eprintln!("allowlist save task failed: {err}");
+                                    }
+                                }
+                            }
+                            let health = mesh_secrets.snapshot().bindings.clone();
+                            let devices = mesh_registry
+                                .upsert_peer_online(spoke_id, tier, peer_mesh_ip, health)
+                                .await;
+                            let _ = mesh_events_tx.send(UiEvent::LibraryUpdated { devices });
+                        }
+                        Ok(MeshEvent::PeerConnected {
+                            spoke_id,
+                            peer_mesh_ip,
+                        }) => {
+                            if let Some(devices) = mesh_registry
+                                .update_peer_online(spoke_id, true, peer_mesh_ip)
+                                .await
+                            {
+                                let _ = mesh_events_tx.send(UiEvent::LibraryUpdated { devices });
+                            }
+                        }
+                        Ok(MeshEvent::PeerDisconnected { spoke_id }) => {
+                            if let Some(devices) =
+                                mesh_registry.update_peer_online(spoke_id, false, None).await
+                            {
+                                let _ = mesh_events_tx.send(UiEvent::LibraryUpdated { devices });
+                            }
+                        }
+                        Ok(MeshEvent::Heartbeat {
+                            spoke_id,
+                            uptime_ms: _,
+                            halted: _,
+                        }) => {
+                            if let Some(devices) =
+                                mesh_registry.update_peer_online(spoke_id, true, None).await
+                            {
+                                let _ = mesh_events_tx.send(UiEvent::LibraryUpdated { devices });
+                            }
+                        }
+                        Ok(MeshEvent::HaltReceived { epoch, source }) => {
+                            mesh_voice.force_stop_now();
+                            if let Some(mesh) = mesh_broadcast.upgrade() {
+                                mesh.broadcast_halt(source, epoch);
+                            }
+                            let state = mesh_kill_switch.snapshot();
+                            let _ = mesh_events_tx.send(UiEvent::KillSwitchChanged { state });
+                            let _ = mesh_events_tx.send(UiEvent::VoiceStateChanged {
+                                listening: false,
+                                speaking: false,
+                            });
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        Self {
+            kill_switch,
+            registry,
+            discovery,
+            sessions,
+            voice,
+            secrets,
+            turn_ctx,
+            mesh_handle: config.mesh_handle,
+            mesh_bridge_task: Arc::new(Mutex::new(mesh_bridge_task)),
+            redactor: config.redactor,
+            events_tx,
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn publish_event(&self, event: UiEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.mesh_bridge_task.lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+        self.voice.shutdown().await;
+    }
+
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        let reg = self.registry.snapshot();
+        let nearby = self.discovery.snapshot();
+        let sessions = self.sessions.snapshot();
+        let voice = self.voice.snapshot();
+        let secret_plane = self.secrets.snapshot();
+
+        UiSnapshot {
+            version: reg.version,
+            theme: reg.theme,
+            kill_switch: self.kill_switch.snapshot(),
+            secret_plane: (*secret_plane).clone(),
+            library: reg.library.clone(),
+            nearby: (*nearby).clone(),
+            sessions: (*sessions).clone(),
+            recent_turns: voice.turns.iter().cloned().collect(),
+            security_badge: SECURITY_BADGE.to_string(),
+        }
+    }
+
+    pub fn device_detail(&self, spoke_id: &str) -> Option<DeviceDetailView> {
+        let mut detail = self.registry.snapshot().details.get(spoke_id).cloned()?;
+        detail.secret_health = self.secrets.snapshot().bindings.clone();
+        Some(detail)
+    }
+
+    pub async fn handle_ui_command(&self, cmd: UiCommand) -> Vec<UiEvent> {
+        let mut emitted = Vec::new();
+        match cmd {
+            UiCommand::SetRoute { spoke_id, route } => {
+                if let Some(devices) = self.registry.set_route(spoke_id.clone(), route).await {
+                    emitted.push(UiEvent::LibraryUpdated { devices });
+                } else {
+                    emitted.push(UiEvent::Error {
+                        message: self
+                            .redactor
+                            .scrub(&format!("unknown spoke {}", spoke_id.as_str())),
+                    });
+                }
+            }
+            UiCommand::StartPair { class } => match self.registry.issue_pair(class).await {
+                Some((uri, shell_command)) => {
+                    emitted.push(UiEvent::PairInviteIssued { uri, shell_command });
+                }
+                None => {
+                    emitted.push(UiEvent::Error {
+                        message: self.redactor.scrub(
+                            "mesh server is disabled; connect Cloudflare One 100.96.x.x or pass --mesh-bind to mint pairing invites",
+                        ),
+                    });
+                }
+            },
+            UiCommand::PairNearby { candidate_id, name } => {
+                let (taken, remaining) = self.discovery.take_candidate(candidate_id.clone()).await;
+                if let Some(candidate) = taken {
+                    let spoke_id = match SpokeId::parse(&candidate.candidate_id) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            emitted.push(UiEvent::Error {
+                                message: self
+                                    .redactor
+                                    .scrub(&format!("invalid candidate id {candidate_id}")),
+                            });
+                            return self.broadcast(emitted);
+                        }
+                    };
+                    let tier = tier_for_class(candidate.class);
+                    let mut card = DeviceCardView {
+                        id: spoke_id,
+                        name: if name.trim().is_empty() {
+                            candidate.suggested_name
+                        } else {
+                            name.trim().to_string()
+                        },
+                        class: candidate.class,
+                        tier,
+                        online: true,
+                        mesh_ip: MeshIpAddr::parse(&candidate.endpoint_hint)
+                            .ok()
+                            .map(|ip| ip.ipv4().to_string()),
+                        local_host: Some(candidate.endpoint_hint),
+                        active_transport: String::new(),
+                        route_policy: if tier == DeviceTier::TierCMicrocontroller {
+                            RoutePolicy::LocalOnly
+                        } else {
+                            RoutePolicy::Automatic {
+                                prefer: RoutePreference::LocalFirst,
+                            }
+                        },
+                        latency_ms: None,
+                        active_orca_sessions: 0,
+                        evaristo_active: false,
+                    };
+                    card.active_transport = transport_label(&card);
+                    let health = self.secrets.snapshot().bindings.clone();
+                    let devices = self.registry.add_device(card, health).await;
+                    emitted.push(UiEvent::NearbyUpdated {
+                        candidates: remaining,
+                    });
+                    emitted.push(UiEvent::LibraryUpdated { devices });
+                } else {
+                    emitted.push(UiEvent::Error {
+                        message: self
+                            .redactor
+                            .scrub(&format!("candidate {candidate_id} not found")),
+                    });
+                }
+            }
+            UiCommand::ToggleMic => {
+                let halted = self.kill_switch.is_halted();
+                let (listening, speaking) = self.voice.toggle_mic(halted).await;
+                emitted.push(UiEvent::VoiceStateChanged {
+                    listening,
+                    speaking,
+                });
+            }
+            UiCommand::TriggerKillSwitch => {
+                let state = self.kill_switch.trip(HaltSource::UiButton);
+                self.voice.force_stop_now();
+                if let Some(mesh) = &self.mesh_handle {
+                    mesh.broadcast_halt(HaltSource::UiButton, state.epoch);
+                }
+                emitted.push(UiEvent::KillSwitchChanged { state });
+                emitted.push(UiEvent::VoiceStateChanged {
+                    listening: false,
+                    speaking: false,
+                });
+            }
+            UiCommand::ResetKillSwitch => {
+                let state = self.kill_switch.reset();
+                emitted.push(UiEvent::KillSwitchChanged { state });
+            }
+            UiCommand::SetTheme { theme } => {
+                self.registry.set_theme(theme).await;
+                emitted.push(UiEvent::ThemeChanged { theme });
+            }
+            UiCommand::BroadcastCommand { text } => {
+                let started = std::time::Instant::now();
+                let scrubbed = self.redactor.scrub(&text);
+                let outcome_label = self
+                    .turn_ctx
+                    .decide_and_execute(&scrubbed, &mut emitted)
+                    .await;
+                if outcome_label == "halt_automation" {
+                    self.voice.force_stop_now();
+                }
+                let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                if let Some(turn) = self
+                    .voice
+                    .record_turn(scrubbed, outcome_label, latency_ms)
+                    .await
+                {
+                    emitted.push(UiEvent::TurnRecorded { turn });
+                }
+            }
+        }
+        self.broadcast(emitted)
+    }
+
+    fn broadcast(&self, events: Vec<UiEvent>) -> Vec<UiEvent> {
+        for event in &events {
+            let _ = self.events_tx.send(event.clone());
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autarky_runtime::voice::{
+        AudioPlaybackSink, MockVoiceBackend, DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+    };
+
+    #[test]
+    fn echo_bleed_below_barge_in_threshold_is_ignored_and_loud_speech_interrupts() {
+        let kill_switch = KillSwitchLatch::new();
+        let (sink, _ring) =
+            AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch)
+                .expect("headless playback");
+        let runtime = VoiceRuntime::with_mock(
+            MockVoiceBackend::new("hi", vec![]),
+            sink.clone(),
+            SecretRedactor::with_default_blocklist(),
+        );
+        let handle = runtime.handle();
+        let mut vad = VadUtteranceDetector::new(VadConfig::default());
+        let speaking_flag = AtomicBool::new(true);
+        let speaking_until_ms = AtomicU64::new(5_000);
+        let threshold = autarky_runtime::voice::DEFAULT_BARGE_IN_RMS_THRESHOLD;
+
+        let echo = vec![0.05f32; 1_600];
+        assert!(process_mic_chunk(
+            &echo,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            1_000,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert_eq!(sink.interrupt_count(), 0);
+        assert!(!vad.is_in_speech());
+
+        speaking_flag.store(false, Ordering::Release);
+        assert!(process_mic_chunk(
+            &echo,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            4_999,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert_eq!(sink.interrupt_count(), 0);
+        assert!(!vad.is_in_speech());
+
+        let loud_speech = vec![0.25f32; 1_600];
+        assert!(process_mic_chunk(
+            &loud_speech,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            4_999,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert_eq!(sink.interrupt_count(), 1);
+        assert_eq!(speaking_until_ms.load(Ordering::Acquire), 0);
+        assert!(vad.is_in_speech());
+    }
+
+    #[test]
+    fn echo_chunk_clears_stale_vad_state_without_phantom_utterance() {
+        let kill_switch = KillSwitchLatch::new();
+        let (sink, _ring) =
+            AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch)
+                .expect("headless playback");
+        let runtime = VoiceRuntime::with_mock(
+            MockVoiceBackend::new("hi", vec![]),
+            sink,
+            SecretRedactor::with_default_blocklist(),
+        );
+        let handle = runtime.handle();
+        let mut vad = VadUtteranceDetector::new(VadConfig {
+            speech_threshold: 0.05,
+            silence_hangover_ms: 100,
+            min_speech_ms: 100,
+            pre_roll_ms: 100,
+            max_utterance_secs: 5,
+        });
+        let speaking_flag = AtomicBool::new(false);
+        let speaking_until_ms = AtomicU64::new(0);
+        let threshold = autarky_runtime::voice::DEFAULT_BARGE_IN_RMS_THRESHOLD;
+
+        let pre_tts_speech = vec![0.25f32; 3_200];
+        assert!(process_mic_chunk(
+            &pre_tts_speech,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            100,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert!(vad.is_in_speech());
+
+        speaking_flag.store(true, Ordering::Release);
+        let echo = vec![0.05f32; 1_600];
+        assert!(process_mic_chunk(
+            &echo,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            200,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert!(!vad.is_in_speech(), "ignored echo must reset stale VAD state");
+
+        speaking_flag.store(false, Ordering::Release);
+        let silence = vec![0.0f32; 3_200];
+        assert!(
+            process_mic_chunk(
+                &silence,
+                &mut vad,
+                &speaking_flag,
+                &speaking_until_ms,
+                300,
+                threshold,
+                &handle,
+            )
+            .is_none(),
+            "silence after playback must not emit a phantom pre-TTS utterance"
+        );
+
+        let pre_barge_speech = vec![0.20f32; 3_200];
+        assert!(process_mic_chunk(
+            &pre_barge_speech,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            400,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        assert!(vad.is_in_speech());
+
+        speaking_flag.store(true, Ordering::Release);
+        let barge_speech = vec![0.30f32; 1_600];
+        assert!(process_mic_chunk(
+            &barge_speech,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            500,
+            threshold,
+            &handle,
+        )
+        .is_none());
+        let finalized = process_mic_chunk(
+            &silence,
+            &mut vad,
+            &speaking_flag,
+            &speaking_until_ms,
+            600,
+            threshold,
+            &handle,
+        )
+        .expect("barge-in utterance finalizes");
+        assert_eq!(
+            finalized.len(),
+            barge_speech.len() + silence.len(),
+            "barge-in must not stitch pre-TTS speech from before vad.reset()"
+        );
+    }
+
+    #[test]
+    fn post_push_barge_in_clears_speaking_drain_window_instead_of_rearming() {
+        let kill_switch = KillSwitchLatch::new();
+        let (sink, _ring) =
+            AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch)
+                .expect("headless playback");
+        let runtime = VoiceRuntime::with_mock(
+            MockVoiceBackend::new("hi", vec![]),
+            sink.clone(),
+            SecretRedactor::with_default_blocklist(),
+        );
+        let handle = runtime.handle();
+        let speaking_until_ms = AtomicU64::new(9_999);
+
+        assert_eq!(sink.push_pcm(TurnId(1), &[0.2f32; 24_000]), 24_000);
+        update_speaking_drain_window(
+            &speaking_until_ms,
+            Some(&handle),
+            TurnId(1),
+            24_000,
+            false,
+            1_000,
+        );
+        assert_eq!(speaking_until_ms.load(Ordering::Acquire), 2_000);
+
+        sink.interrupt_barge_in(TurnId(2));
+        update_speaking_drain_window(
+            &speaking_until_ms,
+            Some(&handle),
+            TurnId(1),
+            24_000,
+            false,
+            1_050,
+        );
+        assert_eq!(
+            speaking_until_ms.load(Ordering::Acquire),
+            0,
+            "post-push barge-in must clear drain window instead of re-arming"
+        );
+    }
+
+    #[test]
+    fn build_pair_shell_command_uses_honest_commands() {
+        let uri = "evaristo://pair?token=pk_abc&brain=100.96.0.2:7421&exp=9999&tier=tier-a&pk=00";
+        for (class, expected_id) in [
+            (DeviceClass::MacStudioOrBook, "mac-node"),
+            (DeviceClass::LinuxOmarchy, "linux-node"),
+            (DeviceClass::WindowsPc, "win-node"),
+            (DeviceClass::Server, "server-node"),
+            (DeviceClass::RaspberryPi, "pi-node"),
+        ] {
+            let cmd = build_pair_shell_command(class, uri, "brain-mac");
+            assert_eq!(
+                cmd,
+                format!("autarky-one spoke join \"{uri}\" --spoke-id {expected_id}")
+            );
+        }
+        let mcu_cmd = build_pair_shell_command(DeviceClass::Microcontroller, uri, "brain-mac");
+        assert_eq!(
+            mcu_cmd,
+            "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby"
+        );
+    }
+}

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "autarky_core::secrecy::SealedSecret::expose_to_sink", reason = "Only autarky-runtime::secrets may unwrap SealedSecret for OS env or encrypted MCU lease" },
+]

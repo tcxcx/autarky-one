@@ -1,0 +1,1027 @@
+use anyhow::{bail, Context, Result};
+use autarky_core::{AutarkyManifest, DeviceClass, KillSwitchLatch};
+#[cfg(feature = "webui")]
+use autarky_core::{DeviceTier, MeshBindAddr};
+#[cfg(feature = "spoke")]
+use autarky_core::SpokeId;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[cfg(feature = "webui")]
+const RUNTIME_DESCRIPTOR_FILE: &str = "brain-runtime.json";
+#[cfg(feature = "webui")]
+const BRAIN_IDENTITY_FILE: &str = "brain-identity.key";
+#[cfg(feature = "webui")]
+const BRAIN_ALLOWLIST_FILE: &str = "allowlist.json";
+#[cfg(feature = "webui")]
+const DEFAULT_MESH_PORT: u16 = 7421;
+
+#[derive(Debug, Parser)]
+#[command(name = "autarky-one", version, about = "Autarky One fleet control plane")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Brain {
+        #[arg(long, default_value_t = 7420)]
+        ui_port: u16,
+        #[arg(long)]
+        mesh_bind: Option<String>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        local_spoke: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_llm: bool,
+        #[arg(long)]
+        voice: bool,
+    },
+    Spoke {
+        #[command(subcommand)]
+        action: SpokeCommand,
+    },
+    Pair {
+        #[arg(long, default_value = "tier-a")]
+        class: String,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsCommand,
+    },
+    Doctor {
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        local_spoke: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SpokeCommand {
+    Join {
+        pair_uri: String,
+        #[arg(long)]
+        spoke_id: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        heartbeat_secs: u64,
+    },
+    Connect {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        heartbeat_secs: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretsCommand {
+    Bootstrap {
+        #[arg(long, default_value = "Autarky")]
+        vault: String,
+        #[arg(long, default_value = "autarky-one")]
+        service_account: String,
+    },
+    Status,
+}
+
+#[cfg(feature = "webui")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeDescriptor {
+    ui_port: u16,
+    launch_token: String,
+    mesh_bind: Option<String>,
+    pid: u32,
+}
+
+#[cfg(feature = "webui")]
+struct RuntimeFileGuard(PathBuf);
+
+#[cfg(feature = "webui")]
+impl Drop for RuntimeFileGuard {
+    fn drop(&mut self) {
+        let Ok(raw) = std::fs::read_to_string(&self.0) else {
+            return;
+        };
+        let Ok(desc) = serde_json::from_str::<RuntimeDescriptor>(&raw) else {
+            return;
+        };
+        if desc.pid == std::process::id() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[cfg(feature = "webui")]
+fn write_runtime_descriptor(
+    dir: &std::path::Path,
+    desc: &RuntimeDescriptor,
+) -> Result<RuntimeFileGuard> {
+    let path = dir.join(RUNTIME_DESCRIPTOR_FILE);
+    let body = serde_json::to_vec(desc).context("serialize runtime descriptor")?;
+    autarky_runtime::fs_util::atomic_write_private(&path, &body)
+        .with_context(|| format!("write runtime descriptor {}", path.display()))?;
+    Ok(RuntimeFileGuard(path))
+}
+
+#[cfg(feature = "webui")]
+fn parse_mesh_ipv4_from_output(output: &str) -> Option<autarky_core::MeshIpAddr> {
+    let mut tokens = output.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token != "inet" {
+            continue;
+        }
+        let Some(raw) = tokens.next() else {
+            break;
+        };
+        let without_prefix = raw.split('/').next().unwrap_or(raw);
+        let cleaned = without_prefix.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        if let Ok(ip) = autarky_core::MeshIpAddr::parse(cleaned) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "webui")]
+fn detect_local_mesh_ipv4() -> Option<autarky_core::MeshIpAddr> {
+    for (cmd, args) in [
+        ("ifconfig", &[][..]),
+        ("ip", &["-4", "addr", "show"][..]),
+    ] {
+        let Ok(out) = std::process::Command::new(cmd).args(args).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(ip) = parse_mesh_ipv4_from_output(&text) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "webui")]
+fn resolve_voice_worker_config() -> Option<autarky_runtime::voice::VoiceWorkerConfig> {
+    let python = autarky_runtime::voice::VoiceWorkerConfig::resolve_python_from_env()?;
+    let models_dir = std::env::var_os("AUTARKY_VOICE_MODELS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cache/autarky-one/models"))
+        })?;
+    let config = autarky_runtime::voice::VoiceWorkerConfig::new(
+        python,
+        models_dir.join("sherpa/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"),
+        models_dir.join("kokoro/kokoro-v1.0.int8.onnx"),
+        models_dir.join("kokoro/voices-v1.0.bin"),
+    );
+    config.validate().ok()?;
+    Some(config)
+}
+
+fn parse_device_class(raw: &str) -> Result<DeviceClass> {
+    match raw {
+        "tier-a" | "linux" | "omarchy" | "linux_omarchy" | "linux_desktop" => {
+            Ok(DeviceClass::LinuxOmarchy)
+        }
+        "mac" | "darwin" | "mac_os" | "mac_studio_or_book" => Ok(DeviceClass::MacStudioOrBook),
+        "windows" | "win32" | "windows_pc" => Ok(DeviceClass::WindowsPc),
+        "server" => Ok(DeviceClass::Server),
+        "tier-b" | "pi" | "raspberry-pi" | "raspberry_pi" => Ok(DeviceClass::RaspberryPi),
+        "tier-c" | "mcu" | "microcontroller" => Ok(DeviceClass::Microcontroller),
+        other => bail!(
+            "unknown device class {other:?}; expected tier-a, mac, linux, windows, server, tier-b, raspberry_pi, or tier-c"
+        ),
+    }
+}
+
+fn load_manifest(path: &PathBuf) -> Result<AutarkyManifest> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read manifest {}", path.display()))?;
+    AutarkyManifest::parse_json(&raw)
+        .with_context(|| format!("parse manifest {}", path.display()))
+}
+
+#[cfg(feature = "spoke")]
+fn normalize_host_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed.strip_suffix(".local").unwrap_or(&trimmed).to_string()
+}
+
+#[cfg(feature = "spoke")]
+fn local_hostname() -> Option<String> {
+    if let Some(h) = std::env::var_os("HOSTNAME") {
+        let norm = normalize_host_token(&h.to_string_lossy());
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+    }
+    let out = std::process::Command::new("hostname").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let norm = normalize_host_token(&String::from_utf8_lossy(&out.stdout));
+    (!norm.is_empty()).then_some(norm)
+}
+
+#[cfg(feature = "spoke")]
+fn device_os_matches_rust_os(device_os: autarky_core::DeviceOs, rust_os: &str) -> bool {
+    matches!(
+        (device_os, rust_os),
+        (autarky_core::DeviceOs::Darwin, "macos")
+            | (autarky_core::DeviceOs::Linux, "linux")
+            | (autarky_core::DeviceOs::Win32, "windows")
+    )
+}
+
+#[cfg(feature = "spoke")]
+fn host_token_matches(id_norm: &str, host_norm: &str) -> bool {
+    if id_norm == host_norm {
+        return true;
+    }
+    let starts_delimited = |long: &str, short: &str| {
+        long.strip_prefix(short)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    };
+    starts_delimited(host_norm, id_norm) || starts_delimited(id_norm, host_norm)
+}
+
+#[cfg(feature = "spoke")]
+fn derive_local_spoke_id_for_os(
+    manifest: Option<&AutarkyManifest>,
+    explicit_local_spoke: Option<&str>,
+    rust_os: &str,
+    hostname: Option<&str>,
+) -> Result<SpokeId> {
+    if let Some(raw) = explicit_local_spoke {
+        return SpokeId::parse(raw).context("parse --local-spoke");
+    }
+    if let Some(m) = manifest {
+        let os_matches: Vec<_> = m
+            .spokes
+            .values()
+            .filter(|s| device_os_matches_rust_os(s.os, rust_os))
+            .collect();
+
+        if let Some(host) = hostname.map(normalize_host_token).filter(|h| !h.is_empty()) {
+            if let Some(spoke) = os_matches
+                .iter()
+                .find(|s| host_token_matches(&normalize_host_token(s.id.as_str()), &host))
+            {
+                return Ok(spoke.id.clone());
+            }
+        }
+
+        if let Some(non_hub) = os_matches.iter().find(|s| s.id != m.hub.host_spoke_id) {
+            return Ok(non_hub.id.clone());
+        }
+        if let Some(first_os) = os_matches.first() {
+            return Ok(first_os.id.clone());
+        }
+        if let Some(first) = m.spokes.keys().next() {
+            return Ok(first.clone());
+        }
+        bail!("manifest contains no spokes");
+    }
+    Ok(SpokeId::parse("local").expect("valid fallback spoke id"))
+}
+
+#[cfg(feature = "spoke")]
+fn derive_local_spoke_id(
+    manifest: Option<&AutarkyManifest>,
+    explicit_local_spoke: Option<&str>,
+) -> Result<SpokeId> {
+    let host = local_hostname();
+    derive_local_spoke_id_for_os(
+        manifest,
+        explicit_local_spoke,
+        std::env::consts::OS,
+        host.as_deref(),
+    )
+}
+
+#[cfg(feature = "webui")]
+async fn run_brain(
+    ui_port: u16,
+    mesh_bind: Option<String>,
+    manifest_path: Option<PathBuf>,
+    local_spoke_override: Option<String>,
+    state_dir_override: Option<PathBuf>,
+    no_llm: bool,
+    enable_voice: bool,
+) -> Result<()> {
+    use autarky_core::SecretRedactor;
+    use autarky_one::actors::{BrainConfig, BrainRuntime};
+    use autarky_one::web;
+    use autarky_runtime::decisions::{
+        default_qwen3_model_path, locate_llama_server, DecisionEngine, DecisionEngineConfig,
+    };
+    use autarky_runtime::mesh::{MeshServer, PairTokenLedger, PeerAllowlist, PeerIdentity};
+    use autarky_runtime::secrets::SecretVault;
+    use autarky_runtime::voice::{
+        AudioPlaybackSink, VoiceRuntime, DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+
+    let manifest = manifest_path.as_ref().map(load_manifest).transpose()?;
+    let local_spoke_id =
+        derive_local_spoke_id(manifest.as_ref(), local_spoke_override.as_deref())?;
+    let state_dir = autarky_one::resolve_state_dir(state_dir_override);
+    let identity_path = state_dir.join(BRAIN_IDENTITY_FILE);
+    let allowlist_path = state_dir.join(BRAIN_ALLOWLIST_FILE);
+    let identity = PeerIdentity::load_or_generate(&identity_path)
+        .with_context(|| format!("load or generate {}", identity_path.display()))?;
+    let allowlist = PeerAllowlist::load_or_empty(&allowlist_path)
+        .with_context(|| format!("load allowlist {}", allowlist_path.display()))?;
+    let kill_switch = KillSwitchLatch::new();
+    let pair_ledger = PairTokenLedger::new();
+    let redactor = SecretRedactor::with_default_blocklist();
+    let vault_name = "Autarky".to_string();
+
+    let resolved_mesh_bind = match mesh_bind.as_deref() {
+        Some(raw) => Some(MeshBindAddr::parse(raw).context("parse --mesh-bind")?),
+        None => detect_local_mesh_ipv4().map(|ip| MeshBindAddr::new(ip, DEFAULT_MESH_PORT)),
+    };
+    let mesh_handle = match resolved_mesh_bind {
+        Some(bind_addr) => {
+            let server = MeshServer::bind(
+                bind_addr,
+                identity.clone(),
+                allowlist.clone(),
+                pair_ledger.clone(),
+                kill_switch.clone(),
+                DeviceTier::TierACompute,
+            )
+            .await
+            .with_context(|| format!("bind mesh server on {}", bind_addr.socket_addr()))?;
+            let handle = Arc::new(server.spawn().context("spawn mesh server")?);
+            println!("mesh listening on {}", handle.local_addr());
+            Some(handle)
+        }
+        None => {
+            eprintln!(
+                "mesh disabled: no local 100.96.0.0/12 interface detected and --mesh-bind not provided"
+            );
+            None
+        }
+    };
+
+    let advertise_mesh_addr = match mesh_handle.as_ref() {
+        Some(handle) => match handle.local_addr() {
+            SocketAddr::V4(v4) => Some(
+                MeshBindAddr::from_socket(v4)
+                    .context("convert bound mesh socket addr to MeshBindAddr")?,
+            ),
+            SocketAddr::V6(v6) => {
+                bail!("mesh server bound unexpected IPv6 address {v6}")
+            }
+        },
+        None => None,
+    };
+
+    let decisions = if no_llm {
+        println!("decisions disabled (--no-llm)");
+        None
+    } else {
+        let llama_bin = locate_llama_server(None);
+        let model_path = default_qwen3_model_path();
+        match (llama_bin, model_path.is_file()) {
+            (Some(bin), true) => {
+                let cfg = DecisionEngineConfig::phase1_qwen3_local()
+                    .with_llama_server_bin(bin)
+                    .with_model_path(model_path);
+                match DecisionEngine::start_with_llama(cfg, kill_switch.clone()).await {
+                    Ok(engine) => {
+                        println!(
+                            "decisions engine=qwen3-1.7b endpoint={}",
+                            engine.endpoint_url().unwrap_or("unknown")
+                        );
+                        Some(Arc::new(engine))
+                    }
+                    Err(err) => {
+                        eprintln!("decisions startup failed ({err}); continuing without local llm");
+                        None
+                    }
+                }
+            }
+            (None, _) => {
+                eprintln!("decisions disabled: llama-server binary not found");
+                None
+            }
+            (_, false) => {
+                eprintln!(
+                    "decisions disabled: Qwen3 model not found at {}",
+                    model_path.display()
+                );
+                None
+            }
+        }
+    };
+
+    let (voice_runtime, voice_output, _headless_ring) = if enable_voice {
+        match resolve_voice_worker_config() {
+            Some(cfg) => {
+                let sink_init = match AudioPlaybackSink::new_with_cpal(
+                    DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+                    kill_switch.clone(),
+                ) {
+                    Ok((sink, handle)) => Ok((sink, Some(handle), None)),
+                    Err(cpal_err) => {
+                        eprintln!(
+                            "voice speaker output unavailable ({cpal_err}); falling back to headless playback"
+                        );
+                        AudioPlaybackSink::new_headless(
+                            DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+                            kill_switch.clone(),
+                        )
+                        .map(|(sink, ring)| (sink, None, Some(ring)))
+                    }
+                };
+                match sink_init {
+                    Ok((sink, cpal_handle, headless_ring)) => {
+                        let red = redactor.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            VoiceRuntime::with_persistent_onnx(cfg, sink, red)
+                        })
+                        .await
+                        {
+                            Ok(Ok(vr)) => {
+                                println!("voice runtime=persistent-onnx");
+                                (Some(vr), cpal_handle, headless_ring)
+                            }
+                            Ok(Err(err)) => {
+                                eprintln!("voice startup failed ({err}); continuing without voice");
+                                (None, None, None)
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "voice startup task failed ({err}); continuing without voice"
+                                );
+                                (None, None, None)
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("voice playback init failed ({err}); continuing without voice");
+                        (None, None, None)
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "voice disabled: python3 or local Parakeet/Kokoro ONNX models not found"
+                );
+                (None, None, None)
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let secret_vault = match SecretVault::open_from_keychain(&vault_name, redactor.clone()) {
+        Ok(vault) => Some(Arc::new(vault)),
+        Err(err) => {
+            let scrubbed = redactor.scrub(&err.to_string());
+            eprintln!("secret vault unavailable: {}", scrubbed.as_str());
+            None
+        }
+    };
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest,
+        state_dir: Some(state_dir.clone()),
+        brain_mesh_addr: advertise_mesh_addr,
+        brain_pubkey: identity.public_key_bytes(),
+        vault_name,
+        local_spoke_id,
+        enable_orca_polling: true,
+        enable_background_probes: true,
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle,
+        allowlist: Some(allowlist),
+        allowlist_path: Some(allowlist_path),
+        decisions,
+        voice_runtime,
+        voice_output,
+        secret_vault,
+        redactor,
+        ..BrainConfig::default()
+    });
+
+    let ui_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ui_port);
+    let server = web::start_server(ui_addr, runtime.clone())
+        .await
+        .context("start localhost webui server")?;
+
+    let _runtime_guard = write_runtime_descriptor(
+        &state_dir,
+        &RuntimeDescriptor {
+            ui_port: server.addr.port(),
+            launch_token: server.launch_token.clone(),
+            mesh_bind: advertise_mesh_addr.map(|addr| addr.socket_addr().to_string()),
+            pid: std::process::id(),
+        },
+    )?;
+
+    println!("autarky-one brain ui={}", server.launch_url);
+
+    autarky_one::shutdown_signal().await;
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    drop(runtime);
+    Ok(())
+}
+
+#[cfg(not(feature = "webui"))]
+async fn run_brain(
+    _ui_port: u16,
+    _mesh_bind: Option<String>,
+    _manifest_path: Option<PathBuf>,
+    _local_spoke_override: Option<String>,
+    _state_dir: Option<PathBuf>,
+    _no_llm: bool,
+    _voice: bool,
+) -> Result<()> {
+    bail!("autarky-one brain requires the brain-full/webui feature profile");
+}
+
+#[cfg(feature = "edge")]
+async fn run_spoke_join(
+    pair_uri: String,
+    spoke_id_override: Option<String>,
+    state_dir_override: Option<PathBuf>,
+    heartbeat_secs: u64,
+) -> Result<()> {
+    autarky_one::spoke::run_spoke_join(&pair_uri, spoke_id_override, state_dir_override, heartbeat_secs)
+        .await
+}
+
+#[cfg(not(feature = "edge"))]
+async fn run_spoke_join(
+    _pair_uri: String,
+    _spoke_id: Option<String>,
+    _state_dir: Option<PathBuf>,
+    _heartbeat_secs: u64,
+) -> Result<()> {
+    bail!("autarky-one spoke join requires the edge, spoke, or brain-full profile");
+}
+
+#[cfg(feature = "edge")]
+async fn run_spoke_connect(state_dir_override: Option<PathBuf>, heartbeat_secs: u64) -> Result<()> {
+    autarky_one::spoke::run_spoke_connect(state_dir_override, heartbeat_secs).await
+}
+
+#[cfg(not(feature = "edge"))]
+async fn run_spoke_connect(_state_dir: Option<PathBuf>, _heartbeat_secs: u64) -> Result<()> {
+    bail!("autarky-one spoke connect requires the edge, spoke, or brain-full profile");
+}
+
+#[cfg(feature = "webui")]
+async fn run_pair(class: &str, state_dir_override: Option<PathBuf>) -> Result<()> {
+    use autarky_core::UiCommand;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let device_class = parse_device_class(class)?;
+    let state_dir = autarky_one::resolve_state_dir(state_dir_override);
+    let desc_path = state_dir.join(RUNTIME_DESCRIPTOR_FILE);
+    let raw = std::fs::read_to_string(&desc_path).with_context(|| {
+        format!(
+            "no running brain descriptor at {}; start `autarky-one brain` first",
+            desc_path.display()
+        )
+    })?;
+    let desc: RuntimeDescriptor =
+        serde_json::from_str(&raw).context("parse running brain descriptor")?;
+
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/ws?token={}",
+        desc.ui_port, desc.launch_token
+    );
+    let origin = format!("http://127.0.0.1:{}", desc.ui_port);
+    let mut req = ws_url.into_client_request().context("build ws request")?;
+    req.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_str(&origin).context("origin header")?,
+    );
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .context("connect to running brain websocket")?;
+    let (mut write, mut read) = ws_stream.split();
+    let payload = serde_json::to_string(&UiCommand::StartPair {
+        class: device_class,
+    })
+    .context("serialize start_pair command")?;
+    write
+        .send(Message::Text(payload.into()))
+        .await
+        .context("send start_pair command")?;
+
+    let (uri, shell_command) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let msg = read
+                .next()
+                .await
+                .context("brain websocket closed before pair invite")?
+                .context("read pair invite frame")?;
+            match msg {
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Text(t) => {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&t).context("parse brain event json")?;
+                    match value["type"].as_str() {
+                        Some("pair_invite_issued") => {
+                            let uri = value["uri"].as_str().context("missing uri field")?;
+                            let shell_command = value["shellCommand"]
+                                .as_str()
+                                .context("missing shellCommand field")?;
+                            return Ok((uri.to_string(), shell_command.to_string()));
+                        }
+                        Some("error") => {
+                            let err = value["message"].as_str().unwrap_or("unknown brain error");
+                            bail!("brain rejected pair request: {err}");
+                        }
+                        _ => continue,
+                    }
+                }
+                Message::Close(_) => bail!("brain websocket closed before pair invite"),
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for pair_invite_issued")??;
+    println!("pair_uri={uri}");
+    println!("install={shell_command}");
+    Ok(())
+}
+
+#[cfg(not(feature = "webui"))]
+async fn run_pair(class: &str, _state_dir: Option<PathBuf>) -> Result<()> {
+    let _ = parse_device_class(class)?;
+    bail!("autarky-one pair requires a running brain with the brain-full/webui profile");
+}
+
+#[cfg(feature = "edge")]
+async fn run_secrets(action: SecretsCommand) -> Result<()> {
+    use autarky_runtime::secrets::SecretVault;
+
+    match action {
+        SecretsCommand::Bootstrap {
+            vault,
+            service_account,
+        } => {
+            let outcome = SecretVault::bootstrap_dedicated_vault(&vault, &service_account)
+                .await
+                .context("bootstrap 1Password dedicated vault")?;
+            println!("secrets bootstrap outcome={outcome:?}");
+        }
+        SecretsCommand::Status => {
+            let ssh = SecretVault::probe_ssh_agent();
+            println!(
+                "secrets backend=op-cli ssh_agent_available={} platform={} socket={}",
+                ssh.available,
+                ssh.platform,
+                ssh.socket_path.as_deref().unwrap_or("none")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "edge"))]
+async fn run_secrets(_action: SecretsCommand) -> Result<()> {
+    bail!("autarky-one secrets requires the edge, spoke, or brain-full profile");
+}
+
+async fn run_doctor(
+    manifest_path: Option<PathBuf>,
+    local_spoke_override: Option<String>,
+) -> Result<()> {
+    let manifest = manifest_path.as_ref().map(load_manifest).transpose()?;
+    let latch = KillSwitchLatch::new();
+    let profile = autarky_runtime::enabled_profile();
+    println!("profile={profile} halted={}", latch.is_halted());
+
+    #[cfg(feature = "edge")]
+    {
+        let ssh = autarky_runtime::secrets::SecretVault::probe_ssh_agent();
+        let op_found = std::process::Command::new("op")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        println!(
+            "secrets op={} ssh_agent_available={} platform={} socket={}",
+            op_found.as_deref().unwrap_or("missing"),
+            ssh.available,
+            ssh.platform,
+            ssh.socket_path.as_deref().unwrap_or("none")
+        );
+    }
+
+    #[cfg(feature = "spoke")]
+    {
+        let spoke_id =
+            derive_local_spoke_id(manifest.as_ref(), local_spoke_override.as_deref())?;
+        println!("local_spoke={}", spoke_id.as_str());
+        let cfg = autarky_runtime::orca::OrcaProviderConfig::local_default(spoke_id);
+        let provider = autarky_runtime::orca::OrcaProvider::new(cfg);
+        if let Some(endpoint) = provider.endpoints().first() {
+            match provider.probe_status(endpoint).await {
+                Ok(status) => println!("orca={}", status.as_str()),
+                Err(err) => println!("orca=unavailable ({err})"),
+            }
+        }
+    }
+
+    #[cfg(not(feature = "spoke"))]
+    let _ = local_spoke_override;
+
+    #[cfg(feature = "brain-full")]
+    {
+        let llama_bin = autarky_runtime::decisions::locate_llama_server(None);
+        let model_path = autarky_runtime::decisions::default_qwen3_model_path();
+        println!(
+            "decisions llama_server={} qwen3_model_present={} path={}",
+            llama_bin
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "missing".to_string()),
+            model_path.exists(),
+            model_path.display()
+        );
+    }
+
+    if let (Some(path), Some(loaded)) = (manifest_path, manifest) {
+        println!(
+            "manifest=ok path={} spokes={} repos={} secrets={}",
+            path.display(),
+            loaded.spokes.len(),
+            loaded.repos.len(),
+            loaded.secrets.len()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Brain {
+            ui_port,
+            mesh_bind,
+            manifest,
+            local_spoke,
+            state_dir,
+            no_llm,
+            voice,
+        } => {
+            run_brain(
+                ui_port,
+                mesh_bind,
+                manifest,
+                local_spoke,
+                state_dir,
+                no_llm,
+                voice,
+            )
+            .await
+        }
+        Command::Spoke { action } => match action {
+            SpokeCommand::Join {
+                pair_uri,
+                spoke_id,
+                state_dir,
+                heartbeat_secs,
+            } => run_spoke_join(pair_uri, spoke_id, state_dir, heartbeat_secs).await,
+            SpokeCommand::Connect {
+                state_dir,
+                heartbeat_secs,
+            } => run_spoke_connect(state_dir, heartbeat_secs).await,
+        },
+        Command::Pair { class, state_dir } => run_pair(&class, state_dir).await,
+        Command::Secrets { action } => run_secrets(action).await,
+        Command::Doctor {
+            manifest,
+            local_spoke,
+        } => run_doctor(manifest, local_spoke).await,
+    }
+}
+
+#[cfg(all(test, feature = "webui", unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_runtime_descriptor_enforces_modes_and_ignores_symlink_tmp() {
+        let base = std::env::temp_dir().join(format!("autarky-desc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let victim = base.join("victim.txt");
+        std::fs::create_dir_all(&base).expect("create base dir");
+        std::fs::write(&victim, b"untouched").expect("write victim");
+
+        let desc = RuntimeDescriptor {
+            ui_port: 7420,
+            launch_token: "tok".to_string(),
+            mesh_bind: Some("100.96.0.2:7421".to_string()),
+            pid: std::process::id(),
+        };
+
+        let guard = write_runtime_descriptor(&state_dir, &desc).expect("fresh write");
+        let dir_mode = std::fs::metadata(&state_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&guard.0)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let guard_path = guard.0.clone();
+        drop(guard);
+        assert!(!guard_path.exists());
+
+        let other_desc = RuntimeDescriptor {
+            ui_port: 7420,
+            launch_token: "tok".to_string(),
+            mesh_bind: None,
+            pid: std::process::id().wrapping_add(1),
+        };
+        let other_guard = write_runtime_descriptor(&state_dir, &other_desc).expect("other pid");
+        let written = std::fs::read_to_string(&other_guard.0).expect("read other desc");
+        assert!(written.contains("\"meshBind\":null"), "got {written}");
+        let other_path = other_guard.0.clone();
+        drop(other_guard);
+        assert!(other_path.exists());
+
+        let planted_tmp = state_dir.join("brain-runtime.json.tmp");
+        std::os::unix::fs::symlink(&victim, &planted_tmp).expect("plant symlink");
+        let guard2 = write_runtime_descriptor(&state_dir, &desc).expect("write with planted tmp");
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        assert!(guard2.0.exists());
+        drop(guard2);
+
+        let symlink_dir = base.join("symlink-state");
+        std::os::unix::fs::symlink(&state_dir, &symlink_dir).expect("plant dir symlink");
+        assert!(write_runtime_descriptor(&symlink_dir, &desc).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_device_class_accepts_raspberry_pi_aliases() {
+        assert_eq!(
+            parse_device_class("raspberry_pi").expect("underscore"),
+            DeviceClass::RaspberryPi
+        );
+        assert_eq!(
+            parse_device_class("raspberry-pi").expect("hyphen"),
+            DeviceClass::RaspberryPi
+        );
+    }
+
+    #[test]
+    fn parse_mesh_ipv4_matches_only_cloudflare_one_cidr() {
+        let non_mesh = "lo0: inet 127.0.0.1 netmask 0xff000000\nen0: inet 192.168.1.42/24 brd 192.168.1.255";
+        assert_eq!(parse_mesh_ipv4_from_output(non_mesh), None);
+
+        let peer_only = "utun4: inet 192.168.1.5 --> 100.96.0.1 netmask 0xffffffff";
+        assert_eq!(parse_mesh_ipv4_from_output(peer_only), None);
+
+        let with_mesh = "en0: inet 192.168.1.42\nutun4: inet 100.96.0.2 --> 100.96.0.1";
+        let found = parse_mesh_ipv4_from_output(with_mesh).expect("finds mesh ip");
+        assert_eq!(found.ipv4().to_string(), "100.96.0.2");
+    }
+
+    #[test]
+    fn cli_parses_spoke_join_and_connect_and_rejects_bare_spoke() {
+        let join_cli = Cli::try_parse_from([
+            "autarky-one",
+            "spoke",
+            "join",
+            "evaristo://pair?token=pk_abc&brain=100.96.0.2:7421&exp=9999&tier=tier-b&pk=00",
+            "--spoke-id",
+            "pi-lab",
+            "--heartbeat-secs",
+            "5",
+        ])
+        .expect("parse spoke join");
+        assert!(matches!(
+            join_cli.command,
+            Command::Spoke {
+                action: SpokeCommand::Join { .. },
+            }
+        ));
+
+        let connect_cli = Cli::try_parse_from([
+            "autarky-one",
+            "spoke",
+            "connect",
+            "--heartbeat-secs",
+            "3",
+        ])
+        .expect("parse spoke connect");
+        assert!(matches!(
+            connect_cli.command,
+            Command::Spoke {
+                action: SpokeCommand::Connect {
+                    heartbeat_secs: 3,
+                    ..
+                },
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from(["autarky-one", "spoke"]).is_err(),
+            "bare spoke without subcommand must fail"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "autarky-one",
+                "spoke",
+                "--id",
+                "pi-lab",
+                "--mesh-bind",
+                "100.96.0.5:7421",
+            ])
+            .is_err(),
+            "removed legacy spoke flags must fail"
+        );
+    }
+
+    #[test]
+    fn derive_local_spoke_id_selects_non_hub_os_match_and_honors_override() {
+        let manifest_json = r#"{
+            "schemaVersion": 1,
+            "meshProvider": "cloudflare-one",
+            "syncIntervalSec": 120,
+            "hub": {
+                "hostSpokeId": "node2-mac",
+                "host": "100.96.0.3",
+                "user": "hub-user",
+                "bareRoot": "/srv/autarky-bare",
+                "transport": { "kind": "openssh-git-shell", "port": 22, "gitShellPath": "/usr/bin/git-shell" }
+            },
+            "compute": {
+                "spokeId": "node3-omarchy",
+                "host": "100.96.0.4",
+                "user": "compute-user",
+                "transport": "openssh",
+                "port": 22
+            },
+            "spokes": {
+                "autarky-hub": { "id": "autarky-hub", "os": "linux", "dualBootPair": null },
+                "node1-mac": { "id": "node1-mac", "os": "darwin", "dualBootPair": null },
+                "node2-mac": { "id": "node2-mac", "os": "darwin", "dualBootPair": null },
+                "node3-win": { "id": "node3-win", "os": "win32", "dualBootPair": "node3-omarchy" },
+                "node3-omarchy": { "id": "node3-omarchy", "os": "linux", "dualBootPair": "node3-win" }
+            },
+            "repos": {},
+            "deskflow": null
+        }"#;
+        let manifest = AutarkyManifest::parse_json(manifest_json).expect("valid manifest");
+
+        let mac_pick = derive_local_spoke_id_for_os(Some(&manifest), None, "macos", Some("workstation.local"))
+            .expect("macos pick");
+        assert_eq!(mac_pick.as_str(), "node1-mac");
+
+        let mac_host_pick = derive_local_spoke_id_for_os(Some(&manifest), None, "macos", Some("node2-mac.local"))
+            .expect("macos host match");
+        assert_eq!(mac_host_pick.as_str(), "node2-mac");
+
+        let explicit_pick = derive_local_spoke_id_for_os(Some(&manifest), Some("node3-omarchy"), "macos", None)
+            .expect("explicit pick");
+        assert_eq!(explicit_pick.as_str(), "node3-omarchy");
+
+        assert!(!host_token_matches("node1", "node10-mac"));
+        assert!(host_token_matches("node1", "node1-mac"));
+        assert!(host_token_matches("node2-mac", "node2-mac"));
+    }
+}
