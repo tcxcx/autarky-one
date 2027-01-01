@@ -1,6 +1,6 @@
 import type { SecretPlaneStatus, ThemePreset } from "../generated";
 import type { ConnectionMode } from "../lib/brainClient";
-import { REDACTED_APPS, THEME_META, THEME_ORDER } from "../lib/catalog";
+import { THEME_META, THEME_ORDER } from "../lib/catalog";
 import { IconClose, IconKey, IconShield } from "./Icons";
 
 interface SettingsDrawerProps {
@@ -8,6 +8,8 @@ interface SettingsDrawerProps {
   onSelectTheme: (theme: ThemePreset) => void;
   mode: ConnectionMode;
   secretPlane: SecretPlaneStatus;
+  redactionRules: readonly string[];
+  retentionPolicySummary: string;
   onClose: () => void;
 }
 
@@ -16,6 +18,8 @@ export function SettingsDrawer({
   onSelectTheme,
   mode,
   secretPlane,
+  redactionRules,
+  retentionPolicySummary,
   onClose,
 }: SettingsDrawerProps) {
   return (
@@ -161,18 +165,36 @@ export function SettingsDrawer({
             )}
           </section>
 
-          <section>
-            <h3 className="section-label">Spoke-Local Redaction Blocklist</h3>
-            <div className="redaction-chips">
-              {REDACTED_APPS.map((appName) => (
-                <span className="mono-tag" key={appName}>
-                  {appName}
-                </span>
-              ))}
-            </div>
+          <section aria-label="Synced redaction rules">
+            <h3 className="section-label">
+              Synced Redaction Rules ({redactionRules.length})
+            </h3>
+            {redactionRules.length === 0 ? (
+              <div className="triage-empty">
+                No active redaction rules reported by Brain.
+              </div>
+            ) : (
+              <div className="redaction-chips">
+                {redactionRules.map((rule) => (
+                  <span className="mono-tag" key={rule}>
+                    {rule}
+                  </span>
+                ))}
+              </div>
+            )}
             <p className="section-subtitle" style={{ marginTop: "8px", fontSize: "11px" }}>
-              Blocked windows and resolved secret values never leave the spoke or reach Evaristo prompts.
+              Synced from the Brain&apos;s live BlockedAppSet::security_defaults(). OS auth sheets block capture outright; third-party blocked windows are black-boxed in RAM.
             </p>
+          </section>
+
+          <section aria-label="Retention policy">
+            <h3 className="section-label">RAM-Only Retention Policy</h3>
+            <div className="retention-policy-box">
+              <div className="retention-policy-title">{retentionPolicySummary}</div>
+              <div className="retention-policy-sub">
+                Audio buffers and captured frames live in zeroized RAM only and are never written raw to disk. Task checkpoints persist scrubbed text only.
+              </div>
+            </div>
           </section>
         </div>
 

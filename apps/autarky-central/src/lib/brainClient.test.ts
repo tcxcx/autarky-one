@@ -10,7 +10,6 @@ import type {
   SessionSummaryView,
   ThemePreset,
   TurnSummary,
-  UiCommand,
   UiEvent,
 } from "../generated";
 import {
@@ -1014,32 +1013,254 @@ describe("phase 4 desktop contracts", () => {
     }
 
     const baseState = makeState();
-    const commands: UiCommand[] = [
-      {
+    const targetCardId = baseState.snapshot.library[0].id;
+    const started = applyLocalCommand(baseState, {
+      type: "start_desktop_task",
+      target: { spokeId: targetCardId, displayId: 2, sessionBootId: "boot-001" },
+      instruction: "open terminal",
+    });
+    const startedCard = started.snapshot.library.find((c) => c.id === targetCardId);
+    expect(startedCard?.evaristo.busy).toBe(true);
+    expect(startedCard?.evaristo.activeTask?.intent).toBe("desktop_control");
+    expect(startedCard?.evaristo.activeTask?.status).toBe("running");
+    expect(startedCard?.evaristo.activeTask?.targetDisplay).toBe(2);
+    expect(startedCard?.evaristo.activeTask?.location).toBe("local_brain");
+    const startedTaskId = startedCard?.evaristo.activeTask?.taskId ?? 0;
+    expect(startedTaskId).toBeGreaterThan(0);
+
+    const offlineBlocked = applyLocalCommand(baseState, {
+      type: "start_desktop_task",
+      target: {
+        spokeId: "workstation-linux",
+        displayId: 1,
+        sessionBootId: "boot-off",
+      },
+      instruction: "open terminal",
+    });
+    expect(offlineBlocked).toEqual(baseState);
+
+    const haltedState: FleetClientState = {
+      ...baseState,
+      snapshot: {
+        ...baseState.snapshot,
+        killSwitch: { halted: true, epoch: 9, source: "ui_button" },
+      },
+    };
+    expect(
+      applyLocalCommand(haltedState, {
         type: "start_desktop_task",
-        target: { spokeId: "edge-pi-02", displayId: 3, sessionBootId: "boot-001" },
+        target: { spokeId: targetCardId, displayId: 1, sessionBootId: "boot-001" },
         instruction: "open terminal",
+      }),
+    ).toEqual(haltedState);
+
+    const paused = applyLocalCommand(started, {
+      type: "pause_node_task",
+      spokeId: targetCardId,
+      taskId: startedTaskId,
+    });
+    expect(
+      paused.snapshot.library.find((c) => c.id === targetCardId)?.evaristo
+        .activeTask?.status,
+    ).toBe("paused");
+
+    const pausedHalted: FleetClientState = {
+      ...paused,
+      snapshot: {
+        ...paused.snapshot,
+        killSwitch: { halted: true, epoch: 10, source: "ui_button" },
       },
-      { type: "pause_node_task", spokeId: "edge-pi-02", taskId: 7 },
-      { type: "resume_node_task", spokeId: "edge-pi-02", taskId: 7 },
+    };
+    expect(
+      applyLocalCommand(pausedHalted, {
+        type: "resume_node_task",
+        spokeId: targetCardId,
+        taskId: startedTaskId,
+      }),
+    ).toEqual(pausedHalted);
+
+    const resumed = applyLocalCommand(paused, {
+      type: "resume_node_task",
+      spokeId: targetCardId,
+      taskId: startedTaskId,
+    });
+    expect(
+      resumed.snapshot.library.find((c) => c.id === targetCardId)?.evaristo
+        .activeTask?.status,
+    ).toBe("running");
+
+    const steered = applyLocalCommand(resumed, {
+      type: "steer_node_task",
+      spokeId: targetCardId,
+      taskId: startedTaskId,
+      correction: "use left window",
+    });
+    const steeredTask = steered.snapshot.library.find(
+      (c) => c.id === targetCardId,
+    )?.evaristo.activeTask;
+    expect(steeredTask?.recentSteps).toHaveLength(2);
+    expect(steeredTask?.recentSteps[1]?.actionSummary).toContain(
+      "use left window",
+    );
+
+    const cleared = applyLocalCommand(steered, {
+      type: "clear_overlays",
+      spokeId: targetCardId,
+      displayId: 2,
+    });
+    expect(cleared).toEqual(steered);
+
+    const nowMs = Date.now();
+    const pendingConsent = {
+      consentId: 4,
+      target: { spokeId: targetCardId, displayId: 2, sessionBootId: "boot-001" },
+      actionSummary: "Delete temp archive",
+      riskReason: "Destructive file action",
+      frameSeq: 12,
+      requestedAtMs: nowMs - 1000,
+      expiresAtMs: nowMs + 60_000,
+    };
+    const consentTask: NodeTaskView = {
+      ...SAMPLE_TASK,
+      spokeId: targetCardId,
+      taskId: 88,
+      intent: "desktop_control",
+      status: "awaiting_consent",
+      targetDisplay: 2,
+      currentStep: 2,
+      pendingConsent,
+      recentSteps: [],
+    };
+    const awaitingState: FleetClientState = {
+      ...baseState,
+      snapshot: {
+        ...baseState.snapshot,
+        library: baseState.snapshot.library.map((c) =>
+          c.id === targetCardId
+            ? {
+                ...c,
+                evaristoActive: true,
+                evaristo: {
+                  ...c.evaristo,
+                  busy: true,
+                  activeTask: consentTask,
+                },
+              }
+            : c,
+        ),
+      },
+    };
+    const approved = applyLocalCommand(awaitingState, {
+      type: "resolve_consent",
+      spokeId: targetCardId,
+      taskId: 88,
+      consentId: 4,
+      decision: "approve",
+    });
+    const approvedTask = approved.snapshot.library.find(
+      (c) => c.id === targetCardId,
+    )?.evaristo.activeTask;
+    expect(approvedTask?.status).toBe("running");
+    expect(approvedTask?.pendingConsent).toBeNull();
+    expect(approvedTask?.recentSteps).toHaveLength(1);
+
+    const denied = applyLocalCommand(awaitingState, {
+      type: "resolve_consent",
+      spokeId: targetCardId,
+      taskId: 88,
+      consentId: 4,
+      decision: "deny",
+    });
+    const deniedCard = denied.snapshot.library.find((c) => c.id === targetCardId);
+    expect(deniedCard?.evaristo.activeTask).toBeNull();
+    expect(deniedCard?.evaristo.lastCompletedTask?.status).toBe("cancelled");
+
+    const expiredAwaitingState: FleetClientState = {
+      ...awaitingState,
+      snapshot: {
+        ...awaitingState.snapshot,
+        library: awaitingState.snapshot.library.map((c) =>
+          c.id === targetCardId
+            ? {
+                ...c,
+                evaristo: {
+                  ...c.evaristo,
+                  activeTask: {
+                    ...consentTask,
+                    pendingConsent: {
+                      ...pendingConsent,
+                      expiresAtMs: nowMs - 1000,
+                    },
+                  },
+                },
+              }
+            : c,
+        ),
+      },
+    };
+    const expiredApprove = applyLocalCommand(expiredAwaitingState, {
+      type: "resolve_consent",
+      spokeId: targetCardId,
+      taskId: 88,
+      consentId: 4,
+      decision: "approve",
+    });
+    expect(
+      expiredApprove.snapshot.library.find((c) => c.id === targetCardId)
+        ?.evaristo.activeTask?.status,
+    ).toBe("awaiting_consent");
+
+    const capEventState = applyUiEvent(
+      awaitingState,
       {
-        type: "steer_node_task",
-        spokeId: "edge-pi-02",
-        taskId: 7,
-        correction: "use left window",
+        type: "capabilities_updated",
+        spokeId: targetCardId,
+        detail: {
+          ...sampleDetail,
+          card: {
+            ...SAMPLE_CARD,
+            id: targetCardId,
+            evaristo: {
+              ...SAMPLE_CARD.evaristo,
+              busy: false,
+              activeTask: null,
+            },
+          },
+        },
       },
-      {
-        type: "resolve_consent",
-        spokeId: "edge-pi-02",
-        taskId: 7,
-        consentId: 1,
-        decision: "approve",
-      },
-      { type: "clear_overlays", spokeId: "edge-pi-02", displayId: 3 },
-    ];
-    for (const cmd of commands) {
-      expect(applyLocalCommand(baseState, cmd)).toEqual(baseState);
-    }
+      "mac_studio_or_book",
+    );
+    expect(
+      capEventState.snapshot.library.find((c) => c.id === targetCardId)
+        ?.evaristo.activeTask?.status,
+    ).toBe("awaiting_consent");
+
+    const mergedSteps = mergeRecentTasks(
+      [
+        {
+          ...consentTask,
+          recentSteps: [
+            {
+              stepIdx: 0,
+              actionSummary: "click submit",
+              fingerprintHex: "deadbeef",
+              verified: true,
+              postFrameSha256Hex: "a".repeat(64),
+              executedAtMs: nowMs,
+            },
+          ],
+        },
+      ],
+      [
+        {
+          ...consentTask,
+          pendingConsent: null,
+          recentSteps: [],
+        },
+      ],
+    );
+    expect(mergedSteps[0]?.recentSteps).toHaveLength(1);
+    expect(mergedSteps[0]?.pendingConsent?.consentId).toBe(4);
   });
 
   test("rejects malformed recentSteps, displays, and permissions payloads", () => {

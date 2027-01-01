@@ -115,6 +115,32 @@ export function mergeRecentTasks(
     const current = byId.get(task.taskId);
     if (!current || isTaskStrictlyNewer(task, current)) {
       byId.set(task.taskId, task);
+      continue;
+    }
+    if (
+      current.updatedAtMs === task.updatedAtMs &&
+      taskStatusRank(current.status) === taskStatusRank(task.status)
+    ) {
+      const mergedSteps =
+        current.recentSteps.length === 0 && task.recentSteps.length > 0
+          ? task.recentSteps
+          : current.recentSteps;
+      const mergedConsent =
+        current.status === "awaiting_consent" &&
+        current.pendingConsent === null &&
+        task.pendingConsent !== null
+          ? task.pendingConsent
+          : current.pendingConsent;
+      if (
+        mergedSteps !== current.recentSteps ||
+        mergedConsent !== current.pendingConsent
+      ) {
+        byId.set(task.taskId, {
+          ...current,
+          recentSteps: mergedSteps,
+          pendingConsent: mergedConsent,
+        });
+      }
     }
   }
   return Array.from(byId.values())
@@ -810,6 +836,28 @@ export function applyUiEvent(
         },
       };
     case "capabilities_updated":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            if (card.id !== event.spokeId) {
+              return card;
+            }
+            const keepCurrentSummary = isEvaristoSummaryNewer(
+              card.evaristo,
+              event.detail.card.evaristo,
+            );
+            return keepCurrentSummary
+              ? {
+                  ...event.detail.card,
+                  evaristoActive: card.evaristoActive,
+                  evaristo: card.evaristo,
+                }
+              : event.detail.card;
+          }),
+        },
+      };
     case "overlays_cleared":
       return state;
     case "error":
@@ -1005,13 +1053,275 @@ export function applyLocalCommand(
         },
       };
     }
+    case "start_desktop_task": {
+      if (state.snapshot.killSwitch.halted) {
+        return state;
+      }
+      const targetCard = state.snapshot.library.find(
+        (card) => card.id === command.target.spokeId,
+      );
+      if (!targetCard || !targetCard.online) {
+        return state;
+      }
+      const nowMs = Date.now();
+      const nextTaskId =
+        state.snapshot.library.reduce((max, card) => {
+          const activeId = card.evaristo.activeTask?.taskId ?? 0;
+          const lastId = card.evaristo.lastCompletedTask?.taskId ?? 0;
+          return Math.max(max, activeId, lastId);
+        }, 0) + 1;
+      const nextTask: NodeTaskView = {
+        taskId: nextTaskId,
+        batchId: null,
+        spokeId: command.target.spokeId,
+        intent: "desktop_control",
+        origin: "device_sheet",
+        location:
+          command.target.spokeId === "brain-mac"
+            ? "local_brain"
+            : "remote_mesh",
+        status: "running",
+        instruction: command.instruction,
+        summary: `Pinned Display #${command.target.displayId} (boot ${command.target.sessionBootId.slice(0, 8)})`,
+        startedAtMs: nowMs,
+        updatedAtMs: nowMs,
+        latencyMs: null,
+        targetDisplay: command.target.displayId,
+        currentStep: 1,
+        pendingConsent: null,
+        recentSteps: [
+          {
+            stepIdx: 0,
+            actionSummary: `Bound target Display #${command.target.displayId}`,
+            fingerprintHex: "00000001",
+            verified: true,
+            postFrameSha256Hex: null,
+            executedAtMs: nowMs,
+          },
+        ],
+      };
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) =>
+            card.id === command.target.spokeId
+              ? {
+                  ...card,
+                  evaristoActive: true,
+                  evaristo: {
+                    ...card.evaristo,
+                    busy: true,
+                    activeTask: nextTask,
+                  },
+                }
+              : card,
+          ),
+        },
+      };
+    }
+    case "pause_node_task": {
+      const nowMs = Date.now();
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            const active = card.evaristo.activeTask;
+            if (
+              card.id !== command.spokeId ||
+              !active ||
+              active.taskId !== command.taskId ||
+              active.status !== "running"
+            ) {
+              return card;
+            }
+            return {
+              ...card,
+              evaristo: {
+                ...card.evaristo,
+                busy: true,
+                activeTask: {
+                  ...active,
+                  status: "paused",
+                  summary: "Paused by operator",
+                  updatedAtMs: nowMs,
+                },
+              },
+            };
+          }),
+        },
+      };
+    }
+    case "resume_node_task": {
+      if (state.snapshot.killSwitch.halted) {
+        return state;
+      }
+      const nowMs = Date.now();
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            const active = card.evaristo.activeTask;
+            if (
+              card.id !== command.spokeId ||
+              !active ||
+              active.taskId !== command.taskId ||
+              (active.status !== "paused" &&
+                active.status !== "paused_by_user_takeover")
+            ) {
+              return card;
+            }
+            return {
+              ...card,
+              evaristoActive: true,
+              evaristo: {
+                ...card.evaristo,
+                busy: true,
+                activeTask: {
+                  ...active,
+                  status: "running",
+                  summary: "Resumed by operator",
+                  updatedAtMs: nowMs,
+                },
+              },
+            };
+          }),
+        },
+      };
+    }
+    case "steer_node_task": {
+      const trimmed = command.correction.trim();
+      if (trimmed.length === 0) {
+        return state;
+      }
+      const nowMs = Date.now();
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            const active = card.evaristo.activeTask;
+            if (
+              card.id !== command.spokeId ||
+              !active ||
+              active.taskId !== command.taskId
+            ) {
+              return card;
+            }
+            const nextStepIdx =
+              active.recentSteps.length > 0
+                ? active.recentSteps[active.recentSteps.length - 1].stepIdx + 1
+                : 0;
+            const nextSteps = [
+              ...active.recentSteps,
+              {
+                stepIdx: nextStepIdx,
+                actionSummary: `Operator steer: ${trimmed}`,
+                fingerprintHex: "57ee0001",
+                verified: true,
+                postFrameSha256Hex: null,
+                executedAtMs: nowMs,
+              },
+            ];
+            return {
+              ...card,
+              evaristo: {
+                ...card.evaristo,
+                activeTask: {
+                  ...active,
+                  currentStep: nextStepIdx + 1,
+                  summary: `Steered: ${trimmed}`,
+                  updatedAtMs: nowMs,
+                  recentSteps: nextSteps,
+                },
+              },
+            };
+          }),
+        },
+      };
+    }
+    case "resolve_consent": {
+      const nowMs = Date.now();
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) => {
+            const active = card.evaristo.activeTask;
+            if (
+              card.id !== command.spokeId ||
+              !active ||
+              active.taskId !== command.taskId ||
+              active.status !== "awaiting_consent" ||
+              !active.pendingConsent ||
+              active.pendingConsent.consentId !== command.consentId
+            ) {
+              return card;
+            }
+            if (command.decision === "approve") {
+              if (
+                state.snapshot.killSwitch.halted ||
+                nowMs >= active.pendingConsent.expiresAtMs
+              ) {
+                return card;
+              }
+              const nextStepIdx =
+                active.recentSteps.length > 0
+                  ? active.recentSteps[active.recentSteps.length - 1].stepIdx + 1
+                  : 0;
+              return {
+                ...card,
+                evaristoActive: true,
+                evaristo: {
+                  ...card.evaristo,
+                  busy: true,
+                  activeTask: {
+                    ...active,
+                    status: "running",
+                    pendingConsent: null,
+                    currentStep: nextStepIdx + 1,
+                    summary: "Consent approved; resuming action",
+                    updatedAtMs: nowMs,
+                    recentSteps: [
+                      ...active.recentSteps,
+                      {
+                        stepIdx: nextStepIdx,
+                        actionSummary: `Approved consent #${command.consentId}: ${active.pendingConsent.actionSummary}`,
+                        fingerprintHex: "a9900e01",
+                        verified: true,
+                        postFrameSha256Hex: null,
+                        executedAtMs: nowMs,
+                      },
+                    ],
+                  },
+                },
+              };
+            }
+            const deniedTask: NodeTaskView = {
+              ...active,
+              status: "cancelled",
+              pendingConsent: null,
+              summary: `Consent #${command.consentId} denied by operator`,
+              updatedAtMs: nowMs,
+            };
+            return {
+              ...card,
+              evaristoActive: false,
+              evaristo: {
+                ...card.evaristo,
+                busy: false,
+                activeTask: null,
+                lastCompletedTask: deniedTask,
+              },
+            };
+          }),
+        },
+      };
+    }
     case "dispatch_node_task":
     case "cancel_node_task":
-    case "start_desktop_task":
-    case "pause_node_task":
-    case "resume_node_task":
-    case "steer_node_task":
-    case "resolve_consent":
     case "clear_overlays":
     case "ping_mcu":
     case "set_mcu_pin":
