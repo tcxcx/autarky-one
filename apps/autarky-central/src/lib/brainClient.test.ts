@@ -10,6 +10,7 @@ import type {
   SessionSummaryView,
   ThemePreset,
   TurnSummary,
+  UiCommand,
   UiEvent,
 } from "../generated";
 import {
@@ -26,6 +27,7 @@ import {
   mergeRecentTasks,
   saveStoredTheme,
   themeStorageKeyForFleet,
+  type BrainConnectionHandle,
   type ConnectionMode,
   type FleetClientState,
 } from "./brainClient";
@@ -694,129 +696,169 @@ describe("fleet-scoped theme storage", () => {
   });
 });
 
-describe("connectBrainClient reconnect behavior", () => {
-  test("schedules reconnect instead of switching to preview after a live session fails refresh", async () => {
-    const originalWindow = globalThis.window;
-    const originalFetch = globalThis.fetch;
-    const originalWebSocket = globalThis.WebSocket;
+interface FakeBrain {
+  sockets: FakeBrainSocket[];
+  delays: number[];
+  modes: ConnectionMode[];
+  fetchCount: () => number;
+  setReachable: (reachable: boolean) => void;
+  runReconnect: () => Promise<void>;
+  handle: BrainConnectionHandle;
+}
 
-    const scheduledDelays: number[] = [];
-    const modes: ConnectionMode[] = [];
-    let fetchCount = 0;
+class FakeBrainSocket {
+  static readonly OPEN = 1;
+  static created: FakeBrainSocket[] = [];
+  readyState = 0;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(_url: string) {
+    FakeBrainSocket.created.push(this);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(): void {
+    this.readyState = 3;
+  }
+  open(): void {
+    this.readyState = FakeBrainSocket.OPEN;
+    this.onopen?.();
+  }
+  drop(): void {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+}
 
-    const fakeSockets: Array<{
-      onopen: (() => void) | null;
-      onclose: (() => void) | null;
-      onmessage: ((event: { data: string }) => void) | null;
-      onerror: (() => void) | null;
-      close: () => void;
-    }> = [];
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) {
+    await Promise.resolve();
+  }
+}
 
-    class FakeWebSocket {
-      static readonly OPEN = 1;
-      readyState = FakeWebSocket.OPEN;
-      onopen: (() => void) | null = null;
-      onclose: (() => void) | null = null;
-      onmessage: ((event: { data: string }) => void) | null = null;
-      onerror: (() => void) | null = null;
-      constructor(_url: string) {
-        fakeSockets.push(this);
+async function withFakeBrain(
+  run: (brain: FakeBrain) => Promise<void>,
+): Promise<void> {
+  const originals = new Map(
+    ["window", "fetch", "WebSocket"].map((name) => [
+      name,
+      Object.getOwnPropertyDescriptor(globalThis, name),
+    ]),
+  );
+  const replaceGlobal = (name: string, value: unknown) =>
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+
+  FakeBrainSocket.created = [];
+  const delays: number[] = [];
+  const reconnects: Array<() => void> = [];
+  const modes: ConnectionMode[] = [];
+  let fetchCount = 0;
+  let reachable = true;
+
+  replaceGlobal("window", {
+    location: { search: "", protocol: "http:", host: "127.0.0.1:7421" },
+    setTimeout: (fn: () => void, ms: number) => {
+      if (ms < 1500) {
+        delays.push(ms);
+        reconnects.push(fn);
       }
-      send(_data: string): void {}
-      close(): void {
-        this.readyState = 3;
+      return delays.length;
+    },
+    clearTimeout: (_id: number) => {},
+    localStorage: { getItem: () => null, setItem: () => {} },
+  });
+  replaceGlobal("WebSocket", FakeBrainSocket);
+  replaceGlobal("fetch", async () => {
+    fetchCount += 1;
+    if (!reachable) {
+      throw new Error("brain restarting");
+    }
+    return new Response(JSON.stringify(PREVIEW_SNAPSHOT), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+
+  try {
+    const handle = connectBrainClient({
+      onLiveSnapshot: () => {},
+      onEvent: () => {},
+      onMode: (mode) => modes.push(mode),
+    });
+    await flushMicrotasks();
+    await run({
+      sockets: FakeBrainSocket.created,
+      delays,
+      modes,
+      fetchCount: () => fetchCount,
+      setReachable: (next) => {
+        reachable = next;
+      },
+      runReconnect: async () => {
+        reconnects.shift()?.();
+        await flushMicrotasks();
+      },
+      handle,
+    });
+    handle.close();
+  } finally {
+    for (const [name, descriptor] of originals) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, name, descriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, name);
       }
     }
+  }
+}
 
-    const reconnectCallbacks: Array<() => void> = [];
-    const fakeWindow = {
-      location: { search: "", protocol: "http:", host: "127.0.0.1:7421" },
-      setTimeout: (fn: () => void, ms: number) => {
-        if (ms < 1500) {
-          scheduledDelays.push(ms);
-          reconnectCallbacks.push(fn);
-        }
-        return scheduledDelays.length;
-      },
-      clearTimeout: (_id: number) => {},
-      localStorage: {
-        getItem: () => null,
-        setItem: () => {},
-      },
-    };
+describe("connectBrainClient connection state", () => {
+  test("keeps retrying with backoff instead of falling back to preview after a live session", async () => {
+    await withFakeBrain(async (brain) => {
+      brain.sockets[0].open();
+      brain.setReachable(false);
+      brain.sockets[0].drop();
+      await brain.runReconnect();
 
-    Object.defineProperty(globalThis, "window", {
-      value: fakeWindow,
-      configurable: true,
-      writable: true,
+      expect(brain.fetchCount()).toBe(2);
+      expect(brain.delays).toEqual([500, 1000]);
+      expect(brain.modes.includes("preview")).toBe(false);
     });
-    Object.defineProperty(globalThis, "WebSocket", {
-      value: FakeWebSocket,
-      configurable: true,
-      writable: true,
+  });
+
+  test("is live only while the command socket is open", async () => {
+    await withFakeBrain(async (brain) => {
+      expect(brain.modes).toEqual([]);
+      brain.sockets[0].open();
+      expect(brain.modes.at(-1)).toBe("live");
+      brain.sockets[0].drop();
+      expect(brain.modes.at(-1)).toBe("reconnecting");
+      await brain.runReconnect();
+      expect(brain.modes.at(-1)).toBe("reconnecting");
+      brain.sockets[1].open();
+      expect(brain.modes.at(-1)).toBe("live");
     });
+  });
 
-    Object.defineProperty(globalThis, "fetch", {
-      value: async () => {
-        fetchCount += 1;
-        if (fetchCount === 1) {
-          return new Response(JSON.stringify(PREVIEW_SNAPSHOT), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        throw new Error("brain restarting");
-      },
-      configurable: true,
-      writable: true,
+  test("send reports whether the kill-switch reached the socket", async () => {
+    await withFakeBrain(async (brain) => {
+      const halt: UiCommand = { type: "trigger_kill_switch" };
+      expect(brain.handle.send(halt)).toBe(false);
+      brain.sockets[0].open();
+      expect(brain.handle.send(halt)).toBe(true);
+      expect(brain.sockets[0].sent).toEqual([JSON.stringify(halt)]);
+      brain.sockets[0].drop();
+      expect(brain.handle.send(halt)).toBe(false);
+      expect(brain.sockets[0].sent).toHaveLength(1);
     });
-
-    try {
-      const handle = connectBrainClient({
-        onLiveSnapshot: () => {},
-        onEvent: () => {},
-        onMode: (mode) => modes.push(mode),
-      });
-
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(modes).toEqual(["live"]);
-      expect(fakeSockets).toHaveLength(1);
-
-      fakeSockets[0]?.onclose?.();
-      expect(reconnectCallbacks).toHaveLength(1);
-      expect(scheduledDelays[0]).toBe(500);
-
-      reconnectCallbacks.shift()?.();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(fetchCount).toBe(2);
-      expect(modes).toEqual(["live"]);
-      expect(reconnectCallbacks).toHaveLength(1);
-      expect(scheduledDelays[1]).toBe(1000);
-
-      handle.close();
-    } finally {
-      Object.defineProperty(globalThis, "window", {
-        value: originalWindow,
-        configurable: true,
-        writable: true,
-      });
-      Object.defineProperty(globalThis, "fetch", {
-        value: originalFetch,
-        configurable: true,
-        writable: true,
-      });
-      Object.defineProperty(globalThis, "WebSocket", {
-        value: originalWebSocket,
-        configurable: true,
-        writable: true,
-      });
-    }
   });
 });
 
