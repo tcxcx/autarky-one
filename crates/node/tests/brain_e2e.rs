@@ -1183,6 +1183,9 @@ for line in sys.stdin:
     .expect("start brain web server");
     let (_cookie, _write, mut read) = login_and_connect_ws(&server).await;
 
+    let enabled_status = runtime.screen_watcher.set_enabled(true).await;
+    assert!(enabled_status.enabled);
+
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<f32>>(4);
     let actor_for_loop = runtime.voice.clone();
     let forward_handle = tokio::spawn(async move {
@@ -1193,23 +1196,32 @@ for line in sys.stdin:
 
     let mut saw_halt = false;
     let mut saw_halt_turn = false;
-    for _ in 0..4 {
+    let mut saw_watcher_paused = false;
+    for _ in 0..6 {
         let ev = recv_event(&mut read).await;
         match ev["type"].as_str() {
             Some("kill_switch_changed") if ev["state"]["halted"] == true => {
                 saw_halt = true;
+            }
+            Some("screen_watcher_updated") if ev["status"]["enabled"] == false => {
+                saw_watcher_paused = true;
             }
             Some("turn_recorded") if ev["turn"]["outcomeLabel"] == "halt_automation" => {
                 saw_halt_turn = true;
             }
             _ => {}
         }
-        if saw_halt && saw_halt_turn {
+        if saw_halt && saw_halt_turn && saw_watcher_paused {
             break;
         }
     }
     assert!(saw_halt, "expected KillSwitchChanged event on WS");
     assert!(saw_halt_turn, "expected TurnRecorded event for halt_automation on WS");
+    assert!(
+        saw_watcher_paused,
+        "expected ScreenWatcherUpdated paused event on voice halt"
+    );
+    assert!(!runtime.screen_watcher.snapshot().enabled);
     assert!(kill_switch.is_halted());
 
     runtime.voice.force_stop_now();
@@ -1778,6 +1790,7 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
     let blocked_evt = recv_event(&mut read).await;
     assert_eq!(blocked_evt["type"], "screen_watcher_updated");
     assert_eq!(blocked_evt["status"]["blockedCount"], 1);
+    assert!(blocked_evt["status"]["lastError"].is_null());
     assert_eq!(
         blocked_evt["status"]["lastVerdict"]["blockedByPrivacy"],
         true
@@ -1803,6 +1816,7 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
     let triage_evt = recv_event(&mut read).await;
     assert_eq!(triage_evt["type"], "screen_watcher_updated");
     assert_eq!(triage_evt["status"]["blockedCount"], 1);
+    assert!(triage_evt["status"]["lastError"].is_null());
     assert_eq!(
         triage_evt["status"]["lastVerdict"]["blockedByPrivacy"],
         false
@@ -1848,9 +1862,12 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
         .unwrap();
     let halted_evt = recv_event(&mut read).await;
     assert_eq!(halted_evt["type"], "screen_watcher_updated");
+    assert!(halted_evt["status"]["lastError"]
+        .as_str()
+        .is_some_and(|msg| msg.contains("halted by kill switch")));
     assert_eq!(
         halted_evt["status"]["lastVerdict"]["recommendedAction"],
-        "alert_halted"
+        "notify_warning"
     );
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
     assert_eq!(request_count.load(Ordering::SeqCst), 1);
@@ -1961,6 +1978,7 @@ async fn mcu_ping_and_set_pin_over_ws_and_path_boundary() {
     let ping_evt = recv_event(&mut read).await;
     assert_eq!(ping_evt["type"], "mcu_ports_updated");
     assert_eq!(ping_evt["ports"][0]["lastStatus"], "pong");
+    assert_eq!(ping_evt["ports"][0]["lastStatusTone"], "ok");
 
     write
         .send(Message::Text(
@@ -1977,6 +1995,7 @@ async fn mcu_ping_and_set_pin_over_ws_and_path_boundary() {
     let pin_evt = recv_event(&mut read).await;
     assert_eq!(pin_evt["type"], "mcu_ports_updated");
     assert_eq!(pin_evt["ports"][0]["lastStatus"], "pin 13 high");
+    assert_eq!(pin_evt["ports"][0]["lastStatusTone"], "ok");
     assert_eq!(pin_evt["ports"][0]["lastTelemetry"], "gpio13=1");
 
     write
@@ -2039,6 +2058,7 @@ async fn mcu_ping_and_set_pin_over_ws_and_path_boundary() {
     let halted_mcu_evt = recv_event(&mut read).await;
     assert_eq!(halted_mcu_evt["type"], "mcu_ports_updated");
     assert_eq!(halted_mcu_evt["ports"][0]["lastStatus"], "halted");
+    assert_eq!(halted_mcu_evt["ports"][0]["lastStatusTone"], "bad");
     let halted_err = recv_event(&mut read).await;
     assert_eq!(halted_err["type"], "error");
     assert_eq!(handled_cmds.load(Ordering::SeqCst), 2);
@@ -2096,7 +2116,6 @@ async fn mesh_idle_timeout_marks_silent_spoke_offline_in_snapshot() {
         state_dir: Some(brain_state_dir.clone()),
         brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
         brain_pubkey: brain_identity.public_key_bytes(),
-        mesh_idle_timeout: idle_timeout,
         kill_switch: Some(kill_switch),
         pair_ledger: Some(pair_ledger),
         mesh_handle: Some(mesh_handle),
@@ -2171,4 +2190,167 @@ async fn mesh_idle_timeout_marks_silent_spoke_offline_in_snapshot() {
     runtime.shutdown().await;
     server.shutdown_graceful().await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn broadcast_screen_triage_intent_runs_live_pipeline_and_clears_errors() {
+    use autarky_runtime::screen::{
+        CapturedFrame, FrameCapturer, ScreenCaptureError, ScreenFuture, WindowCaptureMetadata,
+        WindowInspector,
+    };
+
+    struct StaticInspector;
+    impl WindowInspector for StaticInspector {
+        fn active_window(
+            &self,
+        ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+            Box::pin(async {
+                Ok(WindowCaptureMetadata {
+                    app_name: "Terminal".to_string(),
+                    bundle_id: Some("com.apple.Terminal".to_string()),
+                    window_title: "build".to_string(),
+                    private_browsing: false,
+                })
+            })
+        }
+    }
+
+    struct StaticCapturer;
+    impl FrameCapturer for StaticCapturer {
+        fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+            let jpeg = vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01,
+                0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+            ];
+            Box::pin(async move {
+                Ok(CapturedFrame {
+                    jpeg_bytes: jpeg,
+                    width: 16,
+                    height: 16,
+                })
+            })
+        }
+    }
+
+    let llm_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock llm");
+    let llm_addr = llm_listener.local_addr().expect("mock llm addr");
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(serde_json::json!({
+                "choices": [{
+                    "logprobs": {
+                        "content": [{
+                            "top_logprobs": [
+                                { "token": "A", "logprob": -0.01 },
+                                { "token": "S", "logprob": -4.0 }
+                            ]
+                        }]
+                    }
+                }]
+            }))
+        }),
+    );
+    let llm_task = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, llm_app).await;
+    });
+
+    let clef_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock systemone");
+    let clef_addr = clef_listener.local_addr().expect("mock systemone addr");
+    let clef_app = Router::new().route(
+        "/v1/systemone",
+        post(|| async {
+            Json(serde_json::json!({
+                "model": "clef-flash-mock",
+                "answers": {
+                    "actionable": { "type": "noul", "noul": 0.94 },
+                    "recommended_action": {
+                        "type": "choice",
+                        "choice": "notify_error",
+                        "probabilities": {
+                            "no_action": 0.02,
+                            "notify_warning": 0.05,
+                            "notify_error": 0.88,
+                            "prompt_user": 0.03,
+                            "alert_halted": 0.02
+                        },
+                        "confidence": 0.88
+                    },
+                    "urgency": {
+                        "type": "score",
+                        "score": 3.0,
+                        "legend": {
+                            "0": "calm",
+                            "1": "low",
+                            "2": "moderate",
+                            "3": "high",
+                            "4": "critical"
+                        },
+                        "probabilities": {
+                            "0": 0.02,
+                            "1": 0.05,
+                            "2": 0.13,
+                            "3": 0.65,
+                            "4": 0.15
+                        },
+                        "confidence": 0.85
+                    }
+                },
+                "usage": { "input_tokens": 100, "output_tokens": 10 }
+            }))
+        }),
+    );
+    let clef_task = tokio::spawn(async move {
+        let _ = axum::serve(clef_listener, clef_app).await;
+    });
+
+    let kill_switch = KillSwitchLatch::new();
+    let engine = DecisionEngine::with_endpoint(
+        format!("http://{llm_addr}"),
+        DecisionEngineConfig::phase1_qwen3_local(),
+        kill_switch.clone(),
+    )
+    .expect("construct decision engine");
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        kill_switch: Some(kill_switch),
+        decisions: Some(Arc::new(engine)),
+        screen_inspector: Some(Arc::new(StaticInspector)),
+        screen_capturer: Some(Arc::new(StaticCapturer)),
+        clef_endpoint: Some(format!("http://{clef_addr}")),
+        ..BrainConfig::default()
+    });
+
+    let events = runtime
+        .handle_ui_command(UiCommand::BroadcastCommand {
+            text: "check my screen".to_string(),
+        })
+        .await;
+    let saw_triage = events.iter().any(|ev| {
+        matches!(
+            ev,
+            autarky_core::UiEvent::ScreenWatcherUpdated { status }
+                if status.last_error.is_none()
+                    && status.last_verdict.as_ref().is_some_and(|v| {
+                        v.actionable && v.recommended_action == autarky_core::ScreenAction::NotifyError
+                    })
+        )
+    });
+    assert!(saw_triage, "expected ScreenWatcherUpdated with live verdict");
+    let saw_turn = events.iter().any(|ev| {
+        matches!(
+            ev,
+            autarky_core::UiEvent::TurnRecorded { turn }
+                if turn.outcome_label.starts_with("screen_triage:notify_error:")
+        )
+    });
+    assert!(saw_turn, "expected TurnRecorded with live screen_triage outcome");
+
+    runtime.shutdown().await;
+    llm_task.abort();
+    clef_task.abort();
 }

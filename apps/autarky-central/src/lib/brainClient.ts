@@ -8,6 +8,7 @@ import type {
   HaltSource,
   KillSwitchState,
   McuPortView,
+  McuStatusTone,
   NearbyCandidateView,
   RoutePolicy,
   RoutePreference,
@@ -152,6 +153,12 @@ const SCREEN_ACTION_SET = makeEnumSet<ScreenAction>({
   notify_error: true,
   prompt_user: true,
   alert_halted: true,
+});
+
+const MCU_STATUS_TONE_SET = makeEnumSet<McuStatusTone>({
+  ok: true,
+  warn: true,
+  bad: true,
 });
 
 function isThemePreset(value: unknown): value is ThemePreset {
@@ -301,7 +308,8 @@ function isScreenWatcherStatus(value: unknown): value is ScreenWatcherStatus {
     typeof value.enabled === "boolean" &&
     typeof value.backend === "string" &&
     isFiniteNumber(value.blockedCount) &&
-    (value.lastVerdict === null || isScreenTriageView(value.lastVerdict))
+    (value.lastVerdict === null || isScreenTriageView(value.lastVerdict)) &&
+    isNullableString(value.lastError)
   );
 }
 
@@ -313,6 +321,9 @@ function isMcuPortView(value: unknown): value is McuPortView {
     typeof value.port === "string" &&
     typeof value.label === "string" &&
     isNullableString(value.lastStatus) &&
+    (value.lastStatusTone === null ||
+      (typeof value.lastStatusTone === "string" &&
+        MCU_STATUS_TONE_SET.has(value.lastStatusTone))) &&
     isNullableString(value.lastTelemetry)
   );
 }
@@ -645,17 +656,20 @@ export function applyLocalCommand(
         },
       };
     }
-    case "toggle_screen_watcher":
+    case "toggle_screen_watcher": {
+      const effectiveEnabled =
+        command.enabled && !state.snapshot.killSwitch.halted;
       return {
         ...state,
         snapshot: {
           ...state.snapshot,
           screenWatcher: {
             ...state.snapshot.screenWatcher,
-            enabled: command.enabled,
+            enabled: effectiveEnabled,
           },
         },
       };
+    }
     case "trigger_screen_triage":
     case "ping_mcu":
     case "set_mcu_pin":

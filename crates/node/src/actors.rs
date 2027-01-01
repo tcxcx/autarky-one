@@ -2,16 +2,16 @@ use anyhow::{Context, Result};
 use autarky_core::{
     AutarkyManifest, BlockedAppSet, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
     DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetIntent, FleetRoster, HaltSource,
-    KillSwitchLatch, McuPortView, MeshBindAddr, MeshIpAddr, NearbyCandidateView, OpSecretRef,
-    RoutePolicy, RoutePreference, ScreenAction, ScreenTriageView, ScreenWatcherStatus,
-    ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor, SerialPortPath,
-    SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary,
-    UiCommand, UiEvent, UiSnapshot,
+    KillSwitchLatch, McuPortView, McuStatusTone, MeshBindAddr, MeshIpAddr, NearbyCandidateView,
+    OpSecretRef, RoutePolicy, RoutePreference, ScreenTriageView,
+    ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
+    SerialPortPath, SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId,
+    TurnSummary, UiCommand, UiEvent, UiSnapshot,
 };
 use autarky_runtime::decisions::{resolve_clef_model_paths, ClefSystemOneClient, DecisionEngine};
 use autarky_runtime::fs_util::atomic_write_private;
 use autarky_runtime::mcu::{McuBridge, McuCommand, McuDeviceDescriptor, McuError, McuTelemetry};
-use autarky_runtime::mesh::{MeshEvent, MeshServer, MeshServerHandle, PairTokenLedger, PeerAllowlist};
+use autarky_runtime::mesh::{MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist};
 use autarky_runtime::orca::{AgentFleet, AgentProvider, OrcaProvider, OrcaProviderConfig};
 use autarky_runtime::screen::{
     FrameCapturer, MacOsScreenCapturer, MacOsWindowInspector, PrivacyGatedScreenPipeline,
@@ -1136,6 +1136,7 @@ impl SessionHubActor {
 struct TurnExecutorContext {
     kill_switch: KillSwitchLatch,
     registry: FleetRegistryActor,
+    screen_watcher: Arc<ScreenWatcherActor>,
     decisions: Option<Arc<DecisionEngine>>,
     orca_provider: Option<Arc<OrcaProvider>>,
     mesh_handle: Option<Weak<MeshServerHandle>>,
@@ -1176,6 +1177,7 @@ impl TurnExecutorContext {
         match intent {
             FleetIntent::HaltAutomation => {
                 let state = self.kill_switch.trip(HaltSource::VoiceCommand);
+                let paused_screen = self.screen_watcher.pause_on_halt().await;
                 if let Some(mesh) = self.mesh_handle.as_ref().and_then(Weak::upgrade) {
                     mesh.broadcast_halt(HaltSource::VoiceCommand, state.epoch);
                 }
@@ -1184,6 +1186,9 @@ impl TurnExecutorContext {
                     listening: false,
                     speaking: false,
                 });
+                if let Some(status) = paused_screen {
+                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
+                }
                 "halt_automation".to_string()
             }
             FleetIntent::FocusNode => match target {
@@ -1214,8 +1219,29 @@ impl TurnExecutorContext {
                     None => format!("{intent:?}:orca_unconfigured"),
                 }
             }
-            FleetIntent::SyncGit => "sync_git:phase_2_unimplemented".to_string(),
-            FleetIntent::ScreenTriageActionable => "screen_triage:phase_2_unimplemented".to_string(),
+            FleetIntent::SyncGit => "sync_git:not_implemented".to_string(),
+            FleetIntent::ScreenTriageActionable => {
+                let status = self.screen_watcher.triage_once().await;
+                let outcome = if let Some(err) = &status.last_error {
+                    format!("screen_triage:error ({})", err.as_str())
+                } else if let Some(verdict) = &status.last_verdict {
+                    if verdict.blocked_by_privacy {
+                        "screen_triage:blocked_by_privacy".to_string()
+                    } else if verdict.actionable {
+                        format!(
+                            "screen_triage:{}:{}",
+                            verdict.recommended_action.as_str(),
+                            verdict.urgency_score
+                        )
+                    } else {
+                        "screen_triage:clear".to_string()
+                    }
+                } else {
+                    "screen_triage:no_verdict".to_string()
+                };
+                emitted.push(UiEvent::ScreenWatcherUpdated { status });
+                outcome
+            }
         }
     }
 }
@@ -1288,6 +1314,30 @@ fn short_confirmation_for_outcome(outcome_label: &str, lang: SpokenLang) -> Stri
             SpokenLang::Es => "A que nodo te refieres?".to_string(),
         };
     }
+    if outcome_label == "screen_triage:blocked_by_privacy" {
+        return match lang {
+            SpokenLang::En => "Screen blocked by privacy guard.".to_string(),
+            SpokenLang::Es => "Pantalla bloqueada por privacidad.".to_string(),
+        };
+    }
+    if outcome_label == "screen_triage:clear" {
+        return match lang {
+            SpokenLang::En => "Screen looks clear.".to_string(),
+            SpokenLang::Es => "La pantalla se ve despejada.".to_string(),
+        };
+    }
+    if outcome_label.starts_with("screen_triage:error") {
+        return match lang {
+            SpokenLang::En => "Screen triage failed.".to_string(),
+            SpokenLang::Es => "El triaje de pantalla fallo.".to_string(),
+        };
+    }
+    if outcome_label.starts_with("screen_triage:") {
+        return match lang {
+            SpokenLang::En => "Screen needs attention.".to_string(),
+            SpokenLang::Es => "La pantalla requiere atencion.".to_string(),
+        };
+    }
     match (outcome_label, lang) {
         ("halt_automation", SpokenLang::En) => "Halt active.".to_string(),
         ("halt_automation", SpokenLang::Es) => "Paro activo.".to_string(),
@@ -1297,17 +1347,9 @@ fn short_confirmation_for_outcome(outcome_label: &str, lang: SpokenLang) -> Stri
         ("decision_unavailable", SpokenLang::Es) => "Motor de decisiones no disponible.".to_string(),
         ("broadcast_queued", SpokenLang::En) => "Command received.".to_string(),
         ("broadcast_queued", SpokenLang::Es) => "Comando recibido.".to_string(),
-        ("sync_git:phase_2_unimplemented", SpokenLang::En) => {
-            "Git sync arrives in phase two.".to_string()
-        }
-        ("sync_git:phase_2_unimplemented", SpokenLang::Es) => {
-            "La sincronizacion git llega en la fase dos.".to_string()
-        }
-        ("screen_triage:phase_2_unimplemented", SpokenLang::En) => {
-            "Screen triage arrives in phase two.".to_string()
-        }
-        ("screen_triage:phase_2_unimplemented", SpokenLang::Es) => {
-            "El triaje de pantalla llega en la fase dos.".to_string()
+        ("sync_git:not_implemented", SpokenLang::En) => "Git sync is not available yet.".to_string(),
+        ("sync_git:not_implemented", SpokenLang::Es) => {
+            "La sincronizacion git aun no esta disponible.".to_string()
         }
         (_, SpokenLang::En) => "Done.".to_string(),
         (_, SpokenLang::Es) => "Listo.".to_string(),
@@ -2017,24 +2059,23 @@ pub struct ScreenWatcherActor {
     status_lock: Arc<AsyncMutex<()>>,
     pipeline_slot: Arc<AsyncMutex<Option<Arc<PrivacyGatedScreenPipeline>>>>,
     poll_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     init: Arc<ScreenWatcherInit>,
 }
 
 impl ScreenWatcherActor {
     fn spawn(init: ScreenWatcherInit, initial_enabled: bool) -> Self {
-        let status = ScreenWatcherStatus {
-            enabled: false,
-            backend: "clef-flash".to_string(),
-            blocked_count: 0,
-            last_verdict: None,
-        };
-        let (status_tx, status_rx) = watch::channel(Arc::new(status));
+        let (status_tx, status_rx) = watch::channel(Arc::new(ScreenWatcherStatus::default()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let actor = Self {
             status_tx,
             status_rx,
             status_lock: Arc::new(AsyncMutex::new(())),
             pipeline_slot: Arc::new(AsyncMutex::new(None)),
             poll_task: Arc::new(Mutex::new(None)),
+            shutdown_tx,
+            shutdown_rx,
             init: Arc::new(init),
         };
         if initial_enabled {
@@ -2063,6 +2104,7 @@ impl ScreenWatcherActor {
         enabled: Option<bool>,
         blocked_count: Option<u64>,
         last_verdict: Option<ScreenTriageView>,
+        last_error: Option<Option<ScrubbedText>>,
     ) -> ScreenWatcherStatus {
         let _guard = self.status_lock.lock().await;
         let current = (**self.status_rx.borrow()).clone();
@@ -2071,13 +2113,29 @@ impl ScreenWatcherActor {
             backend: current.backend,
             blocked_count: blocked_count.unwrap_or(current.blocked_count),
             last_verdict: last_verdict.or(current.last_verdict),
+            last_error: match last_error {
+                Some(err) => err,
+                None => current.last_error,
+            },
         };
         let _ = self.status_tx.send(Arc::new(next.clone()));
         next
     }
 
     async fn ensure_pipeline(&self) -> Result<Arc<PrivacyGatedScreenPipeline>, String> {
-        let mut slot = self.pipeline_slot.lock().await;
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return Err("Screen watcher shutting down".to_string());
+        }
+        let mut slot = tokio::select! {
+            guard = self.pipeline_slot.lock() => guard,
+            _ = shutdown_rx.changed() => {
+                return Err("Screen watcher shutting down".to_string());
+            }
+        };
+        if *shutdown_rx.borrow() {
+            return Err("Screen watcher shutting down".to_string());
+        }
         if let Some(existing) = slot.as_ref() {
             return Ok(Arc::clone(existing));
         }
@@ -2115,15 +2173,18 @@ impl ScreenWatcherActor {
                             .to_string()
                     })?,
                 };
-                let client = ClefSystemOneClient::start_with_llama(
-                    &model_path,
-                    &mmproj_path,
-                    DEFAULT_CLEF_STARTUP_TIMEOUT,
-                    DEFAULT_CLEF_REQUEST_TIMEOUT,
-                    self.init.kill_switch.clone(),
-                )
-                .await
-                .map_err(|err| err.to_string())?;
+                let client = tokio::select! {
+                    res = ClefSystemOneClient::start_with_llama(
+                        &model_path,
+                        &mmproj_path,
+                        DEFAULT_CLEF_STARTUP_TIMEOUT,
+                        DEFAULT_CLEF_REQUEST_TIMEOUT,
+                        self.init.kill_switch.clone(),
+                    ) => res.map_err(|err| err.to_string())?,
+                    _ = shutdown_rx.changed() => {
+                        return Err("Screen watcher shutting down".to_string());
+                    }
+                };
                 Arc::new(client)
             };
 
@@ -2140,149 +2201,155 @@ impl ScreenWatcherActor {
     }
 
     pub async fn set_enabled(&self, enabled: bool) -> ScreenWatcherStatus {
-        self.cancel_poll_task();
-        let effective_enabled = enabled && !self.init.kill_switch.is_halted();
-        let status = self
-            .publish_status(Some(effective_enabled), None, None)
-            .await;
+        let _guard = self.status_lock.lock().await;
+        let effective_enabled =
+            enabled && !self.init.kill_switch.is_halted() && !*self.shutdown_rx.borrow();
+        let current = (**self.status_rx.borrow()).clone();
+        let next = ScreenWatcherStatus {
+            enabled: effective_enabled,
+            backend: current.backend,
+            blocked_count: current.blocked_count,
+            last_verdict: current.last_verdict,
+            last_error: current.last_error,
+        };
+        let _ = self.status_tx.send(Arc::new(next.clone()));
 
-        if effective_enabled {
-            let actor = self.clone();
-            let interval = self.init.poll_interval.max(Duration::from_millis(50));
-            let handle = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    if actor.init.kill_switch.is_halted() || !actor.snapshot().enabled {
-                        break;
+        if let Ok(mut guard) = self.poll_task.lock() {
+            if effective_enabled
+                && !self.init.kill_switch.is_halted()
+                && !*self.shutdown_rx.borrow()
+            {
+                let actor = self.clone();
+                let interval = self.init.poll_interval.max(Duration::from_millis(50));
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = shutdown_rx.changed() => break,
+                        }
+                        if actor.init.kill_switch.is_halted()
+                            || !actor.snapshot().enabled
+                            || *shutdown_rx.borrow()
+                        {
+                            break;
+                        }
+                        let next = actor.triage_once().await;
+                        if !*shutdown_rx.borrow() {
+                            let _ = actor
+                                .init
+                                .events_tx
+                                .send(UiEvent::ScreenWatcherUpdated { status: next });
+                        }
                     }
-                    let next = actor.triage_once().await;
-                    let _ = actor
-                        .init
-                        .events_tx
-                        .send(UiEvent::ScreenWatcherUpdated { status: next });
+                });
+                if let Some(prev) = guard.replace(handle) {
+                    prev.abort();
                 }
-            });
-            if let Ok(mut guard) = self.poll_task.lock() {
-                *guard = Some(handle);
+            } else if let Some(prev) = guard.take() {
+                prev.abort();
             }
         }
-        status
+        next
     }
 
     pub async fn pause_on_halt(&self) -> Option<ScreenWatcherStatus> {
+        let _guard = self.status_lock.lock().await;
         self.cancel_poll_task();
-        if !self.snapshot().enabled {
+        let current = (**self.status_rx.borrow()).clone();
+        if !current.enabled {
             return None;
         }
-        Some(self.publish_status(Some(false), None, None).await)
+        let next = ScreenWatcherStatus {
+            enabled: false,
+            backend: current.backend,
+            blocked_count: current.blocked_count,
+            last_verdict: current.last_verdict,
+            last_error: current.last_error,
+        };
+        let _ = self.status_tx.send(Arc::new(next.clone()));
+        Some(next)
     }
 
     pub async fn triage_once(&self) -> ScreenWatcherStatus {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return (*self.snapshot()).clone();
+        }
         if self.init.kill_switch.is_halted() {
-            let verdict = ScreenTriageView {
-                actionable: false,
-                actionable_prob: 0.0,
-                recommended_action: ScreenAction::AlertHalted,
-                urgency_score: 0.0,
-                app_name: self.init.redactor.scrub(""),
-                summary_label: self
-                    .init
-                    .redactor
-                    .scrub("Screen triage refused: halted by kill switch"),
-                captured_at_ms: now_epoch_ms(),
-                latency_ms: 0,
-                blocked_by_privacy: false,
-            };
-            return self.publish_status(None, None, Some(verdict)).await;
+            let err = self
+                .init
+                .redactor
+                .scrub("Screen triage refused: halted by kill switch");
+            return self.publish_status(None, None, None, Some(Some(err))).await;
         }
 
         let pipeline = match self.ensure_pipeline().await {
             Ok(p) => p,
             Err(err) => {
-                let verdict = ScreenTriageView {
-                    actionable: false,
-                    actionable_prob: 0.0,
-                    recommended_action: ScreenAction::NoAction,
-                    urgency_score: 0.0,
-                    app_name: self.init.redactor.scrub(""),
-                    summary_label: self
-                        .init
-                        .redactor
-                        .scrub(&format!("Clef-Flash unavailable: {err}")),
-                    captured_at_ms: now_epoch_ms(),
-                    latency_ms: 0,
-                    blocked_by_privacy: false,
-                };
-                return self.publish_status(None, None, Some(verdict)).await;
+                if *shutdown_rx.borrow() {
+                    return (*self.snapshot()).clone();
+                }
+                let scrubbed = self
+                    .init
+                    .redactor
+                    .scrub(&format!("Clef-Flash unavailable: {err}"));
+                return self
+                    .publish_status(None, None, None, Some(Some(scrubbed)))
+                    .await;
             }
         };
 
+        if *shutdown_rx.borrow() {
+            return (*self.snapshot()).clone();
+        }
         if self.init.kill_switch.is_halted() {
-            let verdict = ScreenTriageView {
-                actionable: false,
-                actionable_prob: 0.0,
-                recommended_action: ScreenAction::AlertHalted,
-                urgency_score: 0.0,
-                app_name: self.init.redactor.scrub(""),
-                summary_label: self
-                    .init
-                    .redactor
-                    .scrub("Screen triage refused: halted by kill switch"),
-                captured_at_ms: now_epoch_ms(),
-                latency_ms: 0,
-                blocked_by_privacy: false,
-            };
-            return self.publish_status(None, None, Some(verdict)).await;
+            let err = self
+                .init
+                .redactor
+                .scrub("Screen triage refused: halted by kill switch");
+            return self.publish_status(None, None, None, Some(Some(err))).await;
         }
 
-        match pipeline.capture_and_triage_once("autarky-one brain").await {
+        let capture_res = tokio::select! {
+            res = pipeline.capture_and_triage_once("autarky-one brain") => res,
+            _ = shutdown_rx.changed() => return (*self.snapshot()).clone(),
+        };
+
+        match capture_res {
             Ok(verdict) => {
                 let blocked_count = pipeline.blocked_count();
-                self.publish_status(None, Some(blocked_count), Some(verdict))
+                self.publish_status(None, Some(blocked_count), Some(verdict), Some(None))
                     .await
             }
             Err(ScreenCaptureError::Halted) => {
-                let verdict = ScreenTriageView {
-                    actionable: false,
-                    actionable_prob: 0.0,
-                    recommended_action: ScreenAction::AlertHalted,
-                    urgency_score: 0.0,
-                    app_name: self.init.redactor.scrub(""),
-                    summary_label: self
-                        .init
-                        .redactor
-                        .scrub("Screen triage refused: halted by kill switch"),
-                    captured_at_ms: now_epoch_ms(),
-                    latency_ms: 0,
-                    blocked_by_privacy: false,
-                };
-                self.publish_status(None, Some(pipeline.blocked_count()), Some(verdict))
+                let err = self
+                    .init
+                    .redactor
+                    .scrub("Screen triage refused: halted by kill switch");
+                self.publish_status(None, Some(pipeline.blocked_count()), None, Some(Some(err)))
                     .await
             }
             Err(err) => {
-                let verdict = ScreenTriageView {
-                    actionable: false,
-                    actionable_prob: 0.0,
-                    recommended_action: ScreenAction::NoAction,
-                    urgency_score: 0.0,
-                    app_name: self.init.redactor.scrub(""),
-                    summary_label: self
-                        .init
-                        .redactor
-                        .scrub(&format!("Screen triage error: {err}")),
-                    captured_at_ms: now_epoch_ms(),
-                    latency_ms: 0,
-                    blocked_by_privacy: false,
-                };
-                self.publish_status(None, Some(pipeline.blocked_count()), Some(verdict))
-                    .await
+                let scrubbed = self
+                    .init
+                    .redactor
+                    .scrub(&format!("Screen triage error: {err}"));
+                self.publish_status(
+                    None,
+                    Some(pipeline.blocked_count()),
+                    None,
+                    Some(Some(scrubbed)),
+                )
+                .await
             }
         }
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.cancel_poll_task();
-        let _ = self.publish_status(Some(false), None, None).await;
+        let _ = self.publish_status(Some(false), None, None, None).await;
         let mut slot = self.pipeline_slot.lock().await;
         slot.take();
     }
@@ -2301,6 +2368,7 @@ fn descriptors_to_mcu_views(
                 port: port_str,
                 label: desc.label,
                 last_status: prev.and_then(|item| item.last_status.clone()),
+                last_status_tone: prev.and_then(|item| item.last_status_tone),
                 last_telemetry: prev.and_then(|item| item.last_telemetry.clone()),
             }
         })
@@ -2310,31 +2378,34 @@ fn descriptors_to_mcu_views(
 fn format_mcu_telemetry(
     telemetry: McuTelemetry,
     redactor: &SecretRedactor,
-) -> (String, Option<ScrubbedText>, Option<ScrubbedText>) {
+) -> (String, McuStatusTone, Option<ScrubbedText>, Option<ScrubbedText>) {
     match telemetry {
-        McuTelemetry::Pong => ("pong".to_string(), None, None),
+        McuTelemetry::Pong => ("pong".to_string(), McuStatusTone::Ok, None, None),
         McuTelemetry::PinState { pin, high } => {
             let state = if high { "high" } else { "low" };
             (
                 format!("pin {pin} {state}"),
+                McuStatusTone::Ok,
                 Some(redactor.scrub(&format!("gpio{pin}={}", if high { 1 } else { 0 }))),
                 None,
             )
         }
         McuTelemetry::Reading { sensor, value } => (
             "reading".to_string(),
+            McuStatusTone::Ok,
             Some(redactor.scrub(&format!("{sensor}={value}"))),
             None,
         ),
         McuTelemetry::LeaseApplied { target_id } => (
             "lease applied".to_string(),
+            McuStatusTone::Ok,
             Some(redactor.scrub(&target_id)),
             None,
         ),
         McuTelemetry::Fault { reason } => {
             let scrubbed = redactor.scrub(&reason);
             let status = format!("error: {}", scrubbed.as_str());
-            (status, None, Some(scrubbed))
+            (status, McuStatusTone::Bad, None, Some(scrubbed))
         }
     }
 }
@@ -2420,6 +2491,7 @@ impl McuActor {
         &self,
         port: &str,
         status: String,
+        tone: McuStatusTone,
         telemetry: Option<ScrubbedText>,
         keep_existing_telemetry: bool,
     ) -> Option<Vec<McuPortView>> {
@@ -2427,6 +2499,7 @@ impl McuActor {
         let mut next = (**self.ports_rx.borrow()).clone();
         let entry = next.iter_mut().find(|item| item.port == port)?;
         entry.last_status = Some(status);
+        entry.last_status_tone = Some(tone);
         if !keep_existing_telemetry || telemetry.is_some() {
             entry.last_telemetry = telemetry;
         }
@@ -2438,7 +2511,7 @@ impl McuActor {
         let mut emitted = Vec::new();
         if self.kill_switch.is_halted() {
             if let Some(ports) = self
-                .update_port_status(port, "halted".to_string(), None, true)
+                .update_port_status(port, "halted".to_string(), McuStatusTone::Bad, None, true)
                 .await
             {
                 emitted.push(UiEvent::McuPortsUpdated { ports });
@@ -2478,13 +2551,14 @@ impl McuActor {
 
         match McuBridge::send_command_to_port(&serial_port, &command, self.io_timeout).await {
             Ok(telemetry) => {
-                let (status, last_telemetry, err_msg) =
+                let (status, tone, last_telemetry, err_msg) =
                     format_mcu_telemetry(telemetry, &self.redactor);
                 let keep_existing = last_telemetry.is_none() && err_msg.is_none();
                 if let Some(ports) = self
                     .update_port_status(
                         serial_port.as_str(),
                         status,
+                        tone,
                         last_telemetry,
                         keep_existing,
                     )
@@ -2498,7 +2572,13 @@ impl McuActor {
             }
             Err(McuError::Timeout(_)) => {
                 if let Some(ports) = self
-                    .update_port_status(serial_port.as_str(), "timeout".to_string(), None, true)
+                    .update_port_status(
+                        serial_port.as_str(),
+                        "timeout".to_string(),
+                        McuStatusTone::Bad,
+                        None,
+                        true,
+                    )
                     .await
                 {
                     emitted.push(UiEvent::McuPortsUpdated { ports });
@@ -2515,6 +2595,7 @@ impl McuActor {
                     .update_port_status(
                         serial_port.as_str(),
                         format!("error: {}", scrubbed.as_str()),
+                        McuStatusTone::Bad,
                         None,
                         true,
                     )
@@ -2548,7 +2629,6 @@ pub struct BrainConfig {
     pub orca_poll_interval: Duration,
     pub enable_background_probes: bool,
     pub secret_refresh_interval: Duration,
-    pub mesh_idle_timeout: Duration,
     pub kill_switch: Option<KillSwitchLatch>,
     pub pair_ledger: Option<PairTokenLedger>,
     pub mesh_handle: Option<Arc<MeshServerHandle>>,
@@ -2586,7 +2666,6 @@ impl Default for BrainConfig {
             orca_poll_interval: Duration::from_secs(15),
             enable_background_probes: false,
             secret_refresh_interval: SECRET_REFRESH_INTERVAL,
-            mesh_idle_timeout: MeshServer::DEFAULT_IDLE_TIMEOUT,
             kill_switch: None,
             pair_ledger: None,
             mesh_handle: None,
@@ -2672,9 +2751,25 @@ impl BrainRuntime {
             events_tx.clone(),
             config.orca_poll_interval,
         );
+        let screen_watcher = ScreenWatcherActor::spawn(
+            ScreenWatcherInit {
+                inspector: config.screen_inspector,
+                capturer: config.screen_capturer,
+                triage_backend: config.screen_triage_backend,
+                clef_model_path: config.clef_model_path,
+                clef_mmproj_path: config.clef_mmproj_path,
+                clef_endpoint: config.clef_endpoint,
+                poll_interval: config.screen_poll_interval,
+                kill_switch: kill_switch.clone(),
+                redactor: config.redactor.clone(),
+                events_tx: events_tx.clone(),
+            },
+            config.screen_watcher_enabled,
+        );
         let turn_ctx = TurnExecutorContext {
             kill_switch: kill_switch.clone(),
             registry: registry.clone(),
+            screen_watcher: Arc::new(screen_watcher.clone()),
             decisions: config.decisions,
             orca_provider,
             mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
@@ -2693,21 +2788,6 @@ impl BrainRuntime {
             Some(events_tx.clone()),
             config.enable_background_probes,
             config.secret_refresh_interval,
-        );
-        let screen_watcher = ScreenWatcherActor::spawn(
-            ScreenWatcherInit {
-                inspector: config.screen_inspector,
-                capturer: config.screen_capturer,
-                triage_backend: config.screen_triage_backend,
-                clef_model_path: config.clef_model_path,
-                clef_mmproj_path: config.clef_mmproj_path,
-                clef_endpoint: config.clef_endpoint,
-                poll_interval: config.screen_poll_interval,
-                kill_switch: kill_switch.clone(),
-                redactor: config.redactor.clone(),
-                events_tx: events_tx.clone(),
-            },
-            config.screen_watcher_enabled,
         );
         let mcu_scanner = config.mcu_port_scanner.or_else(|| {
             config
@@ -3015,9 +3095,6 @@ impl BrainRuntime {
                     .await;
                 if outcome_label == "halt_automation" {
                     self.voice.force_stop_now();
-                    if let Some(status) = self.screen_watcher.pause_on_halt().await {
-                        emitted.push(UiEvent::ScreenWatcherUpdated { status });
-                    }
                 }
                 let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
                 if let Some(turn) = self
@@ -3293,5 +3370,137 @@ mod tests {
             mcu_cmd,
             "Connect MCU via USB to Brain host (brain-mac); auto-detected in Nearby"
         );
+    }
+
+    #[tokio::test]
+    async fn screen_watcher_stores_errors_separately_and_clears_on_verdict() {
+        use autarky_runtime::screen::{
+            CapturedFrame, ScreenFuture, WindowCaptureMetadata,
+        };
+
+        struct ToggleInspector {
+            fail: Arc<AtomicBool>,
+        }
+        impl WindowInspector for ToggleInspector {
+            fn active_window(
+                &self,
+            ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+                let should_fail = self.fail.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if should_fail {
+                        return Err(ScreenCaptureError::CommandFailed("inspector boom".to_string()));
+                    }
+                    Ok(WindowCaptureMetadata {
+                        app_name: "1Password".to_string(),
+                        bundle_id: Some("com.1password.1password".to_string()),
+                        window_title: "Vault".to_string(),
+                        private_browsing: false,
+                    })
+                })
+            }
+        }
+
+        struct UnusedCapturer;
+        impl FrameCapturer for UnusedCapturer {
+            fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+                Box::pin(async { Err(ScreenCaptureError::InvalidJpeg) })
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let (events_tx, _) = broadcast::channel(8);
+        let watcher = ScreenWatcherActor::spawn(
+            ScreenWatcherInit {
+                inspector: Some(Arc::new(ToggleInspector {
+                    fail: Arc::clone(&fail),
+                })),
+                capturer: Some(Arc::new(UnusedCapturer)),
+                triage_backend: None,
+                clef_model_path: None,
+                clef_mmproj_path: None,
+                clef_endpoint: Some("http://127.0.0.1:9".to_string()),
+                poll_interval: Duration::from_secs(60),
+                kill_switch: KillSwitchLatch::new(),
+                redactor: SecretRedactor::with_default_blocklist(),
+                events_tx,
+            },
+            false,
+        );
+
+        let err_status = watcher.triage_once().await;
+        assert!(err_status.last_verdict.is_none());
+        assert!(err_status
+            .last_error
+            .as_ref()
+            .is_some_and(|e| e.as_str().contains("inspector boom")));
+
+        fail.store(false, Ordering::Release);
+        let ok_status = watcher.triage_once().await;
+        assert!(ok_status.last_error.is_none());
+        assert!(ok_status
+            .last_verdict
+            .as_ref()
+            .is_some_and(|v| v.blocked_by_privacy));
+
+        watcher.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn screen_watcher_shutdown_cancels_inflight_triage_promptly() {
+        use autarky_runtime::screen::{CapturedFrame, ScreenFuture, WindowCaptureMetadata};
+
+        struct SlowInspector;
+        impl WindowInspector for SlowInspector {
+            fn active_window(
+                &self,
+            ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(WindowCaptureMetadata {
+                        app_name: "Terminal".to_string(),
+                        bundle_id: Some("com.apple.Terminal".to_string()),
+                        window_title: "slow".to_string(),
+                        private_browsing: false,
+                    })
+                })
+            }
+        }
+
+        struct UnusedCapturer;
+        impl FrameCapturer for UnusedCapturer {
+            fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+                Box::pin(async { Err(ScreenCaptureError::InvalidJpeg) })
+            }
+        }
+
+        let (events_tx, _) = broadcast::channel(8);
+        let watcher = ScreenWatcherActor::spawn(
+            ScreenWatcherInit {
+                inspector: Some(Arc::new(SlowInspector)),
+                capturer: Some(Arc::new(UnusedCapturer)),
+                triage_backend: None,
+                clef_model_path: None,
+                clef_mmproj_path: None,
+                clef_endpoint: Some("http://127.0.0.1:9".to_string()),
+                poll_interval: Duration::from_millis(50),
+                kill_switch: KillSwitchLatch::new(),
+                redactor: SecretRedactor::with_default_blocklist(),
+                events_tx,
+            },
+            false,
+        );
+
+        let _ = watcher.set_enabled(true).await;
+        let _ = watcher.set_enabled(true).await;
+        let triage_task = {
+            let w = watcher.clone();
+            tokio::spawn(async move { w.triage_once().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let shutdown_res = tokio::time::timeout(Duration::from_secs(2), watcher.shutdown()).await;
+        assert!(shutdown_res.is_ok(), "shutdown must not stall behind slow triage");
+        let triage_res = tokio::time::timeout(Duration::from_secs(2), triage_task).await;
+        assert!(triage_res.is_ok(), "inflight triage must cancel on shutdown");
     }
 }

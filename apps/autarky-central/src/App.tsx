@@ -625,9 +625,18 @@ export function App() {
               }
             }}
             onToggleScreenWatcher={(enabled) => {
+              if (enabled && client.snapshot.killSwitch.halted) {
+                showToast(
+                  "Fleet is halted. Reset kill-switch to enable watcher.",
+                  "error",
+                );
+                return;
+              }
               dispatchCommand({ type: "toggle_screen_watcher", enabled });
               showToast(
-                enabled ? "Clef-Flash screen watcher active." : "Clef-Flash screen watcher paused.",
+                enabled
+                  ? "Clef-Flash screen watcher active."
+                  : "Clef-Flash screen watcher paused.",
               );
             }}
             onTriggerScreenTriage={() => {

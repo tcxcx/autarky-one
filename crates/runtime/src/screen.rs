@@ -424,11 +424,11 @@ impl PrivacyGatedScreenPipeline {
 fn is_window_blocked(blocked_apps: &BlockedAppSet, meta: &WindowCaptureMetadata) -> bool {
     meta.private_browsing
         || is_private_window_title(&meta.window_title)
-        || blocked_apps.matches_window(&meta.app_name, &meta.window_title)
-        || meta.bundle_id.as_deref().is_some_and(|bid| {
-            blocked_apps.matches_window(bid, &meta.window_title)
-                || blocked_apps.matches_window(bid, bid)
-        })
+        || blocked_apps.matches_window_with_bundle(
+            &meta.app_name,
+            meta.bundle_id.as_deref(),
+            &meta.window_title,
+        )
 }
 
 fn unix_time_ms() -> u64 {

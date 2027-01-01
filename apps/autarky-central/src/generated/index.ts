@@ -8,6 +8,7 @@ export type { DiscoverySource } from './DiscoverySource';
 export type { HaltSource } from './HaltSource';
 export type { KillSwitchState } from './KillSwitchState';
 export type { McuPortView } from './McuPortView';
+export type { McuStatusTone } from './McuStatusTone';
 export type { NearbyCandidateView } from './NearbyCandidateView';
 export type { RoutePolicy } from './RoutePolicy';
 export type { RoutePreference } from './RoutePreference';

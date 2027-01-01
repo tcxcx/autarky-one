@@ -560,7 +560,6 @@ async fn run_brain(args: BrainRunArgs) -> Result<()> {
         local_spoke_id,
         enable_orca_polling: true,
         enable_background_probes: true,
-        mesh_idle_timeout: MeshServer::DEFAULT_IDLE_TIMEOUT,
         kill_switch: Some(kill_switch),
         pair_ledger: Some(pair_ledger),
         mesh_handle,

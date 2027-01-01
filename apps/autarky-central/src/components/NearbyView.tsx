@@ -12,20 +12,6 @@ interface NearbyViewProps {
   onSetMcuPin: (port: string, pin: number, high: boolean) => void;
 }
 
-const MCU_ERROR_KEYWORDS = [
-  "error",
-  "fail",
-  "timeout",
-  "denied",
-  "halted",
-  "refused",
-] as const;
-
-function mcuStatusTone(status: string): "ok" | "bad" {
-  const lower = status.toLowerCase();
-  return MCU_ERROR_KEYWORDS.some((kw) => lower.includes(kw)) ? "bad" : "ok";
-}
-
 export function NearbyView({
   candidates,
   mcuPorts,
@@ -181,7 +167,7 @@ export function NearbyView({
                     <div className="endpoint-row" style={{ marginTop: "4px" }}>
                       <span className="mono-tag">{entry.port}</span>
                       {entry.lastStatus && (
-                        <span className="badge" data-tone={mcuStatusTone(entry.lastStatus)}>
+                        <span className="badge" data-tone={entry.lastStatusTone ?? "ok"}>
                           {entry.lastStatus}
                         </span>
                       )}

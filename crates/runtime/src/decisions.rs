@@ -660,17 +660,6 @@ impl ClefSystemOneClient {
         Ok(parsed)
     }
 
-    pub async fn triage_screen(
-        &self,
-        state_summary: &str,
-        frame: &RedactedFrame,
-        captured_at_ms: u64,
-        redactor: &SecretRedactor,
-    ) -> Result<ScreenTriageView, DecisionRuntimeError> {
-        self.triage_screen_for_app(state_summary, state_summary, frame, captured_at_ms, redactor)
-            .await
-    }
-
     pub async fn triage_screen_for_app(
         &self,
         state_summary: &str,

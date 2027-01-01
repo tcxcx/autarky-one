@@ -199,6 +199,27 @@ pub struct ScreenWatcherStatus {
     #[ts(type = "number")]
     pub blocked_count: u64,
     pub last_verdict: Option<ScreenTriageView>,
+    pub last_error: Option<ScrubbedText>,
+}
+
+impl Default for ScreenWatcherStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: "clef-flash".to_string(),
+            blocked_count: 0,
+            last_verdict: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McuStatusTone {
+    Ok,
+    Warn,
+    Bad,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
@@ -207,6 +228,7 @@ pub struct McuPortView {
     pub port: String,
     pub label: String,
     pub last_status: Option<String>,
+    pub last_status_tone: Option<McuStatusTone>,
     pub last_telemetry: Option<ScrubbedText>,
 }
 

@@ -250,6 +250,7 @@ pub enum CaptureRedactionOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockedAppSet {
     process_patterns: Vec<String>,
+    bundle_ids: Vec<String>,
     title_substrings: Vec<String>,
 }
 
@@ -266,6 +267,17 @@ impl BlockedAppSet {
                 "exodus",
                 "metamask",
                 "phantom",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            bundle_ids: vec![
+                "com.apple.keychainaccess",
+                "com.agilebits.onepassword7",
+                "com.1password.1password",
+                "com.bitwarden.desktop",
+                "org.keepassxc.keepassxc",
+                "com.apple.systempreferences",
             ]
             .into_iter()
             .map(str::to_string)
@@ -323,6 +335,33 @@ impl BlockedAppSet {
             }
         }
         None
+    }
+
+    pub fn matched_rule_with_bundle(
+        &self,
+        process_name: &str,
+        bundle_id: Option<&str>,
+        window_title: &str,
+    ) -> Option<String> {
+        if let Some(bid) = bundle_id {
+            let bid_lower = bid.trim().to_ascii_lowercase();
+            for pattern in &self.bundle_ids {
+                if bid_lower.contains(pattern) {
+                    return Some(format!("bundle:{pattern}"));
+                }
+            }
+        }
+        self.matched_rule(process_name, window_title)
+    }
+
+    pub fn matches_window_with_bundle(
+        &self,
+        process_name: &str,
+        bundle_id: Option<&str>,
+        window_title: &str,
+    ) -> bool {
+        self.matched_rule_with_bundle(process_name, bundle_id, window_title)
+            .is_some()
     }
 
     pub fn matches_window(&self, process_name: &str, window_title: &str) -> bool {
@@ -685,6 +724,34 @@ mod tests {
             .with_extra(vec!["".to_string(), "   ".to_string()], vec!["".to_string()]);
         assert!(!set.matches_window("Ghostty", "orca terminal"));
         assert!(set.matches_window("1Password", "Main Vault"));
+    }
+
+    #[test]
+    fn blocked_app_set_matches_localized_process_by_bundle_id() {
+        let set = BlockedAppSet::security_defaults();
+        assert!(set.matches_window_with_bundle(
+            "Acceso a Llaveros",
+            Some("com.apple.keychainaccess"),
+            "inicio de sesion",
+        ));
+        assert_eq!(
+            set.matched_rule_with_bundle(
+                "Acceso a Llaveros",
+                Some("COM.APPLE.KEYCHAINACCESS"),
+                "inicio de sesion",
+            ),
+            Some("bundle:com.apple.keychainaccess".to_string())
+        );
+        assert!(set.matches_window_with_bundle(
+            "Ajustes del Sistema",
+            Some("com.apple.systempreferences"),
+            "Contrasenas",
+        ));
+        assert!(!set.matches_window_with_bundle(
+            "Terminal",
+            Some("com.apple.Terminal"),
+            "build log",
+        ));
     }
 
     #[test]

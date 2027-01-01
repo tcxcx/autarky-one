@@ -89,6 +89,7 @@ const SAMPLE_SCREEN_STATUS: ScreenWatcherStatus = {
     latencyMs: 148,
     blockedByPrivacy: false,
   },
+  lastError: null,
 };
 
 const SAMPLE_MCU_PORTS: McuPortView[] = [
@@ -96,6 +97,7 @@ const SAMPLE_MCU_PORTS: McuPortView[] = [
     port: "/dev/cu.usbmodem1101",
     label: "cu.usbmodem1101",
     lastStatus: "pong",
+    lastStatusTone: "ok",
     lastTelemetry: "temp=23.5C",
   },
 ];
@@ -159,6 +161,38 @@ describe("isSnapshot", () => {
       mcuPorts: [{ port: "/dev/cu.usbmodem1" }],
     };
     expect(isSnapshot(badMcuPorts)).toBe(false);
+
+    const badMcuTone = {
+      ...PREVIEW_SNAPSHOT,
+      mcuPorts: [{ ...SAMPLE_MCU_PORTS[0], lastStatusTone: "critical" }],
+    };
+    expect(isSnapshot(badMcuTone)).toBe(false);
+
+    const badScreenError = {
+      ...PREVIEW_SNAPSHOT,
+      screenWatcher: { ...SAMPLE_SCREEN_STATUS, lastError: 123 },
+    };
+    expect(isSnapshot(badScreenError)).toBe(false);
+
+    const validMcuTones = {
+      ...PREVIEW_SNAPSHOT,
+      mcuPorts: [
+        { ...SAMPLE_MCU_PORTS[0], lastStatusTone: "ok" },
+        { ...SAMPLE_MCU_PORTS[0], lastStatusTone: "warn" },
+        { ...SAMPLE_MCU_PORTS[0], lastStatusTone: "bad" },
+        { ...SAMPLE_MCU_PORTS[0], lastStatusTone: null },
+      ],
+    };
+    expect(isSnapshot(validMcuTones)).toBe(true);
+
+    const validScreenError = {
+      ...PREVIEW_SNAPSHOT,
+      screenWatcher: {
+        ...SAMPLE_SCREEN_STATUS,
+        lastError: "Clef-Flash unavailable: connection refused",
+      },
+    };
+    expect(isSnapshot(validScreenError)).toBe(true);
   });
 });
 
@@ -432,7 +466,7 @@ describe("buildPreviewInvite", () => {
 });
 
 describe("applyLocalCommand", () => {
-  test("toggles screen watcher enabled state without altering other fields", () => {
+  test("toggles screen watcher enabled state and respects halted latch", () => {
     const initial = makeState();
     const enabledState = applyLocalCommand(initial, {
       type: "toggle_screen_watcher",
@@ -451,6 +485,32 @@ describe("applyLocalCommand", () => {
       ...initial.snapshot.screenWatcher,
       enabled: false,
     });
+
+    const haltedState: FleetClientState = {
+      ...initial,
+      snapshot: {
+        ...initial.snapshot,
+        killSwitch: { halted: true, epoch: 2, source: "ui_button" },
+      },
+    };
+    const refusedEnable = applyLocalCommand(haltedState, {
+      type: "toggle_screen_watcher",
+      enabled: true,
+    });
+    expect(refusedEnable.snapshot.screenWatcher.enabled).toBe(false);
+
+    const haltedActive: FleetClientState = {
+      ...haltedState,
+      snapshot: {
+        ...haltedState.snapshot,
+        screenWatcher: { ...haltedState.snapshot.screenWatcher, enabled: true },
+      },
+    };
+    const allowedDisable = applyLocalCommand(haltedActive, {
+      type: "toggle_screen_watcher",
+      enabled: false,
+    });
+    expect(allowedDisable.snapshot.screenWatcher.enabled).toBe(false);
   });
 
   test("leaves local snapshot intact for live-only screen triage and MCU commands", () => {

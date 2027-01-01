@@ -266,6 +266,7 @@ mod tests {
         crate::screen::ScreenAction::export_all_to(&out_dir).expect("ScreenAction");
         crate::screen::ScreenTriageView::export_all_to(&out_dir).expect("ScreenTriageView");
         ScreenWatcherStatus::export_all_to(&out_dir).expect("ScreenWatcherStatus");
+        crate::screen::McuStatusTone::export_all_to(&out_dir).expect("McuStatusTone");
         McuPortView::export_all_to(&out_dir).expect("McuPortView");
         TurnSummary::export_all_to(&out_dir).expect("TurnSummary");
         UiCommand::export_all_to(&out_dir).expect("UiCommand");
@@ -283,6 +284,7 @@ mod tests {
             "HaltSource",
             "KillSwitchState",
             "McuPortView",
+            "McuStatusTone",
             "NearbyCandidateView",
             "RoutePolicy",
             "RoutePreference",
@@ -422,6 +424,7 @@ mod tests {
                     latency_ms: 0,
                     blocked_by_privacy: true,
                 }),
+                last_error: None,
             },
         };
         let screen_json =
@@ -430,6 +433,7 @@ mod tests {
         assert_eq!(screen_json["status"]["enabled"], true);
         assert_eq!(screen_json["status"]["backend"], "clef-flash");
         assert_eq!(screen_json["status"]["blockedCount"], 3);
+        assert!(screen_json["status"]["lastError"].is_null());
         assert_eq!(
             screen_json["status"]["lastVerdict"]["blockedByPrivacy"],
             true
@@ -444,6 +448,7 @@ mod tests {
                 port: "/dev/cu.usbmodem1101".to_string(),
                 label: "cu.usbmodem1101".to_string(),
                 last_status: Some("pong".to_string()),
+                last_status_tone: Some(crate::screen::McuStatusTone::Ok),
                 last_telemetry: Some(ScrubbedText::from_static("temp=23.5C")),
             }],
         };
@@ -452,6 +457,7 @@ mod tests {
         assert_eq!(mcu_json["ports"][0]["port"], "/dev/cu.usbmodem1101");
         assert_eq!(mcu_json["ports"][0]["label"], "cu.usbmodem1101");
         assert_eq!(mcu_json["ports"][0]["lastStatus"], "pong");
+        assert_eq!(mcu_json["ports"][0]["lastStatusTone"], "ok");
         assert_eq!(mcu_json["ports"][0]["lastTelemetry"], "temp=23.5C");
     }
 }

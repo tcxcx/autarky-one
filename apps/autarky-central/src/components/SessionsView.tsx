@@ -172,6 +172,7 @@ export function SessionsView({
                 <button
                   type="button"
                   className="ghost-btn"
+                  disabled={halted && !screenWatcher.enabled}
                   onClick={() => onToggleScreenWatcher(!screenWatcher.enabled)}
                 >
                   {screenWatcher.enabled ? "Pause watcher" : "Enable watcher"}
@@ -185,6 +186,17 @@ export function SessionsView({
                   Triage now
                 </button>
               </div>
+
+              {screenWatcher.lastError && screenWatcher.lastError.trim().length > 0 && (
+                <div className="triage-verdict" role="alert">
+                  <div className="badge-cluster">
+                    <span className="badge" data-tone="bad">
+                      Triage Error
+                    </span>
+                  </div>
+                  <div className="triage-summary">{screenWatcher.lastError}</div>
+                </div>
+              )}
 
               {lastVerdict ? (
                 <div className="triage-verdict">

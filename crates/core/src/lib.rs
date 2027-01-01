@@ -19,7 +19,7 @@ pub use fleet::{
 };
 pub use screen::{
     blocked_privacy_verdict, build_screen_triage_request, parse_screen_triage_response,
-    McuPortView, ScreenAction, ScreenError, ScreenTriageView, ScreenWatcherStatus,
+    McuPortView, McuStatusTone, ScreenAction, ScreenError, ScreenTriageView, ScreenWatcherStatus,
     SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse, SystemOneUsage,
     MAX_SCORE_LEVELS, MAX_SYSTEM_ONE_QUESTIONS, MIN_CHOICE_OPTIONS, MIN_SCORE_LEVELS,
 };

@@ -47,12 +47,14 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
     backend: "clef-flash",
     blockedCount: 0,
     lastVerdict: null,
+    lastError: null,
   },
   mcuPorts: [
     {
       port: "/dev/cu.usbserial-2140",
       label: "cu.usbserial-2140",
       lastStatus: "ready",
+      lastStatusTone: "ok",
       lastTelemetry: null,
     },
   ],
