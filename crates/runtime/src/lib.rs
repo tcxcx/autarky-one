@@ -37,6 +37,9 @@ pub mod screen;
 #[cfg(feature = "desktop-control")]
 pub mod desktop;
 
+#[cfg(feature = "desktop-control")]
+pub mod desktop_cross_os;
+
 #[cfg(feature = "vision-agent")]
 pub mod vision_agent;
 
