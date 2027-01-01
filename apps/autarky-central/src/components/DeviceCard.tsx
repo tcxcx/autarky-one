@@ -82,7 +82,7 @@ export function DeviceCard({
     card.latencyMs !== null
       ? `${card.latencyMs} ms`
       : card.online
-        ? "online"
+        ? "not measured"
         : "unreachable";
 
   const handleCardClick = () => {

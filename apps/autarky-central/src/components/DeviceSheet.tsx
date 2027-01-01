@@ -9,6 +9,7 @@ import type {
   DisplayId,
   FleetIntent,
   NodeTaskView,
+  PermissionPosture,
   PermissionState,
   RoutePolicy,
   TaskId,
@@ -27,17 +28,22 @@ import {
 } from "../lib/catalog";
 import { ConsentBanner, shortSessionBootId } from "./ConsentBanner";
 import { DeviceIllustration } from "./DeviceIllustration";
+import { EmptyState } from "./EmptyState";
 import { Encoder } from "./Encoder";
-import { IconChevronRight, IconClose, IconShield } from "./Icons";
+import { IconChevronRight, IconClose } from "./Icons";
 import { ScreenVerdict } from "./ScreenVerdict";
 import { SecretBindings } from "./SecretBindings";
 
 interface DeviceSheetProps {
-  detail: DeviceDetailView;
+  card: DeviceCardView;
+  detail: DeviceDetailView | null;
+  detailFailed: boolean;
+  recentTasks: readonly NodeTaskView[];
   batchTargets: readonly DeviceCardView[];
   halted: boolean;
   instant?: boolean;
   nowMs?: number;
+  onRetryDetail: () => void;
   onClose: () => void;
   onSwitchNode: (spokeId: string) => void;
   onSetRoute: (spokeId: string, route: RoutePolicy) => void;
@@ -60,6 +66,18 @@ interface DeviceSheetProps {
     decision: ConsentDecision,
   ) => void;
   onClearOverlays: (spokeId: string, displayId: DisplayId | null) => void;
+}
+
+const NO_DISPLAYS: readonly DisplayDescriptor[] = [];
+
+function hasReportedPermissions(permissions: PermissionPosture): boolean {
+  return [
+    permissions.screenRecording,
+    permissions.accessibility,
+    permissions.postInput,
+    permissions.listenInput,
+    permissions.portalRemoteDesktop,
+  ].some((state) => state === "granted" || state === "denied");
 }
 
 function pickDefaultDisplayId(
@@ -121,6 +139,32 @@ function StateFact({
       <span className="state" data-tone={tone}>
         {children}
       </span>
+    </div>
+  );
+}
+
+function Meter({
+  label,
+  percent,
+  tone,
+}: {
+  label: string;
+  percent: number;
+  tone?: "warn";
+}) {
+  return (
+    <div>
+      <div className="metric-top">
+        <span>{label}</span>
+        <span className="mono">{percent}%</span>
+      </div>
+      <div className="meter-track">
+        <div
+          className="meter-fill"
+          data-tone={tone}
+          style={{ width: `${Math.min(100, percent)}%` }}
+        />
+      </div>
     </div>
   );
 }
@@ -195,11 +239,15 @@ function StepTimeline({ task, open }: { task: NodeTaskView; open: boolean }) {
 }
 
 export function DeviceSheet({
+  card,
   detail,
+  detailFailed,
+  recentTasks: allRecentTasks,
   batchTargets,
   halted,
   instant = false,
   nowMs,
+  onRetryDetail,
   onClose,
   onSwitchNode,
   onSetRoute,
@@ -214,12 +262,12 @@ export function DeviceSheet({
   onResolveConsent,
   onClearOverlays,
 }: DeviceSheetProps) {
-  const { card } = detail;
+  const displays = detail?.displays ?? NO_DISPLAYS;
   const [promptText, setPromptText] = useState("");
   const [desktopInstruction, setDesktopInstruction] = useState("");
   const [steerText, setSteerText] = useState("");
   const [selectedDisplayId, setSelectedDisplayId] = useState<DisplayId | null>(
-    () => pickDefaultDisplayId(detail.displays),
+    () => pickDefaultDisplayId(displays),
   );
   const [displayUnplugged, setDisplayUnplugged] = useState(false);
   const [inspectedTaskId, setInspectedTaskId] = useState<TaskId | null>(null);
@@ -230,14 +278,17 @@ export function DeviceSheet({
     setSteerText("");
     setInspectedTaskId(null);
     setDisplayUnplugged(false);
-    setSelectedDisplayId(pickDefaultDisplayId(detail.displays));
+    setSelectedDisplayId(pickDefaultDisplayId(displays));
   }, [card.id]);
 
   useEffect(() => {
+    if (!detail) {
+      return;
+    }
     const next = resolveSelectedDisplayAfterHotplug(
       selectedDisplayId,
       displayUnplugged,
-      detail.displays,
+      displays,
     );
     if (next.selectedDisplayId !== selectedDisplayId) {
       setSelectedDisplayId(next.selectedDisplayId);
@@ -245,7 +296,7 @@ export function DeviceSheet({
     if (next.displayUnplugged !== displayUnplugged) {
       setDisplayUnplugged(next.displayUnplugged);
     }
-  }, [detail.displays, displayUnplugged, selectedDisplayId]);
+  }, [detail, displays, displayUnplugged, selectedDisplayId]);
 
   const classMeta = CLASS_META[card.class];
   const currentRouteKey = routePolicyKey(card.routePolicy);
@@ -255,18 +306,19 @@ export function DeviceSheet({
   const selectedDisplay = useMemo(
     () =>
       selectedDisplayId !== null
-        ? detail.displays.find((item) => item.displayId === selectedDisplayId) ??
+        ? displays.find((item) => item.displayId === selectedDisplayId) ??
           null
         : null,
-    [detail.displays, selectedDisplayId],
+    [displays, selectedDisplayId],
   );
 
   const showComputerUse =
-    card.tier !== "tier_c_microcontroller" ||
-    detail.displays.length > 0 ||
-    detail.canCaptureScreen ||
-    detail.canInjectInput ||
-    detail.canRenderOverlay;
+    detail !== null &&
+    (card.tier !== "tier_c_microcontroller" ||
+      displays.length > 0 ||
+      detail.canCaptureScreen ||
+      detail.canInjectInput ||
+      detail.canRenderOverlay);
 
   const desktopDisabledReason = useMemo(() => {
     if (halted) {
@@ -275,7 +327,7 @@ export function DeviceSheet({
     if (!card.online) {
       return "Node is offline. Desktop tasks require an online target node.";
     }
-    if (!detail.sessionBootId) {
+    if (!detail?.sessionBootId) {
       return "Session boot ID unavailable. Wait for live capability handshake.";
     }
     if (!detail.canInjectInput) {
@@ -287,15 +339,15 @@ export function DeviceSheet({
     return null;
   }, [
     card.online,
-    detail.canInjectInput,
-    detail.sessionBootId,
+    detail?.canInjectInput,
+    detail?.sessionBootId,
     halted,
     selectedDisplay,
   ]);
 
   const recentTasks = useMemo(
-    () => detail.recentTasks.filter((item) => item.taskId !== activeTask?.taskId),
-    [activeTask?.taskId, detail.recentTasks],
+    () => allRecentTasks.filter((item) => item.taskId !== activeTask?.taskId),
+    [activeTask?.taskId, allRecentTasks],
   );
 
   const inspectedTask = useMemo(() => {
@@ -329,7 +381,7 @@ export function DeviceSheet({
       desktopDisabledReason !== null ||
       trimmed.length === 0 ||
       !selectedDisplay ||
-      !detail.sessionBootId
+      !detail?.sessionBootId
     ) {
       return;
     }
@@ -384,13 +436,16 @@ export function DeviceSheet({
                   <span className="ordinal">#{card.ordinal}</span>
                 )}
               </div>
-              <p className="sheet-sub">{detail.osSummary}</p>
+              <p className="sheet-sub">{classMeta.label}</p>
               <div className="meta-row">
                 <span className="mono">{card.id}</span>
                 {card.meshIp && <span className="mono">{card.meshIp}</span>}
                 {card.localHost && <span className="mono">{card.localHost}</span>}
                 <span>{card.activeTransport}</span>
-                {detail.dualBootPair && (
+                {card.latencyMs !== null && (
+                  <span className="mono">{card.latencyMs} ms</span>
+                )}
+                {detail?.dualBootPair && (
                   <span>Dual-boot: {detail.dualBootPair}</span>
                 )}
               </div>
@@ -552,58 +607,57 @@ export function DeviceSheet({
             </section>
           )}
 
-          {(detail.chipSummary ||
+          {!detail && (
+            <section aria-label="Device details">
+              {detailFailed ? (
+                <EmptyState
+                  title="Details unavailable"
+                  actions={
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={onRetryDetail}
+                    >
+                      Retry
+                    </button>
+                  }
+                >
+                  The Brain did not return details for {card.name}. Displays,
+                  permissions, and telemetry are hidden until it does.
+                </EmptyState>
+              ) : (
+                <div className="quiet-note loading-note" role="status">
+                  Loading details from the Brain
+                </div>
+              )}
+            </section>
+          )}
+
+          {detail && (detail.chipSummary ||
             detail.loadPct !== null ||
             detail.batteryPct !== null) && (
             <section aria-label="Hardware telemetry">
-              <div className="metric-strip">
-                <div>
-                  <div className="metric-top">
-                    <span>CPU load</span>
-                    <span className="mono">
-                      {detail.loadPct !== null ? `${detail.loadPct}%` : "offline"}
-                    </span>
-                  </div>
-                  <div className="meter-track">
-                    <div
-                      className="meter-fill"
-                      data-tone={
-                        detail.loadPct !== null && detail.loadPct > 75
-                          ? "warn"
-                          : undefined
-                      }
-                      style={{ width: `${Math.min(100, detail.loadPct ?? 0)}%` }}
+              {(detail.loadPct !== null || detail.batteryPct !== null) && (
+                <div className="metric-strip">
+                  {detail.loadPct !== null && (
+                    <Meter
+                      label="CPU load"
+                      percent={detail.loadPct}
+                      tone={detail.loadPct > 75 ? "warn" : undefined}
                     />
-                  </div>
+                  )}
+                  {detail.batteryPct !== null && (
+                    <Meter label="Battery" percent={detail.batteryPct} />
+                  )}
                 </div>
-
-                {detail.batteryPct !== null ? (
-                  <div>
-                    <div className="metric-top">
-                      <span>Battery</span>
-                      <span className="mono">{detail.batteryPct}%</span>
-                    </div>
-                    <div className="meter-track">
-                      <div
-                        className="meter-fill"
-                        style={{ width: `${Math.min(100, detail.batteryPct)}%` }}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div>
-                    <div className="field-label">Platform</div>
-                    <div className="row-title">{classMeta.shortLabel}</div>
-                  </div>
-                )}
-              </div>
+              )}
               {detail.chipSummary && (
                 <div className="row-sub">{detail.chipSummary}</div>
               )}
             </section>
           )}
 
-          {showComputerUse && (
+          {detail && showComputerUse && (
             <section aria-label="Computer-use display and permissions">
               <div className="section-head">
                 <h3 className="section-label">Computer use</h3>
@@ -622,9 +676,11 @@ export function DeviceSheet({
                 )}
               </div>
 
-              {detail.displays.length === 0 ? (
+              {displays.length === 0 ? (
                 <div className="quiet-note">
-                  No displays reported by this node yet.
+                  {card.online
+                    ? "This device has not reported a display."
+                    : "Displays appear when this device is online."}
                 </div>
               ) : (
                 <div
@@ -632,7 +688,7 @@ export function DeviceSheet({
                   role="radiogroup"
                   aria-label="Target display"
                 >
-                  {detail.displays.map((display) => (
+                  {displays.map((display) => (
                     <button
                       key={display.displayId}
                       type="button"
@@ -725,6 +781,11 @@ export function DeviceSheet({
                 )
               )}
 
+              {!hasReportedPermissions(detail.permissions) ? (
+                <div className="quiet-note">
+                  This device has not reported its permissions.
+                </div>
+              ) : (
               <div className="fact-grid" aria-label="OS permission posture">
                 <PermissionFact
                   label="Screen Recording"
@@ -769,7 +830,9 @@ export function DeviceSheet({
                 {detail.keyboardLayout && (
                   <div className="fact">
                     <span>Keyboard layout</span>
-                    <span className="mono">{detail.keyboardLayout}</span>
+                    <span className="mono" title={detail.keyboardLayout}>
+                      {detail.keyboardLayout.split(".").at(-1)}
+                    </span>
                   </div>
                 )}
                 {detail.sessionBootId && (
@@ -791,6 +854,7 @@ export function DeviceSheet({
                   </span>
                 )}
               </div>
+              )}
             </section>
           )}
 
@@ -849,10 +913,13 @@ export function DeviceSheet({
               </div>
             )}
 
+            {(detail || recentTasks.length > 0) && (
             <div>
               <div className="field-label">Recent tasks</div>
               {recentTasks.length === 0 ? (
-                <div className="quiet-note">No recent node tasks yet.</div>
+                <div className="quiet-note">
+                  Nothing has run on this device since the Brain started.
+                </div>
               ) : (
                 <div className="recent-tasks">
                   {recentTasks.map((task) => {
@@ -894,6 +961,7 @@ export function DeviceSheet({
                 </div>
               )}
             </div>
+            )}
 
             {inspectedTask && inspectedTask.recentSteps.length > 0 && (
               <StepTimeline
@@ -904,6 +972,7 @@ export function DeviceSheet({
             )}
           </section>
 
+          {detail && detail.capabilities.length > 0 && (
           <section>
             <h3 className="section-label">Capabilities</h3>
             <div>
@@ -947,7 +1016,7 @@ export function DeviceSheet({
                     </div>
                   );
                 }
-                if (support === "phase_2") {
+                if (support === "none") {
                   return (
                     <div
                       key={capability}
@@ -956,7 +1025,7 @@ export function DeviceSheet({
                       aria-disabled="true"
                     >
                       {copy}
-                      <span className="quiet-note">Phase 2</span>
+                      <span className="quiet-note">Not in this viewer yet</span>
                     </div>
                   );
                 }
@@ -986,16 +1055,21 @@ export function DeviceSheet({
             </div>
           </section>
 
+          )}
+
+          {detail && (
           <section>
-            <h3 className="section-label">1Password secrets</h3>
+            <h3 className="section-label">Secrets</h3>
             {detail.secretHealth.length === 0 ? (
               <div className="quiet-note">
-                No op:// bindings registered for this spoke.
+                The Brain has no secrets bound.
               </div>
             ) : (
               <SecretBindings bindings={detail.secretHealth} />
             )}
           </section>
+
+          )}
 
           <section>
             <h3 className="section-label">Route</h3>
@@ -1031,20 +1105,6 @@ export function DeviceSheet({
               </div>
             </div>
           </section>
-        </div>
-
-        <div className="modal-footer">
-          <span className="security-footer-inline">
-            <IconShield />
-            <span>{detail.securityFooter}</span>
-          </span>
-          <span className="mono">
-            {card.latencyMs !== null
-              ? `${card.latencyMs} ms RTT`
-              : card.online
-                ? "connected"
-                : "offline"}
-          </span>
         </div>
       </div>
     </div>

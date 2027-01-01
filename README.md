@@ -7,7 +7,7 @@ Open-source (Apache-2.0) Rust control plane uniting fleet orchestration (`autark
 - `crates/core`: Pure domain model, secrecy boundary, fleet manifest parser, decision gating, clause splitting, screen triage contracts, and `ts-rs` UI contracts.
 - `crates/runtime`: Side-effect facades (`secrets`, `mesh`, `decisions`, `screen`, `desktop`, `vision_agent`, `computer_use`, `voice`, `orca`, `mcu`) gated by `brain-full`, `spoke`, and `edge` Cargo features.
 - `crates/node`: `autarky-one` CLI binary (`brain`, `fleet list`, `spoke`, `mcu`, `pair`, `secrets bootstrap`, `secrets status`, `doctor`).
-- `apps/autarky-central`: React, Vite, and strict TypeScript fleet viewer consuming generated bindings from `src/generated/`.
+- `apps/autarky-central`: React, Vite, and strict TypeScript fleet viewer consuming generated bindings from `src/generated/`. The viewer has no sample data. To develop it against a running Brain, start Vite with the link the Brain prints: `AUTARKY_BRAIN_URL="<link>" bun run dev`.
 
 ## Phase 4 Capabilities
 
@@ -28,7 +28,7 @@ Open-source (Apache-2.0) Rust control plane uniting fleet orchestration (`autark
 ## Phase 2 Capabilities
 
 - **Clef-Flash 9B screen triage**: Brain lazily spawns `llama-server` with multimodal `Clef-Flash` weights (`--clef-model` / `--clef-mmproj` or `AUTARKY_CLEF_MODEL` / `AUTARKY_CLEF_MMPROJ`) or connects to `--clef-endpoint`. Pass `--screen-watcher` at startup or toggle the watcher inside `autarky-central` Sessions. Active windows matching password managers, wallets, or private browsing are blocked before capture.
-- **USB serial MCU bridges**: `autarky-one mcu scan`, `autarky-one mcu ping <PORT>`, and `autarky-one mcu set-pin <PORT> <PIN> <high|low>` work across `edge`, `spoke`, and `brain-full` profiles. Brain discovers local USB serial ports, enforces `KillSwitchLatch` and discovered-port validation, and surfaces `Ping` and `GPIO 13` controls in `autarky-central` Nearby.
+- **USB serial MCU bridges**: `autarky-one mcu scan`, `autarky-one mcu ping <PORT>`, and `autarky-one mcu set-pin <PORT> <PIN> <high|low>` work across `edge`, `spoke`, and `brain-full` profiles. Brain discovers local USB serial ports, enforces `KillSwitchLatch` and discovered-port validation, and surfaces `Ping` and GPIO pin controls in `autarky-central` Nearby.
 - **Mesh liveness**: The mesh server closes silent peer connections after its idle timeout (default `30s`) and broadcasts offline transitions to `autarky-central`.
 - **Pairing**: Pairing invites emit `autarky-one spoke join "<uri>"` without a hardcoded `--spoke-id` so each machine derives its own ID.
 

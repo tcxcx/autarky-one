@@ -4,6 +4,8 @@ import type {
   NearbyCandidateView,
   SessionSummaryView,
 } from "../generated";
+import { THEME_META, THEME_ORDER } from "../lib/catalog";
+import { EmptyState } from "./EmptyState";
 import { IconSearch } from "./Icons";
 
 interface SearchResultItem {
@@ -85,33 +87,33 @@ export function SearchModal({
         id: "act-add",
         category: "Action",
         title: "Add new device",
-        subtitle: "Mint single-use Ed25519 pairing token (+)",
+        subtitle: "Create a single-use invite (+)",
         run: onOpenAddDevice,
       },
       {
         id: "act-mic",
         category: "Action",
         title: listening ? "Mute Evaristo microphone" : "Enable Evaristo live mic",
-        subtitle: "Toggle bilingual EN/ES voice capture",
+        subtitle: "Voice commands to Evaristo",
         run: onToggleMic,
       },
       {
         id: "act-theme",
         category: "Action",
         title: "Cycle theme",
-        subtitle: "Tokyo Night, Catppuccin, Everforest, Gruvbox, Matte Black, Light (t)",
+        subtitle: `${THEME_ORDER.map((theme) => THEME_META[theme].label).join(", ")} (t)`,
         run: onCycleTheme,
       },
       {
         id: "act-kill",
         category: "Action",
-        title: halted ? "Reset global kill-switch" : "Trigger <10ms global kill-switch",
-        subtitle: "Halt or resume input, voice, and watcher across fleet",
+        title: halted ? "Reset the kill-switch" : "Halt the fleet",
+        subtitle: "Input, voice, and screen watcher on every device",
         run: onToggleKillSwitch,
       },
     ];
 
-    return [...devices, ...sessionItems, ...nearbyItems, ...actions];
+    return [...devices, ...actions, ...nearbyItems, ...sessionItems];
   }, [
     library,
     nearby,
@@ -130,7 +132,7 @@ export function SearchModal({
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) {
-      return allItems.slice(0, 14);
+      return allItems;
     }
     return allItems.filter(
       (item) =>
@@ -197,10 +199,10 @@ export function SearchModal({
 
         <div className="search-results">
           {filtered.length === 0 ? (
-            <div className="empty-state">
-              <strong>No matches found.</strong>
-              <span>Try searching 100.96, serial, orca, or kill-switch.</span>
-            </div>
+            <EmptyState title={`Nothing matches "${query.trim()}"`}>
+              Search looks at device names and addresses, sessions, nearby
+              devices, and actions.
+            </EmptyState>
           ) : (
             filtered.map((item, index) => (
               <button

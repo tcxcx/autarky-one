@@ -16,16 +16,17 @@ import type {
 } from "./generated";
 import { AddDeviceModal } from "./components/AddDeviceModal";
 import { BottomDock, type ActiveTab } from "./components/BottomDock";
+import { ConnectionScreen } from "./components/ConnectionScreen";
 import { ConsentBanner } from "./components/ConsentBanner";
 import { DeviceCard } from "./components/DeviceCard";
 import { DeviceSheet } from "./components/DeviceSheet";
+import { EmptyState } from "./components/EmptyState";
 import { NearbyView } from "./components/NearbyView";
 import { SearchModal } from "./components/SearchModal";
 import { SessionsView } from "./components/SessionsView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TopBar, type ViewMode } from "./components/TopBar";
 import {
-  applyLocalCommand,
   applyUiEvent,
   connectBrainClient,
   createInitialClientState,
@@ -91,6 +92,7 @@ export function App() {
   const [selectedDetail, setSelectedDetail] = useState<DeviceDetailView | null>(
     null,
   );
+  const [detailFailed, setDetailFailed] = useState(false);
   const [activeBatchTargets, setActiveBatchTargets] = useState<string[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -100,15 +102,12 @@ export function App() {
   const detailRequestSeqRef = useRef(0);
   const libraryRef = useRef<readonly DeviceCardView[]>(client.snapshot.library);
   const fleetIdRef = useRef<string>(client.snapshot.fleetId);
-  const modeRef = useRef(client.mode);
-  const secretPlaneRef = useRef(client.snapshot.secretPlane);
   const toastTimerRef = useRef<number | null>(null);
   const haltTimerRef = useRef<number | null>(null);
+  const haltSentAtRef = useRef(0);
 
   libraryRef.current = client.snapshot.library;
   fleetIdRef.current = client.snapshot.fleetId;
-  modeRef.current = client.mode;
-  secretPlaneRef.current = client.snapshot.secretPlane;
 
   const showToast = useCallback(
     (message: string, tone: "info" | "error" = "info") => {
@@ -124,81 +123,49 @@ export function App() {
     [],
   );
 
+  const loadDetail = useCallback((spokeId: string) => {
+    const reqSeq = detailRequestSeqRef.current + 1;
+    detailRequestSeqRef.current = reqSeq;
+    setDetailFailed(false);
+    void fetchDeviceDetail(spokeId).then((detail) => {
+      if (
+        detailRequestSeqRef.current !== reqSeq ||
+        selectedDeviceIdRef.current !== spokeId
+      ) {
+        return;
+      }
+      if (!detail) {
+        setDetailFailed(true);
+        return;
+      }
+      setSelectedDetail((prev) =>
+        prev && prev.card.id === spokeId
+          ? {
+              ...detail,
+              recentTasks: mergeRecentTasks(prev.recentTasks, detail.recentTasks),
+            }
+          : detail,
+      );
+    });
+  }, []);
+
   const openDevice = useCallback(
     (card: DeviceCardView, fromKeyboard = false) => {
       setOpenCardMenuId(null);
       setSheetInstant(fromKeyboard);
-      const reqSeq = detailRequestSeqRef.current + 1;
-      detailRequestSeqRef.current = reqSeq;
       selectedDeviceIdRef.current = card.id;
       setSelectedDeviceId(card.id);
-      setSelectedDetail((prev) =>
-        prev && prev.card.id === card.id
-          ? { ...prev, card }
-          : {
-              card,
-              osSummary: "Loading device details…",
-              chipSummary: null,
-              loadPct: null,
-              batteryPct: null,
-              capabilities: [],
-              secretHealth: [],
-              dualBootPair: null,
-              recentTasks: card.evaristo.activeTask
-                ? [card.evaristo.activeTask]
-                : card.evaristo.lastCompletedTask
-                  ? [card.evaristo.lastCompletedTask]
-                  : [],
-              securityFooter: "Loading security posture…",
-              sessionBootId: null,
-              displays: [],
-              permissions: {
-                screenRecording: "unknown",
-                accessibility: "unknown",
-                postInput: "unknown",
-                listenInput: "unknown",
-                portalRemoteDesktop: "unknown",
-                elevatedUipiRestricted: false,
-                secureEventInputActive: false,
-              },
-              canCaptureScreen: false,
-              canInjectInput: false,
-              canRenderOverlay: false,
-              keyboardLayout: null,
-            },
-      );
-      void fetchDeviceDetail(
-        modeRef.current,
-        card,
-        secretPlaneRef.current,
-      ).then((detail) => {
-        if (
-          detailRequestSeqRef.current === reqSeq &&
-          selectedDeviceIdRef.current === detail.card.id
-        ) {
-          setSelectedDetail((prev) => {
-            if (!prev || prev.card.id !== detail.card.id) {
-              return detail;
-            }
-            const mergedRecentTasks = mergeRecentTasks(
-              prev.recentTasks,
-              detail.recentTasks,
-            );
-            const keepPrevCard = isEvaristoSummaryNewer(
-              prev.card.evaristo,
-              detail.card.evaristo,
-            );
-            return {
-              ...detail,
-              card: keepPrevCard ? prev.card : detail.card,
-              recentTasks: mergedRecentTasks,
-            };
-          });
-        }
-      });
+      setSelectedDetail((prev) => (prev?.card.id === card.id ? prev : null));
+      loadDetail(card.id);
     },
-    [],
+    [loadDetail],
   );
+
+  useEffect(() => {
+    if (client.mode === "live" && selectedDeviceIdRef.current !== null) {
+      loadDetail(selectedDeviceIdRef.current);
+    }
+  }, [client.mode, loadDetail]);
 
   const openDeviceById = useCallback(
     (spokeId: string) => {
@@ -215,9 +182,9 @@ export function App() {
       onLiveSnapshot: (snapshot) => {
         libraryRef.current = snapshot.library;
         fleetIdRef.current = snapshot.fleetId;
-        secretPlaneRef.current = snapshot.secretPlane;
         setClient((prev) => ({
           ...prev,
+          hasSnapshot: true,
           snapshot,
         }));
       },
@@ -271,6 +238,7 @@ export function App() {
         } else if (event.type === "capabilities_updated") {
           if (selectedDeviceIdRef.current === event.spokeId) {
             detailRequestSeqRef.current += 1;
+            setDetailFailed(false);
             setSelectedDetail((prev) => {
               if (!prev || prev.card.id !== event.spokeId) {
                 return event.detail;
@@ -307,7 +275,6 @@ export function App() {
         }
       },
       onMode: (mode) => {
-        modeRef.current = mode;
         setClient((prev) => ({
           ...prev,
           mode,
@@ -352,35 +319,44 @@ export function App() {
       if (command.type === "start_pair") {
         pendingPairClassRef.current = command.class;
       }
+      const delivered = connectionRef.current?.send(command) ?? false;
       if (command.type === "set_theme") {
         saveStoredTheme(command.theme, fleetIdRef.current);
-      }
-      const isPreview = client.mode === "preview";
-      const appliesLocally =
-        isPreview || command.type === "set_theme" || command.type === "set_route";
-      const delivered =
-        isPreview || (connectionRef.current?.send(command) ?? false);
-      if (!delivered && command.type !== "set_theme") {
+        setClient((prev) => ({
+          ...prev,
+          snapshot: { ...prev.snapshot, theme: command.theme },
+        }));
+      } else if (!delivered) {
         showToast(feedback.failed ?? NOT_SENT_MESSAGE, "error");
         return false;
-      }
-      if (appliesLocally) {
-        setClient((prev) => applyLocalCommand(prev, command));
       }
       if (feedback.sent) {
         showToast(feedback.sent);
       }
       return true;
     },
-    [client.mode, showToast],
+    [showToast],
   );
 
+  const visibleTiers = useMemo(
+    () =>
+      TIER_ORDER.map((tier) => ({
+        tier,
+        count: client.snapshot.library.filter((card) => card.tier === tier).length,
+      })).filter((item) => item.count > 0),
+    [client.snapshot.library],
+  );
+
+  const activeTier = visibleTiers.some((item) => item.tier === tierFilter)
+    ? tierFilter
+    : "all";
+
   const visibleLibrary = useMemo(() => {
-    if (tierFilter === "all") {
+    if (activeTier === "all") {
       return client.snapshot.library;
     }
-    return client.snapshot.library.filter((card) => card.tier === tierFilter);
-  }, [client.snapshot.library, tierFilter]);
+    return client.snapshot.library.filter((card) => card.tier === activeTier);
+  }, [activeTier, client.snapshot.library]);
 
   const onlineCount = useMemo(
     () => client.snapshot.library.filter((card) => card.online).length,
@@ -412,23 +388,21 @@ export function App() {
     [client.snapshot.library, selectedDeviceId],
   );
 
-  const activeDeviceDetail = useMemo(() => {
-    if (!activeDeviceCard || !selectedDetail) {
-      return null;
-    }
-    if (selectedDetail.card.id !== activeDeviceCard.id) {
-      return null;
+  const activeDeviceDetail =
+    activeDeviceCard && selectedDetail?.card.id === activeDeviceCard.id
+      ? selectedDetail
+      : null;
+
+  const activeDeviceTasks = useMemo(() => {
+    if (!activeDeviceCard) {
+      return [];
     }
     const cardTasks = [
       activeDeviceCard.evaristo.activeTask,
       activeDeviceCard.evaristo.lastCompletedTask,
     ].filter((task): task is NonNullable<typeof task> => task !== null);
-    return {
-      ...selectedDetail,
-      card: activeDeviceCard,
-      recentTasks: mergeRecentTasks(selectedDetail.recentTasks, cardTasks),
-    };
-  }, [activeDeviceCard, selectedDetail]);
+    return mergeRecentTasks(activeDeviceDetail?.recentTasks ?? [], cardTasks);
+  }, [activeDeviceCard, activeDeviceDetail]);
 
   const pendingConsents = useMemo(
     () =>
@@ -466,20 +440,18 @@ export function App() {
   );
 
   const triggerHalt = useCallback(() => {
-    const isPreview = client.mode === "preview";
     const delivered = dispatchCommand(
       { type: "trigger_kill_switch" },
       {
-        sent: isPreview
-          ? "Preview: halted. No fleet is connected."
-          : "Halt sent. Waiting for the Brain.",
+        sent: "Halt sent. Waiting for the Brain.",
         failed:
           "Halt NOT sent. No connection to the Brain. The fleet may still be running.",
       },
     );
-    if (!delivered || isPreview) {
+    if (!delivered) {
       return;
     }
+    haltSentAtRef.current = performance.now();
     if (haltTimerRef.current !== null) {
       window.clearTimeout(haltTimerRef.current);
     }
@@ -490,13 +462,15 @@ export function App() {
         "error",
       );
     }, HALT_CONFIRM_TIMEOUT_MS);
-  }, [client.mode, dispatchCommand, showToast]);
+  }, [dispatchCommand, showToast]);
 
   useEffect(() => {
     if (client.snapshot.killSwitch.halted && haltTimerRef.current !== null) {
       window.clearTimeout(haltTimerRef.current);
       haltTimerRef.current = null;
-      showToast("Halt confirmed by the Brain.");
+      showToast(
+        `Halt confirmed by the Brain in ${Math.round(performance.now() - haltSentAtRef.current)} ms.`,
+      );
     }
   }, [client.snapshot.killSwitch.halted, showToast]);
 
@@ -513,8 +487,8 @@ export function App() {
       { type: "toggle_mic" },
       {
         sent: client.listening
-          ? "Evaristo mic muted."
-          : "Evaristo listening (EN / ES).",
+          ? "Mic off requested."
+          : "Mic on requested.",
       },
     );
   }, [client.listening, dispatchCommand]);
@@ -536,7 +510,7 @@ export function App() {
   const handleSetRoute = useCallback(
     (spokeId: string, route: RoutePolicy) => {
       dispatchCommand({ type: "set_route", spokeId, route }, {
-        sent: `Route updated for ${spokeId}.`,
+        sent: `Route change requested for ${spokeId}.`,
       });
     },
     [dispatchCommand],
@@ -555,34 +529,22 @@ export function App() {
         showToast("Fleet is halted. Reset kill-switch to run tasks.", "error");
         return;
       }
-      if (client.mode === "preview") {
-        showToast(
-          `Preview mode. Connect to a live Brain to run ${INTENT_META[intent].label} on ${spokeId}.`,
-        );
-        return;
-      }
       dispatchCommand({
         type: "dispatch_node_task",
         spokeId,
         intent,
         instruction,
       }, {
-        sent: `${INTENT_META[intent].label} queued on ${spokeId}.`,
+        sent: `${INTENT_META[intent].label} sent to ${spokeId}.`,
       });
     },
-    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
 
   const handleSubmitNodePrompt = useCallback(
     (spokeId: string, text: string): boolean => {
       if (client.snapshot.killSwitch.halted) {
         showToast("Fleet is halted. Reset kill-switch to send tasks.", "error");
-        return false;
-      }
-      if (client.mode === "preview") {
-        showToast(
-          `Preview mode. Connect to a live Brain to dispatch directly to ${spokeId}.`,
-        );
         return false;
       }
       return dispatchCommand({
@@ -593,7 +555,7 @@ export function App() {
         sent: `Task sent to ${spokeId}.`,
       });
     },
-    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
 
   const handleCancelTask = useCallback(
@@ -620,12 +582,10 @@ export function App() {
         target,
         instruction,
       }, {
-        sent: client.mode === "preview"
-          ? `Preview: started desktop task on ${target.spokeId} Display #${target.displayId}.`
-          : `Desktop task started on ${target.spokeId} Display #${target.displayId}.`,
+        sent: `Desktop task sent to ${target.spokeId} Display #${target.displayId}.`,
       });
     },
-    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
 
   const handlePauseTask = useCallback(
@@ -635,7 +595,7 @@ export function App() {
         spokeId,
         taskId,
       }, {
-        sent: `Paused task #${taskId} on ${spokeId}.`,
+        sent: `Pause requested for task #${taskId} on ${spokeId}.`,
       });
     },
     [dispatchCommand],
@@ -652,7 +612,7 @@ export function App() {
         spokeId,
         taskId,
       }, {
-        sent: `Resumed task #${taskId} on ${spokeId}.`,
+        sent: `Resume requested for task #${taskId} on ${spokeId}.`,
       });
     },
     [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
@@ -695,8 +655,8 @@ export function App() {
         decision,
       }, {
         sent: decision === "approve"
-          ? `Approved consent #${consentId} on ${spokeId}.`
-          : `Denied consent #${consentId} on ${spokeId}.`,
+          ? `Approval sent for consent #${consentId} on ${spokeId}.`
+          : `Denial sent for consent #${consentId} on ${spokeId}.`,
       });
     },
     [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
@@ -709,15 +669,8 @@ export function App() {
         spokeId,
         displayId,
       });
-      if (client.mode === "preview") {
-        showToast(
-          displayId !== null
-            ? `Preview: cleared overlays on ${spokeId} Display #${displayId}.`
-            : `Preview: cleared overlays on ${spokeId}.`,
-        );
-      }
     },
-    [client.mode, dispatchCommand, showToast],
+    [dispatchCommand],
   );
 
   const handleTriggerCapability = useCallback(
@@ -750,6 +703,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!client.hasSnapshot) {
+      return;
+    }
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -826,6 +782,7 @@ export function App() {
   }, [
     activeTab,
     addDeviceOpen,
+    client.hasSnapshot,
     client.snapshot.killSwitch.halted,
     closeDevice,
     cycleTheme,
@@ -838,12 +795,28 @@ export function App() {
     visibleLibrary,
   ]);
 
+  const brainHost = window.location.host;
+
+  if (!client.hasSnapshot) {
+    return (
+      <div className="app-shell" data-theme={client.snapshot.theme}>
+        <ConnectionScreen
+          mode={client.mode}
+          brainHost={brainHost}
+          onRetry={() => connectionRef.current?.retry()}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell" data-theme={client.snapshot.theme}>
       <TopBar
         fleetId={client.snapshot.fleetId}
         library={client.snapshot.library}
         mode={client.mode}
+        brainHost={brainHost}
+        onRetryConnection={() => connectionRef.current?.retry()}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         listening={client.listening}
@@ -855,9 +828,7 @@ export function App() {
         onToggleKillSwitch={handleToggleKillSwitch}
         onBroadcast={(text) =>
           dispatchCommand({ type: "broadcast_command", text, targetSpoke: null }, {
-            sent: client.mode === "preview"
-              ? `Preview mode. Recorded turn: ${text}`
-              : `Dispatching: ${text}`,
+            sent: `Sent: ${text}`,
           })
         }
       />
@@ -900,12 +871,14 @@ export function App() {
             <div className="section-header">
               <div>
                 <h1>Library</h1>
-                <p className="section-subtitle">
-                  {onlineCount} of {client.snapshot.library.length} devices online ·{" "}
-                  {client.snapshot.securityBadge}
-                </p>
+                {client.snapshot.library.length > 0 && (
+                  <p className="section-subtitle">
+                    {onlineCount} of {client.snapshot.library.length} devices online
+                  </p>
+                )}
               </div>
 
+              {visibleTiers.length > 1 && (
               <div
                 className="filter-row"
                 role="tablist"
@@ -914,9 +887,9 @@ export function App() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={tierFilter === "all"}
+                  aria-selected={activeTier === "all"}
                   className="filter-tab"
-                  data-active={tierFilter === "all"}
+                  data-active={activeTier === "all"}
                   onClick={() => handleSelectTierFilter("all")}
                 >
                   <span>All</span>
@@ -924,18 +897,15 @@ export function App() {
                     {client.snapshot.library.length}
                   </span>
                 </button>
-                {TIER_ORDER.map((tier) => {
-                  const count = client.snapshot.library.filter(
-                    (card) => card.tier === tier,
-                  ).length;
+                {visibleTiers.map(({ tier, count }) => {
                   return (
                     <button
                       key={tier}
                       type="button"
                       role="tab"
-                      aria-selected={tierFilter === tier}
+                      aria-selected={activeTier === tier}
                       className="filter-tab"
-                      data-active={tierFilter === tier}
+                      data-active={activeTier === tier}
                       onClick={() => handleSelectTierFilter(tier)}
                     >
                       <span>{TIER_META[tier].label}</span>
@@ -944,13 +914,36 @@ export function App() {
                   );
                 })}
               </div>
+              )}
             </div>
 
             {visibleLibrary.length === 0 ? (
-              <div className="empty-state" data-framed="true">
-                <strong>No devices in this tier yet.</strong>
-                <span>Use Add Device, or pair hardware from Nearby.</span>
-              </div>
+              <EmptyState
+                title="No devices paired"
+                framed
+                actions={
+                  <>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => setAddDeviceOpen(true)}
+                    >
+                      Add Device
+                    </button>
+                    {client.snapshot.nearby.length > 0 && (
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() => handleSelectTab("nearby")}
+                      >
+                        See {client.snapshot.nearby.length} nearby
+                      </button>
+                    )}
+                  </>
+                }
+              >
+                Pair a computer, board, or server to see it here and send it tasks.
+              </EmptyState>
             ) : (
               <div className={viewMode === "grid" ? "device-grid" : "device-list"}>
                 {visibleLibrary.map((card, index) => (
@@ -987,10 +980,16 @@ export function App() {
             )}
 
             <div className="kbd-hint-bar" aria-label="Keyboard shortcuts">
-              <span className="kbd-hint">
-                <span className="kbd-cap">1–9</span>
-                <span>Open device</span>
-              </span>
+              {visibleLibrary.length > 0 && (
+                <span className="kbd-hint">
+                  <span className="kbd-cap">
+                    {visibleLibrary.length > 1
+                      ? `1–${Math.min(9, visibleLibrary.length)}`
+                      : "1"}
+                  </span>
+                  <span>Open device</span>
+                </span>
+              )}
               <span className="kbd-hint">
                 <span className="kbd-cap">/</span>
                 <span>Search</span>
@@ -1016,27 +1015,18 @@ export function App() {
             candidates={client.snapshot.nearby}
             mcuPorts={client.snapshot.mcuPorts}
             halted={client.snapshot.killSwitch.halted}
+            onOpenAddDevice={() => setAddDeviceOpen(true)}
             onPair={(candidateId, name) => {
               dispatchCommand({ type: "pair_nearby", candidateId, name }, {
-                sent: `Paired ${name} into Library.`,
+                sent: `Pairing ${name} requested.`,
               });
             }}
             onPingMcu={(port) => {
-              if (client.mode === "preview") {
-                showToast(`Preview mode. Connect to a live Brain to ping ${port}.`);
-                return;
-              }
               dispatchCommand({ type: "ping_mcu", port }, {
                 sent: `Requested ping on ${port}.`,
               });
             }}
             onSetMcuPin={(port, pin, high) => {
-              if (client.mode === "preview") {
-                showToast(
-                  `Preview mode. Connect to a live Brain to set GPIO ${pin} ${high ? "high" : "low"} on ${port}.`,
-                );
-                return;
-              }
               dispatchCommand({ type: "set_mcu_pin", port, pin, high }, {
                 sent: `Requested GPIO ${pin} ${high ? "high" : "low"} on ${port}.`,
               });
@@ -1047,6 +1037,8 @@ export function App() {
         {activeTab === "sessions" && (
           <SessionsView
             sessions={client.snapshot.sessions}
+            onlineCount={onlineCount}
+            deviceCount={client.snapshot.library.length}
             recentTurns={client.snapshot.recentTurns}
             screenWatcher={client.snapshot.screenWatcher}
             halted={client.snapshot.killSwitch.halted}
@@ -1070,22 +1062,18 @@ export function App() {
               }
               dispatchCommand({ type: "toggle_screen_watcher", enabled }, {
                 sent: enabled
-                  ? "Clef-Flash screen watcher active."
-                  : "Clef-Flash screen watcher paused.",
+                  ? "Screen watcher on requested."
+                  : "Screen watcher off requested.",
               });
             }}
             onTriggerScreenTriage={() => {
-              if (client.mode === "preview") {
-                showToast("Preview mode. Connect to a live Brain to run screen triage.");
-                return;
-              }
               dispatchCommand({
                 type: "dispatch_node_task",
                 spokeId: null,
                 intent: "screen_triage",
                 instruction: null,
               }, {
-                sent: "Clef-Flash screen triage requested.",
+                sent: "Screen triage requested.",
               });
             }}
           />
@@ -1100,9 +1088,13 @@ export function App() {
         runningSessionsCount={runningSessionsCount}
       />
 
-      {activeDeviceDetail && (
+      {activeDeviceCard && (
         <DeviceSheet
+          card={activeDeviceCard}
           detail={activeDeviceDetail}
+          detailFailed={detailFailed}
+          recentTasks={activeDeviceTasks}
+          onRetryDetail={() => loadDetail(activeDeviceCard.id)}
           batchTargets={batchTargetCards}
           halted={client.snapshot.killSwitch.halted}
           instant={sheetInstant}
@@ -1127,7 +1119,7 @@ export function App() {
           invite={client.pairInvite}
           onMintInvite={(deviceClass) => {
             dispatchCommand({ type: "start_pair", class: deviceClass }, {
-              sent: "Single-use pairing invite minted.",
+              sent: "Pairing invite requested.",
             });
           }}
           onCopy={handleCopy}
@@ -1140,6 +1132,8 @@ export function App() {
           theme={client.snapshot.theme}
           onSelectTheme={selectTheme}
           mode={client.mode}
+          brainHost={brainHost}
+          library={client.snapshot.library}
           secretPlane={client.snapshot.secretPlane}
           redactionRules={client.snapshot.redactionRules}
           retentionPolicySummary={client.snapshot.retentionPolicySummary}
