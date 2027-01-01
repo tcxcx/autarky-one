@@ -570,12 +570,14 @@ impl RegistryOwner {
                     card.id.as_str().to_string(),
                     default_detail(card.clone(), None, secret_health),
                 );
-                self.persisted.added_devices.retain(|d| d.id != card.id);
-                self.persisted
-                    .added_devices
-                    .push(PersistedAddedDevice::from_card(&card));
-                self.persist_if_configured();
                 self.bump_and_publish();
+                if let Some(updated) = self.snapshot.library.iter().find(|item| item.id == card.id) {
+                    self.persisted.added_devices.retain(|d| d.id != updated.id);
+                    self.persisted
+                        .added_devices
+                        .push(PersistedAddedDevice::from_card(updated));
+                    self.persist_if_configured();
+                }
                 let _ = reply.send(self.snapshot.library.clone());
             }
             RegistryCmd::UpsertPeerOnline {
@@ -630,11 +632,21 @@ impl RegistryOwner {
                         default_detail(card.clone(), None, secret_health),
                     );
                     self.snapshot.library.push(card.clone());
-                    self.persisted.added_devices.retain(|d| d.id != card.id);
-                    self.persisted
-                        .added_devices
-                        .push(PersistedAddedDevice::from_card(&card));
-                    self.persist_if_configured();
+                    self.bump_and_publish();
+                    if let Some(updated) = self
+                        .snapshot
+                        .library
+                        .iter()
+                        .find(|item| item.id == card.id)
+                    {
+                        self.persisted.added_devices.retain(|d| d.id != updated.id);
+                        self.persisted
+                            .added_devices
+                            .push(PersistedAddedDevice::from_card(updated));
+                        self.persist_if_configured();
+                    }
+                    let _ = reply.send(self.snapshot.library.clone());
+                    return;
                 }
                 self.bump_and_publish();
                 let _ = reply.send(self.snapshot.library.clone());

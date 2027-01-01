@@ -353,7 +353,7 @@ describe("isUiEvent", () => {
 });
 
 describe("applyUiEvent", () => {
-  test("updates state across all 12 UiEvent variants", () => {
+  test("updates state across all 14 UiEvent variants", () => {
     let state = makeState();
 
     state = applyUiEvent(state, { type: "library_updated", devices: [SAMPLE_CARD] }, "raspberry_pi");
@@ -447,6 +447,45 @@ describe("applyUiEvent", () => {
       "windows_pc",
     );
     expect(state.snapshot.mcuPorts).toEqual(SAMPLE_MCU_PORTS);
+
+    const beforePlanned = state;
+    state = applyUiEvent(
+      state,
+      {
+        type: "fleet_dispatch_planned",
+        batchId: 3,
+        source: "quick_rule_fallback",
+        targetSpokes: ["edge-pi-02"],
+        focusSheet: "edge-pi-02",
+      },
+      "windows_pc",
+    );
+    expect(state).toBe(beforePlanned);
+
+    const taskSummary = {
+      busy: true,
+      queuedCount: 1,
+      activeTask: SAMPLE_TASK,
+      lastCompletedTask: null,
+      lastScreenVerdict: null,
+    };
+    state = applyUiEvent(
+      state,
+      { type: "library_updated", devices: [SAMPLE_CARD] },
+      "windows_pc",
+    );
+    state = applyUiEvent(
+      state,
+      {
+        type: "node_task_updated",
+        spokeId: "edge-pi-02",
+        summary: taskSummary,
+        task: SAMPLE_TASK,
+      },
+      "windows_pc",
+    );
+    expect(state.snapshot.library[0]?.evaristoActive).toBe(true);
+    expect(state.snapshot.library[0]?.evaristo).toEqual(taskSummary);
 
     const beforeError = state;
     state = applyUiEvent(state, { type: "error", message: "boom" }, "windows_pc");

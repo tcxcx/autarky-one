@@ -42,6 +42,7 @@ impl FleetId {
         let bytes = raw.as_bytes();
         let valid = !bytes.is_empty()
             && bytes.len() <= 32
+            && !raw.ends_with('-')
             && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
             && bytes[1..]
                 .iter()
@@ -791,8 +792,10 @@ pub fn assign_fleet_ordinals(nodes: &mut [TopologyNode]) {
 
     for idx in 0..nodes.len() {
         if let Some(ord) = explicit_node_prefix_ordinal(nodes[idx].id.as_str()) {
-            resolved[idx] = Some(ord);
-            claimed.insert(ord);
+            if !claimed.contains(&ord) {
+                resolved[idx] = Some(ord);
+                claimed.insert(ord);
+            }
         }
     }
     for idx in 0..nodes.len() {
@@ -1283,6 +1286,12 @@ mod tests {
             Err(FleetError::InvalidFleetId(_))
         ));
 
+        let trailing_hyphen_fleet_uri = format!("{encoded}&fleet=lab-");
+        assert!(matches!(
+            PairInviteUri::parse(&trailing_hyphen_fleet_uri),
+            Err(FleetError::InvalidFleetId(_))
+        ));
+
         let missing_pk =
             "evaristo://pair?token=tok_abc123&brain=100.96.0.2:7421&exp=1900000000000&tier=tier-b";
         assert!(PairInviteUri::parse(missing_pk).is_err());
@@ -1316,6 +1325,8 @@ mod tests {
         assert!(FleetId::parse(&"a".repeat(33)).is_err());
         assert!(FleetId::parse("").is_err());
         assert!(FleetId::parse("-bad").is_err());
+        assert!(FleetId::parse("lab-").is_err());
+        assert!(FleetId::parse("a---").is_err());
         assert!(FleetId::parse("Upper").is_err());
         assert!(FleetId::parse("bad_name").is_err());
         assert!(FleetId::parse("bad/name").is_err());
@@ -1413,6 +1424,28 @@ mod tests {
         assert_eq!(by_id["node3-omarchy"], Some(3));
         assert_eq!(by_id["rpi-lab-01"], Some(4));
         assert_eq!(by_id["edge-camera"], Some(7));
+
+        let mut dup_explicit = vec![
+            TopologyNode {
+                id: SpokeId::parse("node1-mac").expect("id"),
+                display_name: "Node 1 Mac".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+            TopologyNode {
+                id: SpokeId::parse("node-1-linux").expect("id"),
+                display_name: "Node 1 Linux".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+        ];
+        assign_fleet_ordinals(&mut dup_explicit);
+        assert_eq!(dup_explicit[0].ordinal, Some(1));
+        assert_eq!(dup_explicit[1].ordinal, Some(2));
     }
 
     #[test]

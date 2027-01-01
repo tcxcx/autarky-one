@@ -422,11 +422,7 @@ fn normalize_with_ordinal_mentions(
         let (lead, core, trail) = split_affixes(tokens[i]);
         if let Some(ordinal) = parse_compact_marker_ordinal(core, tokens[i]) {
             if let Some(id) = find_node_by_ordinal(roster, ordinal) {
-                let effective_lead = if tokens[i].starts_with('#') {
-                    ""
-                } else {
-                    lead
-                };
+                let effective_lead = lead.strip_suffix('#').unwrap_or(lead);
                 out.push_str(effective_lead);
                 let byte_start = out.len();
                 out.push_str(id.as_str());
@@ -544,18 +540,18 @@ fn collect_all_mentions(
     roster: &FleetRoster,
 ) -> Vec<ResolvedNodeMention> {
     let mut accepted = ordinal_mentions;
-    let lowered = canonical.to_lowercase();
-    let lower_to_orig_end = |byte_pos: usize| -> usize {
-        if canonical.is_ascii() {
-            return byte_pos;
+    let mut lowered = String::with_capacity(canonical.len());
+    let mut orig_span_per_lower_byte: Vec<(usize, usize)> = Vec::with_capacity(canonical.len());
+    for (orig_start, ch) in canonical.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            let prev_len = lowered.len();
+            lowered.push(lower_ch);
+            for _ in prev_len..lowered.len() {
+                orig_span_per_lower_byte.push((orig_start, orig_end));
+            }
         }
-        let lower_prefix_chars = lowered[..byte_pos].chars().count();
-        canonical
-            .char_indices()
-            .nth(lower_prefix_chars)
-            .map(|(idx, _)| idx)
-            .unwrap_or(canonical.len())
-    };
+    }
 
     let mut candidates: Vec<(usize, usize, u8, ResolvedNodeMention)> = Vec::new();
     for node in &roster.nodes {
@@ -586,8 +582,14 @@ fn collect_all_mentions(
 
         for (pattern, kind) in patterns {
             for (l_start, l_end) in find_phrase_spans_word_bounded(&lowered, &pattern) {
-                let start = lower_to_orig_end(l_start);
-                let end = lower_to_orig_end(l_end);
+                if l_start >= l_end || l_end > orig_span_per_lower_byte.len() {
+                    continue;
+                }
+                let start = orig_span_per_lower_byte[l_start].0;
+                let end = orig_span_per_lower_byte[l_end - 1].1;
+                if start >= end || !canonical.is_char_boundary(start) || !canonical.is_char_boundary(end) {
+                    continue;
+                }
                 let resolved_id = match kind {
                     TargetMatchKind::Alias | TargetMatchKind::Ordinal => {
                         prefer_online_partner(&node.id, roster)
@@ -643,32 +645,63 @@ const PREDICATE_KEYWORDS: &[&str] = &[
     "pruebas", "testear", "inspecciona", "inspeccionar", "registro", "registros", "bitacora",
     "bitácora", "triaje", "pantalla", "captura", "estado", "salud", "resumen", "sincroniza",
     "sincronizar", "enfoca", "enfocar", "abre", "abrir", "muestra", "mostrar", "cambia", "cambiar",
-    "detener", "deten", "detén", "para", "alto", "apagado",
+    "detener", "deten", "detén", "parar", "alto", "apagado",
 ];
 
-fn has_action_predicate(text: &str, mentions: &[ResolvedNodeMention]) -> bool {
+fn mask_mentions(text: &str, mentions: &[ResolvedNodeMention]) -> String {
+    let mut spans: Vec<(usize, usize)> = mentions
+        .iter()
+        .filter(|m| {
+            m.byte_start <= m.byte_end
+                && m.byte_end <= text.len()
+                && text.is_char_boundary(m.byte_start)
+                && text.is_char_boundary(m.byte_end)
+        })
+        .map(|m| (m.byte_start, m.byte_end))
+        .collect();
+    spans.sort_unstable();
     let mut masked = String::with_capacity(text.len());
     let mut cursor = 0;
-    for m in mentions {
-        if m.byte_start >= cursor && m.byte_end <= text.len() {
-            masked.push_str(&text[cursor..m.byte_start]);
-            masked.push(' ');
-            cursor = m.byte_end;
+    for (start, end) in spans {
+        if start < cursor {
+            continue;
         }
+        masked.push_str(&text[cursor..start]);
+        masked.push(' ');
+        cursor = end;
     }
     masked.push_str(&text[cursor..]);
+    masked
+}
+
+fn has_action_predicate(text: &str, mentions: &[ResolvedNodeMention]) -> bool {
+    let masked = mask_mentions(text, mentions);
     let lowered = masked.to_lowercase();
     lowered
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|tok| !tok.is_empty() && PREDICATE_KEYWORDS.contains(&tok))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryKind {
+    Start,
+    Hard,
+    Soft,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RawSegment {
     start: usize,
     end: usize,
+    prev_boundary: BoundaryKind,
 }
 
-fn trim_segment_bounds(text: &str, mut start: usize, mut end: usize) -> Option<RawSegment> {
+fn trim_segment_bounds(
+    text: &str,
+    mut start: usize,
+    mut end: usize,
+    prev_boundary: BoundaryKind,
+) -> Option<RawSegment> {
     while start < end {
         let ch = text[start..end].chars().next()?;
         if ch.is_whitespace() || ch == ',' || ch == ';' {
@@ -679,17 +712,39 @@ fn trim_segment_bounds(text: &str, mut start: usize, mut end: usize) -> Option<R
     }
     while end > start {
         let ch = text[start..end].chars().next_back()?;
-        if ch.is_whitespace() || ch == ',' || ch == ';' {
+        if ch.is_whitespace() || ch == ',' || ch == ';' || ch == '.' {
             end -= ch.len_utf8();
         } else {
             break;
         }
     }
     if start < end {
-        Some(RawSegment { start, end })
+        Some(RawSegment {
+            start,
+            end,
+            prev_boundary,
+        })
     } else {
         None
     }
+}
+
+fn is_sentence_period(text: &str, dot_idx: usize) -> bool {
+    let after = &text[dot_idx + 1..];
+    let followed_by_break = after.is_empty()
+        || after.chars().next().is_some_and(char::is_whitespace);
+    if !followed_by_break {
+        return false;
+    }
+    let before = text[..dot_idx].trim_end();
+    let prev_word = before
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '.')
+        .next_back()
+        .unwrap_or("");
+    if prev_word.is_empty() || is_node_marker(prev_word) {
+        return false;
+    }
+    true
 }
 
 fn split_candidate_segments(canonical: &str, mentions: &[ResolvedNodeMention]) -> Vec<RawSegment> {
@@ -699,24 +754,29 @@ fn split_candidate_segments(canonical: &str, mentions: &[ResolvedNodeMention]) -
             .any(|m| pos >= m.byte_start && pos < m.byte_end)
     };
 
-    let mut comma_parts = Vec::new();
+    let mut hard_parts = Vec::new();
     let mut seg_start = 0;
+    let mut next_boundary = BoundaryKind::Start;
     for (idx, ch) in canonical.char_indices() {
-        if (ch == ',' || ch == ';') && !in_mention(idx) {
-            if let Some(seg) = trim_segment_bounds(canonical, seg_start, idx) {
-                comma_parts.push(seg);
+        let is_hard_break = ((ch == ',' || ch == ';') || (ch == '.' && is_sentence_period(canonical, idx)))
+            && !in_mention(idx);
+        if is_hard_break {
+            if let Some(seg) = trim_segment_bounds(canonical, seg_start, idx, next_boundary) {
+                hard_parts.push(seg);
             }
             seg_start = idx + ch.len_utf8();
+            next_boundary = BoundaryKind::Hard;
         }
     }
-    if let Some(seg) = trim_segment_bounds(canonical, seg_start, canonical.len()) {
-        comma_parts.push(seg);
+    if let Some(seg) = trim_segment_bounds(canonical, seg_start, canonical.len(), next_boundary) {
+        hard_parts.push(seg);
     }
 
     let mut segments = Vec::new();
-    for part in comma_parts {
+    for part in hard_parts {
         let mut cursor = part.start;
         let mut piece_start = part.start;
+        let mut piece_boundary = part.prev_boundary;
         while cursor < part.end {
             while cursor < part.end
                 && canonical[cursor..part.end]
@@ -747,21 +807,24 @@ fn split_candidate_segments(canonical: &str, mentions: &[ResolvedNodeMention]) -
             if word_start < word_end && !in_mention(word_start) {
                 let lowered = canonical[word_start..word_end].to_lowercase();
                 if CLAUSE_CONJUNCTIONS.contains(&lowered.as_str()) {
-                    if let Some(seg) = trim_segment_bounds(canonical, piece_start, word_start) {
+                    if let Some(seg) =
+                        trim_segment_bounds(canonical, piece_start, word_start, piece_boundary)
+                    {
                         segments.push(seg);
                     }
                     piece_start = word_end;
+                    piece_boundary = BoundaryKind::Soft;
                 }
             }
         }
-        if let Some(seg) = trim_segment_bounds(canonical, piece_start, part.end) {
+        if let Some(seg) = trim_segment_bounds(canonical, piece_start, part.end, piece_boundary) {
             segments.push(seg);
         }
     }
     segments
 }
 
-fn slice_mentions(
+fn rebase_mentions_for_span(
     mentions: &[ResolvedNodeMention],
     start: usize,
     end: usize,
@@ -769,7 +832,13 @@ fn slice_mentions(
     mentions
         .iter()
         .filter(|m| m.byte_start >= start && m.byte_end <= end)
-        .cloned()
+        .map(|m| ResolvedNodeMention {
+            spoke_id: m.spoke_id.clone(),
+            match_kind: m.match_kind,
+            matched_text: m.matched_text.clone(),
+            byte_start: m.byte_start - start,
+            byte_end: m.byte_end - start,
+        })
         .collect()
 }
 
@@ -791,10 +860,45 @@ pub fn plan_utterance(
     let all_mentions = collect_all_mentions(&canonical_text, ordinal_mentions, roster);
     let raw_segments = split_candidate_segments(&canonical_text, &all_mentions);
 
+    let has_preds: Vec<bool> = raw_segments
+        .iter()
+        .map(|seg| {
+            let rebased = rebase_mentions_for_span(&all_mentions, seg.start, seg.end);
+            has_action_predicate(&canonical_text[seg.start..seg.end], &rebased)
+        })
+        .collect();
+
+    let merge_forward_flags: Vec<bool> = (0..raw_segments.len())
+        .map(|i| {
+            if has_preds[i] {
+                return false;
+            }
+            if i == 0 {
+                return true;
+            }
+            if raw_segments[i].prev_boundary != BoundaryKind::Hard {
+                return false;
+            }
+            let mut j = i + 1;
+            while j < raw_segments.len() && !has_preds[j] {
+                j += 1;
+            }
+            j < raw_segments.len()
+                && has_preds[j]
+                && raw_segments[j].prev_boundary == BoundaryKind::Soft
+        })
+        .collect();
+
     let mut groups: Vec<(usize, usize, bool)> = Vec::with_capacity(raw_segments.len());
-    for seg in raw_segments {
-        let seg_mentions = slice_mentions(&all_mentions, seg.start, seg.end);
-        let has_pred = has_action_predicate(&canonical_text[seg.start..seg.end], &seg_mentions);
+    let mut pending_prefix: Option<usize> = None;
+    for (idx, seg) in raw_segments.iter().enumerate() {
+        let has_pred = has_preds[idx];
+        if !has_pred && merge_forward_flags[idx] {
+            if pending_prefix.is_none() {
+                pending_prefix = Some(seg.start);
+            }
+            continue;
+        }
         if !has_pred {
             if let Some(prev) = groups.last_mut() {
                 if prev.2 {
@@ -802,46 +906,31 @@ pub fn plan_utterance(
                     continue;
                 }
             }
+            if pending_prefix.is_none() {
+                pending_prefix = Some(seg.start);
+            }
+            continue;
         }
-        groups.push((seg.start, seg.end, has_pred));
-    }
-
-    let mut merged: Vec<(usize, usize, bool)> = Vec::with_capacity(groups.len());
-    let mut pending_prefix: Option<usize> = None;
-    for (start, end, has_pred) in groups {
-        let effective_start = pending_prefix.take().unwrap_or(start);
-        if !has_pred {
-            pending_prefix = Some(effective_start);
-        } else {
-            merged.push((effective_start, end, true));
-        }
+        let effective_start = pending_prefix.take().unwrap_or(seg.start);
+        groups.push((effective_start, seg.end, true));
     }
     if let Some(start) = pending_prefix {
-        if let Some(last) = merged.last_mut() {
+        if let Some(last) = groups.last_mut() {
             last.1 = canonical_text.len();
         } else {
-            merged.push((start, canonical_text.len(), false));
+            groups.push((start, canonical_text.len(), false));
         }
     }
 
-    let mut clauses = Vec::with_capacity(merged.len());
+    let mut clauses = Vec::with_capacity(groups.len());
     let mut all_targets = Vec::new();
-    for (clause_index, (start, end, _)) in merged.into_iter().enumerate() {
-        let Some(bounds) = trim_segment_bounds(&canonical_text, start, end) else {
+    for (clause_index, (start, end, _)) in groups.into_iter().enumerate() {
+        let Some(bounds) = trim_segment_bounds(&canonical_text, start, end, BoundaryKind::Start)
+        else {
             continue;
         };
         let clause_text = canonical_text[bounds.start..bounds.end].to_string();
-        let mut targets: Vec<ResolvedNodeMention> = all_mentions
-            .iter()
-            .filter(|m| m.byte_start >= bounds.start && m.byte_end <= bounds.end)
-            .map(|m| ResolvedNodeMention {
-                spoke_id: m.spoke_id.clone(),
-                match_kind: m.match_kind,
-                matched_text: m.matched_text.clone(),
-                byte_start: m.byte_start - bounds.start,
-                byte_end: m.byte_end - bounds.start,
-            })
-            .collect();
+        let mut targets = rebase_mentions_for_span(&all_mentions, bounds.start, bounds.end);
 
         if targets.is_empty() {
             if let Some(pinned) = pinned_target {
@@ -896,8 +985,12 @@ fn matches_any_phrase(lowered: &str, phrases: &[&str]) -> bool {
         .any(|phrase| contains_phrase_word_bounded(lowered, phrase))
 }
 
-fn classify_clause_quick_rule(clause_text: &str) -> Option<FleetIntent> {
-    let lowered = clause_text.to_lowercase();
+fn classify_clause_quick_rule(
+    clause_text: &str,
+    mentions: &[ResolvedNodeMention],
+) -> Option<FleetIntent> {
+    let masked = mask_mentions(clause_text, mentions);
+    let lowered = masked.to_lowercase();
     if matches_any_phrase(&lowered, HALT_PHRASES) {
         return Some(FleetIntent::HaltAutomation);
     }
@@ -1029,7 +1122,7 @@ pub fn quick_rule_decide(plan: &UtterancePlan) -> FleetDecisionBatch {
             }
             dedup
         };
-        match classify_clause_quick_rule(&clause.canonical_text) {
+        match classify_clause_quick_rule(&clause.canonical_text, &clause.targets) {
             Some(FleetIntent::HaltAutomation) => {
                 return FleetDecisionBatch {
                     source: DecisionSource::QuickRuleFallback,
@@ -1406,5 +1499,160 @@ mod tests {
             &unknown_batch.clauses[0],
             ClauseDecision::Abstain { .. }
         ));
+    }
+
+    #[test]
+    fn plan_and_quick_rule_handle_unicode_mention_masking_and_compound_boundaries() {
+        let mut nodes = four_node_roster().nodes;
+        nodes.push(TopologyNode {
+            id: SpokeId::parse("rpi-test-01").expect("id"),
+            display_name: "Test Pi".to_string(),
+            ordinal: Some(5),
+            aliases: vec!["rpi-test-01.local".to_string()],
+            dual_boot_pair: None,
+            online: true,
+        });
+        nodes.push(TopologyNode {
+            id: SpokeId::parse("rpi-halt-01").expect("id"),
+            display_name: "Halt Pi".to_string(),
+            ordinal: Some(6),
+            aliases: vec!["rpi-halt-01.local".to_string()],
+            dual_boot_pair: None,
+            online: true,
+        });
+        let roster = FleetRoster {
+            generation: 3,
+            nodes,
+        };
+
+        let accented = plan_utterance(
+            &ScrubbedText::from_static("node 1 status, node 2 revisa ááááááááááá"),
+            &roster,
+            None,
+        );
+        assert_eq!(accented.clauses.len(), 2);
+        for clause in &accented.clauses {
+            for m in &clause.targets {
+                assert!(m.byte_start <= m.byte_end);
+                assert!(m.byte_end <= clause.canonical_text.len());
+                assert!(clause.canonical_text.is_char_boundary(m.byte_start));
+                assert!(clause.canonical_text.is_char_boundary(m.byte_end));
+            }
+        }
+
+        let rpi_test_plan = plan_utterance(
+            &ScrubbedText::from_static("status on node 1 and rpi-test-01"),
+            &roster,
+            None,
+        );
+        assert_eq!(rpi_test_plan.clauses.len(), 1);
+        let rpi_test_batch = quick_rule_decide(&rpi_test_plan);
+        assert!(matches!(
+            &rpi_test_batch.clauses[0],
+            ClauseDecision::Execute { intent: FleetIntent::StatusSummary, targets, .. }
+            if targets == &vec![
+                SpokeId::parse("node1-mac").expect("id"),
+                SpokeId::parse("rpi-test-01").expect("id"),
+            ]
+        ));
+
+        let rpi_halt_plan = plan_utterance(
+            &ScrubbedText::from_static("status on rpi-halt-01"),
+            &roster,
+            None,
+        );
+        let rpi_halt_batch = quick_rule_decide(&rpi_halt_plan);
+        assert!(matches!(
+            &rpi_halt_batch.clauses[0],
+            ClauseDecision::Execute { intent: FleetIntent::StatusSummary, targets, .. }
+            if targets == &vec![SpokeId::parse("rpi-halt-01").expect("id")]
+        ));
+
+        let turkish = plan_utterance(
+            &ScrubbedText::from_static("İ check tests on hub, node 2 inspect logs"),
+            &roster,
+            None,
+        );
+        assert_eq!(turkish.clauses.len(), 2);
+        assert_eq!(
+            turkish.clauses[0].targets[0].spoke_id,
+            SpokeId::parse("node2-mac").expect("id")
+        );
+        let turkish_multi = plan_utterance(
+            &ScrubbedText::from_static("İİİ hub node 1 status"),
+            &roster,
+            None,
+        );
+        assert_eq!(turkish_multi.clauses.len(), 1);
+        assert_eq!(turkish_multi.clauses[0].targets[0].matched_text, "hub");
+        assert_eq!(
+            turkish_multi.clauses[0].targets[1].spoke_id,
+            SpokeId::parse("node1-mac").expect("id")
+        );
+
+        let comma_and = plan_utterance(
+            &ScrubbedText::from_static("node 1 check tests, node 2 and node 3 inspect logs"),
+            &roster,
+            None,
+        );
+        assert_eq!(comma_and.clauses.len(), 2);
+        let comma_and_batch = quick_rule_decide(&comma_and);
+        assert!(matches!(
+            &comma_and_batch.clauses[0],
+            ClauseDecision::Execute { intent: FleetIntent::CheckTests, targets, .. }
+            if targets == &vec![SpokeId::parse("node1-mac").expect("id")]
+        ));
+        assert!(matches!(
+            &comma_and_batch.clauses[1],
+            ClauseDecision::Execute { intent: FleetIntent::InspectLogs, targets, .. }
+            if targets == &vec![
+                SpokeId::parse("node2-mac").expect("id"),
+                SpokeId::parse("node3-omarchy").expect("id"),
+            ]
+        ));
+
+        let es_para = plan_utterance(
+            &ScrubbedText::from_static("revisa pruebas para nodo uno y para nodo dos"),
+            &roster,
+            None,
+        );
+        assert_eq!(es_para.clauses.len(), 1);
+        let es_para_batch = quick_rule_decide(&es_para);
+        assert!(matches!(
+            &es_para_batch.clauses[0],
+            ClauseDecision::Execute { intent: FleetIntent::CheckTests, targets, .. }
+            if targets == &vec![
+                SpokeId::parse("node1-mac").expect("id"),
+                SpokeId::parse("node2-mac").expect("id"),
+            ]
+        ));
+
+        let sentences = plan_utterance(
+            &ScrubbedText::from_static("Node 1 check tests. Node 2 inspect logs."),
+            &roster,
+            None,
+        );
+        assert_eq!(sentences.clauses.len(), 2);
+        let sentences_batch = quick_rule_decide(&sentences);
+        assert!(matches!(
+            &sentences_batch.clauses[0],
+            ClauseDecision::Execute { intent: FleetIntent::CheckTests, .. }
+        ));
+        assert!(matches!(
+            &sentences_batch.clauses[1],
+            ClauseDecision::Execute { intent: FleetIntent::InspectLogs, .. }
+        ));
+
+        let mdns_single = plan_utterance(
+            &ScrubbedText::from_static("check node2-mac.local status"),
+            &roster,
+            None,
+        );
+        assert_eq!(mdns_single.clauses.len(), 1);
+
+        assert_eq!(
+            normalize_parakeet_aliases("(#4) status", &roster),
+            "(node4-pi) status"
+        );
     }
 }
