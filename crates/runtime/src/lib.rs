@@ -28,5 +28,8 @@ pub mod orca;
 #[cfg(feature = "decisions")]
 pub mod decisions;
 
+#[cfg(feature = "decisions")]
+pub mod screen;
+
 #[cfg(feature = "voice")]
 pub mod voice;

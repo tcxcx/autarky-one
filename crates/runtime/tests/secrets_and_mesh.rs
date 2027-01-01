@@ -930,3 +930,72 @@ exit 2
     std::env::remove_var("AUTARKY_SHOULD_NOT_LEAK");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mesh_server_idle_timeout_disconnects_silent_peer() {
+    let brain_id = PeerIdentity::generate();
+    let spoke_keys = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let spoke_id = SpokeId::parse("silent-edge-1").expect("spoke id");
+    allowlist.insert(spoke_keys.public_key_bytes(), spoke_id.clone());
+
+    let server = MeshServer::bind_loopback_with_idle_timeout_for_tests(
+        brain_id.clone(),
+        allowlist,
+        PairTokenLedger::new(),
+        KillSwitchLatch::new(),
+        DeviceTier::TierBEdgeSbc,
+        Duration::from_millis(150),
+    )
+    .await
+    .expect("bind idle-timeout server");
+    let handle = server.spawn().expect("spawn server");
+    let mut events = handle.subscribe_events();
+
+    let mut client = MeshClient::connect_enrolled_at(
+        handle.local_addr(),
+        brain_id.public_key_bytes(),
+        &spoke_keys,
+        spoke_id.clone(),
+    )
+    .await
+    .expect("connect enrolled peer");
+
+    let conn_ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("connected timeout")
+        .expect("connected recv");
+    assert_eq!(
+        conn_ev,
+        MeshEvent::PeerConnected {
+            spoke_id: spoke_id.clone(),
+            peer_mesh_ip: None,
+        }
+    );
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let _ = client
+        .heartbeat(spoke_id.clone(), 90, false)
+        .await
+        .expect("heartbeat resets idle timer");
+    let hb_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("hb timeout")
+        .expect("hb recv");
+    assert!(matches!(hb_ev, MeshEvent::Heartbeat { .. }));
+
+    let silent_start = Instant::now();
+    let disc_ev = tokio::time::timeout(Duration::from_millis(500), events.recv())
+        .await
+        .expect("silent peer must emit PeerDisconnected within 500ms")
+        .expect("disconnect recv");
+    let elapsed = silent_start.elapsed();
+    assert_eq!(disc_ev, MeshEvent::PeerDisconnected { spoke_id });
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "idle disconnect took {elapsed:?}"
+    );
+
+    drop(client);
+    handle.shutdown();
+}

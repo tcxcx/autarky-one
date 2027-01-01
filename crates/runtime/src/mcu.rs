@@ -1,10 +1,14 @@
 use autarky_core::fleet::SerialPortPath;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[cfg(feature = "secrets")]
 use crate::secrets::{with_decrypted_mcu_lease, EncryptedEphemeralLease, LeaseTarget, SecretsError};
+#[cfg(feature = "secrets")]
+use zeroize::Zeroizing;
 
 pub const MAX_MCU_FRAME_BYTES: usize = 4096;
 
@@ -14,6 +18,10 @@ pub enum McuError {
     Serialization(#[from] serde_json::Error),
     #[error("MCU frame size {size} exceeds maximum {max} bytes")]
     FrameTooLarge { size: usize, max: usize },
+    #[error("MCU I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("MCU operation timed out after {0:?}")]
+    Timeout(Duration),
     #[cfg(feature = "secrets")]
     #[error("lease error: {0}")]
     Lease(#[from] SecretsError),
@@ -130,4 +138,278 @@ impl McuBridge {
             provision,
         )?)
     }
+
+    pub async fn send_command_io<S>(
+        stream: &mut S,
+        command: &McuCommand,
+        io_timeout: Duration,
+    ) -> Result<McuTelemetry, McuError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let line = Self::encode_command_line(command)?;
+        tokio::time::timeout(io_timeout, async {
+            stream.write_all(line.as_bytes()).await?;
+            stream.flush().await?;
+            let mut reader = BufReader::new(stream);
+            let reply = read_bounded_line(&mut reader, MAX_MCU_FRAME_BYTES).await?;
+            Self::decode_telemetry_line(&reply)
+        })
+        .await
+        .map_err(|_| McuError::Timeout(io_timeout))?
+    }
+
+    #[cfg(feature = "secrets")]
+    pub async fn provision_lease_io<S>(
+        stream: &mut S,
+        lease: &EncryptedEphemeralLease,
+        recipient_secret: &x25519_dalek::StaticSecret,
+        target: &LeaseTarget,
+        now_ms: u64,
+        io_timeout: Duration,
+    ) -> Result<McuTelemetry, McuError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        #[derive(Serialize)]
+        struct WireLeaseProvision<'a> {
+            cmd: &'static str,
+            target_id: &'a str,
+            expires_at_ms: u64,
+            secret: &'a str,
+        }
+
+        let target_id = target.target_id();
+        let frame = Self::decrypt_and_zeroize_lease(
+            lease,
+            recipient_secret,
+            target,
+            now_ms,
+            |plaintext| -> Result<Zeroizing<Vec<u8>>, McuError> {
+                let payload = WireLeaseProvision {
+                    cmd: "provision_lease",
+                    target_id: &target_id,
+                    expires_at_ms: lease.expires_at_ms,
+                    secret: plaintext,
+                };
+                let mut buf = Zeroizing::new(Vec::with_capacity(MAX_MCU_FRAME_BYTES));
+                serde_json::to_writer(&mut *buf, &payload)?;
+                buf.push(b'\n');
+                if buf.len() > MAX_MCU_FRAME_BYTES {
+                    return Err(McuError::FrameTooLarge {
+                        size: buf.len(),
+                        max: MAX_MCU_FRAME_BYTES,
+                    });
+                }
+                Ok(buf)
+            },
+        )??;
+
+        let result = tokio::time::timeout(io_timeout, async {
+            stream.write_all(frame.as_slice()).await?;
+            stream.flush().await?;
+            let mut reader = BufReader::new(stream);
+            let reply = read_bounded_line(&mut reader, MAX_MCU_FRAME_BYTES).await?;
+            Self::decode_telemetry_line(&reply)
+        })
+        .await
+        .map_err(|_| McuError::Timeout(io_timeout))?;
+        drop(frame);
+        result
+    }
+
+    pub async fn send_command_to_port(
+        port: &SerialPortPath,
+        command: &McuCommand,
+        io_timeout: Duration,
+    ) -> Result<McuTelemetry, McuError> {
+        #[cfg(unix)]
+        {
+            let file = open_serial_port_raw(Path::new(port.as_str()))?;
+            let mut async_file = AsyncSerialFile::new(file)?;
+            Self::send_command_io(&mut async_file, command, io_timeout).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (port, command, io_timeout);
+            Err(McuError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "POSIX serial port transport requires unix",
+            )))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_serial_port_raw(path: &Path) -> Result<std::fs::File, std::io::Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+
+    let fd = file.as_raw_fd();
+    if unsafe { libc::isatty(fd) } == 1 {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { libc::cfmakeraw(&mut termios) };
+        termios.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        termios.c_oflag &= !libc::OPOST;
+        termios.c_cflag &= !(libc::CSIZE | libc::PARENB);
+        termios.c_cflag |= libc::CS8 | libc::CREAD | libc::CLOCAL;
+        termios.c_cc[libc::VMIN] = 1;
+        termios.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::cfsetispeed(&mut termios, libc::B115200) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::cfsetospeed(&mut termios, libc::B115200) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    Ok(file)
+}
+
+#[cfg(unix)]
+struct AsyncSerialFile(tokio::io::unix::AsyncFd<std::fs::File>);
+
+#[cfg(unix)]
+impl AsyncSerialFile {
+    fn new(file: std::fs::File) -> Result<Self, std::io::Error> {
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(file)? };
+        Ok(Self(fd))
+    }
+}
+
+#[cfg(unix)]
+impl AsyncRead for AsyncSerialFile {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::io::Read;
+        use std::task::Poll;
+
+        loop {
+            let mut guard = match self.0.poll_read_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let unfilled = buf.initialize_unfilled();
+            match guard.try_io(|inner| inner.get_ref().read(unfilled)) {
+                Ok(Ok(n)) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(Err(err)) => return Poll::Ready(Err(err)),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for AsyncSerialFile {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::io::Write;
+        use std::task::Poll;
+
+        loop {
+            let mut guard = match self.0.poll_write_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                Ok(result) => return Poll::Ready(result),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, McuError> {
+    let hard_limit = max_bytes.saturating_add(2);
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(McuError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "MCU stream closed before telemetry line",
+                )));
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            let chunk_len = chunk.len();
+            if buf.len().saturating_add(chunk_len) > hard_limit {
+                let size = buf.len().saturating_add(chunk_len);
+                reader.consume(chunk_len);
+                return Err(McuError::FrameTooLarge {
+                    size,
+                    max: max_bytes,
+                });
+            }
+            buf.extend_from_slice(chunk);
+            reader.consume(chunk_len);
+            break;
+        }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > hard_limit {
+            let size = buf.len().saturating_add(chunk_len);
+            reader.consume(chunk_len);
+            return Err(McuError::FrameTooLarge {
+                size,
+                max: max_bytes,
+            });
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+
+    let line = String::from_utf8(buf).map_err(|err| {
+        McuError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })?;
+    let trimmed_len = line.trim().len();
+    if trimmed_len > max_bytes {
+        return Err(McuError::FrameTooLarge {
+            size: trimmed_len,
+            max: max_bytes,
+        });
+    }
+    Ok(line)
 }

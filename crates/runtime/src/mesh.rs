@@ -31,6 +31,7 @@ use crate::secrets::EncryptedEphemeralLease;
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-client";
 const SERVER_SIG_DOMAIN: &[u8] = b"autarky-mesh-v1-server";
 
@@ -468,6 +469,7 @@ pub struct MeshServer {
     pair_ledger: PairTokenLedger,
     latch: KillSwitchLatch,
     tier: DeviceTier,
+    idle_timeout: Duration,
 }
 
 struct MeshServerContext {
@@ -476,6 +478,7 @@ struct MeshServerContext {
     pair_ledger: PairTokenLedger,
     latch: KillSwitchLatch,
     tier: DeviceTier,
+    idle_timeout: Duration,
     active_peers: Arc<Mutex<HashMap<SpokeId, usize>>>,
     events_tx: broadcast::Sender<MeshEvent>,
 }
@@ -542,6 +545,8 @@ impl Drop for ActivePeerGuard {
 }
 
 impl MeshServer {
+    pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
     pub async fn bind(
         addr: MeshBindAddr,
         identity: PeerIdentity,
@@ -549,6 +554,27 @@ impl MeshServer {
         pair_ledger: PairTokenLedger,
         latch: KillSwitchLatch,
         tier: DeviceTier,
+    ) -> Result<Self, MeshError> {
+        Self::bind_with_idle_timeout(
+            addr,
+            identity,
+            allowlist,
+            pair_ledger,
+            latch,
+            tier,
+            Self::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn bind_with_idle_timeout(
+        addr: MeshBindAddr,
+        identity: PeerIdentity,
+        allowlist: PeerAllowlist,
+        pair_ledger: PairTokenLedger,
+        latch: KillSwitchLatch,
+        tier: DeviceTier,
+        idle_timeout: Duration,
     ) -> Result<Self, MeshError> {
         let listener = TcpListener::bind(addr.socket_addr()).await?;
         Ok(Self {
@@ -558,6 +584,7 @@ impl MeshServer {
             pair_ledger,
             latch,
             tier,
+            idle_timeout,
         })
     }
 
@@ -569,6 +596,26 @@ impl MeshServer {
         latch: KillSwitchLatch,
         tier: DeviceTier,
     ) -> Result<Self, MeshError> {
+        Self::bind_loopback_with_idle_timeout_for_tests(
+            identity,
+            allowlist,
+            pair_ledger,
+            latch,
+            tier,
+            Self::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn bind_loopback_with_idle_timeout_for_tests(
+        identity: PeerIdentity,
+        allowlist: PeerAllowlist,
+        pair_ledger: PairTokenLedger,
+        latch: KillSwitchLatch,
+        tier: DeviceTier,
+        idle_timeout: Duration,
+    ) -> Result<Self, MeshError> {
         let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
         Ok(Self {
@@ -578,6 +625,7 @@ impl MeshServer {
             pair_ledger,
             latch,
             tier,
+            idle_timeout,
         })
     }
 
@@ -595,6 +643,7 @@ impl MeshServer {
             pair_ledger: self.pair_ledger,
             latch: self.latch,
             tier: self.tier,
+            idle_timeout: self.idle_timeout,
             active_peers: Arc::new(Mutex::new(HashMap::new())),
             events_tx: events_tx.clone(),
         });
@@ -631,6 +680,7 @@ async fn handle_server_connection(
         pair_ledger,
         latch,
         tier,
+        idle_timeout,
         active_peers,
         events_tx,
     } = &*ctx;
@@ -786,25 +836,40 @@ async fn handle_server_connection(
     .await
     .map_err(|_| MeshError::HandshakeTimeout)??;
 
+    let idle_deadline = tokio::time::sleep(*idle_timeout);
+    tokio::pin!(idle_deadline);
+
     loop {
         tokio::select! {
+            () = &mut idle_deadline => {
+                break;
+            }
             halt_msg = halt_rx.recv() => {
                 match halt_msg {
                     Ok((source, epoch)) => {
-                        send_json(&mut ws, &WireRpcResponse::HaltBroadcast { source, epoch }).await?;
+                        timeout(
+                            WRITE_TIMEOUT,
+                            send_json(&mut ws, &WireRpcResponse::HaltBroadcast { source, epoch }),
+                        )
+                        .await
+                        .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let snap = latch.snapshot();
                         if snap.halted {
                             if let Some(source) = snap.source {
-                                send_json(
-                                    &mut ws,
-                                    &WireRpcResponse::HaltBroadcast {
-                                        source,
-                                        epoch: snap.epoch,
-                                    },
+                                timeout(
+                                    WRITE_TIMEOUT,
+                                    send_json(
+                                        &mut ws,
+                                        &WireRpcResponse::HaltBroadcast {
+                                            source,
+                                            epoch: snap.epoch,
+                                        },
+                                    ),
                                 )
-                                .await?;
+                                .await
+                                .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
                             }
                         }
                         continue;
@@ -816,6 +881,9 @@ async fn handle_server_connection(
                 let Some(frame) = next_frame else {
                     break;
                 };
+                idle_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + *idle_timeout);
                 let msg = frame.map_err(|err| MeshError::Ws(err.to_string()))?;
                 let text = match msg {
                     Message::Text(t) => t,
@@ -882,7 +950,9 @@ async fn handle_server_connection(
                         WireRpcResponse::LeaseAck { accepted }
                     }
                 };
-                send_json(&mut ws, &response).await?;
+                timeout(WRITE_TIMEOUT, send_json(&mut ws, &response))
+                    .await
+                    .map_err(|_| MeshError::Ws("write timed out".to_string()))??;
             }
         }
     }

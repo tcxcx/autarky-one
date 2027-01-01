@@ -6,7 +6,6 @@ use autarky_core::secrecy::{ScrubbedText, SealedSecret, SecretRedactor};
 use autarky_core::ui::SessionStatus;
 use autarky_runtime::decisions::{
     default_qwen3_model_path, locate_llama_server, DecisionEngine, DecisionEngineConfig,
-    DecisionRuntimeError,
 };
 use autarky_runtime::orca::{
     AgentFleet, AgentProvider, AgentProviderError, OrcaEndpoint, OrcaProvider, OrcaProviderConfig,
@@ -234,19 +233,141 @@ async fn decision_engine_enforces_action_risk_margin_and_kill_switch_halt() {
 }
 
 #[tokio::test]
-async fn decision_engine_clef_stub_reports_phase2_unavailable() {
-    let engine = DecisionEngine::with_clef_stub(
+async fn decision_engine_clef_endpoint_routes_via_systemone_choice() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock clef");
+    let port = listener.local_addr().expect("mock addr").port();
+    let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
+    let captured_task = Arc::clone(&captured);
+
+    let mock_resp = json!({
+        "model": "clef-flash-9b",
+        "answers": {
+            "intent": {
+                "type": "choice",
+                "choice": "T",
+                "probabilities": {
+                    "T": 0.92,
+                    "L": 0.03,
+                    "F": 0.01,
+                    "G": 0.01,
+                    "S": 0.01,
+                    "H": 0.01,
+                    "A": 0.01
+                },
+                "confidence": 0.92
+            }
+        },
+        "usage": {
+            "input_tokens": 120,
+            "output_tokens": 0
+        }
+    });
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            let mut path = String::new();
+            let mut auth_header = None;
+
+            while let Ok(n) = socket.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let mut lines = headers.lines();
+                        if let Some(first) = lines.next() {
+                            path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        }
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                                } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                    auth_header = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_length {
+                        let body = &buf[end..end + content_length];
+                        if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+                            captured_task
+                                .lock()
+                                .expect("capture lock")
+                                .push((path, auth_header, parsed));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let encoded = serde_json::to_vec(&mock_resp).expect("encode mock response");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                encoded.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.write_all(&encoded).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let engine = DecisionEngine::with_clef_endpoint(
+        &base_url,
+        Some("ephemeral-test-key".to_string()),
         DecisionEngineConfig::phase1_qwen3_local(),
         KillSwitchLatch::new(),
-    );
-    let err = engine
+    )
+    .expect("build clef decision engine");
+
+    let outcome = engine
         .decide(
-            &ScrubbedText::from_static("status"),
+            &ScrubbedText::from_static("Evaristo, check tests on No 2"),
             &sample_roster(),
         )
         .await
-        .expect_err("clef stub must report unavailable");
-    assert!(matches!(err, DecisionRuntimeError::BackendUnavailable(_)));
+        .expect("clef decision should succeed");
+    server.abort();
+
+    assert!(matches!(
+        outcome,
+        DecisionOutcome::Execute {
+            intent: FleetIntent::CheckTests,
+            target: Some(ref id),
+            ..
+        } if id.as_str() == "node2-mac"
+    ));
+
+    let requests = captured.lock().expect("capture lock");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "/v1/systemone");
+    assert_eq!(
+        requests[0].1.as_deref(),
+        Some("Bearer ephemeral-test-key")
+    );
+    assert_eq!(requests[0].2["questions"]["intent"]["type"], "choice");
+    assert_eq!(
+        requests[0].2["questions"]["intent"]["criteria"]
+            .as_object()
+            .expect("criteria")
+            .len(),
+        7
+    );
 }
 
 #[cfg(unix)]
