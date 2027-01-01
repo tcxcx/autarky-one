@@ -58,6 +58,12 @@ pub enum SecretsError {
     WeakRecipientKey,
     #[error("decrypted lease payload is not valid UTF-8")]
     InvalidLeaseUtf8,
+    #[error("secret vault is required to resolve 1Password endpoint auth")]
+    MissingVaultForOpRef,
+    #[error("endpoint auth environment variable {0:?} is not set")]
+    EnvVarMissing(String),
+    #[error("endpoint auth environment variable {0:?} is empty")]
+    EnvVarEmpty(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -847,6 +853,82 @@ pub(crate) fn with_decrypted_mcu_lease<R>(
 ) -> Result<R, SecretsError> {
     let sealed = decrypt_mcu_lease(lease, recipient_secret, target, now_ms)?;
     Ok(with_plaintext(&sealed, sink))
+}
+
+#[derive(Clone, Default)]
+pub enum EndpointAuth {
+    #[default]
+    None,
+    EnvVar(String),
+    OpRef(OpSecretRef),
+    ManagedEphemeral(Arc<SealedSecret>),
+}
+
+impl fmt::Debug for EndpointAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("EndpointAuth::None"),
+            Self::EnvVar(name) => f.debug_tuple("EndpointAuth::EnvVar").field(name).finish(),
+            Self::OpRef(secret_ref) => f
+                .debug_tuple("EndpointAuth::OpRef")
+                .field(&secret_ref.canonical_uri())
+                .finish(),
+            Self::ManagedEphemeral(_) => f.write_str("EndpointAuth::ManagedEphemeral([REDACTED])"),
+        }
+    }
+}
+
+impl EndpointAuth {
+    pub fn from_optional_ephemeral(secret: Option<String>) -> Self {
+        match secret {
+            Some(value) if !value.is_empty() => {
+                Self::ManagedEphemeral(Arc::new(SealedSecret::new(value)))
+            }
+            _ => Self::None,
+        }
+    }
+
+    pub async fn resolve_bearer_secret(
+        &self,
+        vault: Option<&SecretVault>,
+    ) -> Result<Option<SealedSecret>, SecretsError> {
+        match self {
+            Self::None => Ok(None),
+            Self::EnvVar(key) => {
+                if !is_valid_env_key(key) {
+                    return Err(SecretsError::InvalidBinding(key.clone()));
+                }
+                let raw = Zeroizing::new(
+                    std::env::var(key).map_err(|_| SecretsError::EnvVarMissing(key.clone()))?,
+                );
+                if raw.is_empty() {
+                    return Err(SecretsError::EnvVarEmpty(key.clone()));
+                }
+                Ok(Some(SealedSecret::new(raw.as_str().to_owned())))
+            }
+            Self::OpRef(secret_ref) => {
+                let vault = vault.ok_or(SecretsError::MissingVaultForOpRef)?;
+                let (mut resolved, _regs) = vault
+                    .resolve_bindings(std::slice::from_ref(secret_ref))
+                    .await?;
+                let secret = resolved
+                    .pop()
+                    .ok_or(SecretsError::ResolutionCountMismatch { expected: 1, got: 0 })?;
+                Ok(Some(secret))
+            }
+            Self::ManagedEphemeral(secret) => Ok(Some(with_plaintext(secret, |val| {
+                SealedSecret::new(val.to_owned())
+            }))),
+        }
+    }
+}
+
+#[cfg(feature = "decisions")]
+pub fn attach_bearer_auth(
+    req: reqwest::RequestBuilder,
+    secret: &SealedSecret,
+) -> reqwest::RequestBuilder {
+    with_plaintext(secret, |token| req.bearer_auth(token))
 }
 
 #[expect(clippy::disallowed_methods)]

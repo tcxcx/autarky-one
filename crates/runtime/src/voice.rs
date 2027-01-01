@@ -16,6 +16,77 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, PartialEq, Default)]
+pub struct ZeroizingPcm(Vec<f32>);
+
+impl ZeroizingPcm {
+    pub fn new(samples: Vec<f32>) -> Self {
+        Self(samples)
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear_zeroize(&mut self) {
+        self.0.zeroize();
+        self.0.clear();
+    }
+
+    pub fn zeroize_in_place(&mut self) {
+        self.0.zeroize();
+    }
+
+    pub fn push(&mut self, sample: f32) {
+        self.0.push(sample);
+    }
+
+    pub fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = f32>) {
+        self.0.extend(iter);
+    }
+
+    pub fn take_vec(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for ZeroizingPcm {
+    type Target = [f32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Vec<f32>> for ZeroizingPcm {
+    fn from(value: Vec<f32>) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for ZeroizingPcm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ZeroizingPcm")
+            .field(&format_args!("len={}", self.0.len()))
+            .finish()
+    }
+}
+
+impl Drop for ZeroizingPcm {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 pub const PARAKEET_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const KOKORO_SAMPLE_RATE_HZ: u32 = 24_000;
@@ -164,7 +235,7 @@ pub struct VadUtteranceDetector {
     max_utterance_samples: usize,
     pre_roll: VecDeque<f32>,
     in_speech: bool,
-    active_samples: Vec<f32>,
+    active_samples: ZeroizingPcm,
     speech_samples: usize,
     trailing_silence_samples: usize,
 }
@@ -184,7 +255,7 @@ impl VadUtteranceDetector {
             max_utterance_samples,
             pre_roll: VecDeque::with_capacity(pre_roll_capacity),
             in_speech: false,
-            active_samples: Vec::new(),
+            active_samples: ZeroizingPcm::default(),
             speech_samples: 0,
             trailing_silence_samples: 0,
         }
@@ -195,8 +266,11 @@ impl VadUtteranceDetector {
     }
 
     pub fn reset(&mut self) {
+        for sample in self.pre_roll.iter_mut() {
+            sample.zeroize();
+        }
         self.pre_roll.clear();
-        self.active_samples.clear();
+        self.active_samples.clear_zeroize();
         self.in_speech = false;
         self.speech_samples = 0;
         self.trailing_silence_samples = 0;
@@ -212,14 +286,14 @@ impl VadUtteranceDetector {
         if !self.in_speech {
             if is_speech {
                 self.in_speech = true;
-                self.active_samples.clear();
-                self.active_samples.extend(self.pre_roll.drain(..));
+                self.active_samples.clear_zeroize();
+                self.active_samples.extend_from_iter(self.pre_roll.drain(..));
                 let remaining = self
                     .max_utterance_samples
                     .saturating_sub(self.active_samples.len());
                 let take = remaining.min(chunk_16k.len());
                 self.active_samples
-                    .extend(chunk_16k[..take].iter().copied().map(sanitize_sample));
+                    .extend_from_iter(chunk_16k[..take].iter().copied().map(sanitize_sample));
                 self.speech_samples = take;
                 self.trailing_silence_samples = 0;
                 if self.active_samples.len() >= self.max_utterance_samples {
@@ -236,7 +310,7 @@ impl VadUtteranceDetector {
             .saturating_sub(self.active_samples.len());
         let take = remaining.min(chunk_16k.len());
         self.active_samples
-            .extend(chunk_16k[..take].iter().copied().map(sanitize_sample));
+            .extend_from_iter(chunk_16k[..take].iter().copied().map(sanitize_sample));
         if is_speech {
             self.speech_samples = self.speech_samples.saturating_add(take);
             self.trailing_silence_samples = 0;
@@ -276,10 +350,10 @@ impl VadUtteranceDetector {
         self.in_speech = false;
         self.trailing_silence_samples = 0;
         let speech = std::mem::take(&mut self.speech_samples);
-        let pcm = std::mem::take(&mut self.active_samples);
         if speech >= self.min_speech_samples {
-            VadAction::UtteranceReady(pcm)
+            VadAction::UtteranceReady(self.active_samples.take_vec())
         } else {
+            self.active_samples.clear_zeroize();
             VadAction::None
         }
     }
@@ -777,6 +851,12 @@ struct Pcm24k {
 
 trait VoiceBackend: Send {
     fn transcribe_pcm16k(&mut self, pcm: &[f32]) -> Result<RawTranscript, VoiceRuntimeError>;
+    fn transcribe_partial_pcm16k(
+        &mut self,
+        pcm: &[f32],
+    ) -> Result<RawTranscript, VoiceRuntimeError> {
+        self.transcribe_pcm16k(pcm)
+    }
     fn synthesize_clause(&mut self, clause: &SpeechClause) -> Result<Pcm24k, VoiceRuntimeError>;
     fn shutdown(&mut self) -> Result<(), VoiceRuntimeError> {
         Ok(())
@@ -947,6 +1027,11 @@ enum WorkerRequest<'a> {
         id: u64,
         sample_rate: u32,
         pcm_f32_b64: String,
+    },
+    SttPartial {
+        id: u64,
+        sample_rate: u32,
+        audio_f32_b64: String,
     },
     Tts {
         id: u64,
@@ -1148,25 +1233,38 @@ impl Drop for PersistentOnnxVoiceWorker {
 impl VoiceBackend for PersistentOnnxVoiceWorker {
     fn transcribe_pcm16k(&mut self, pcm: &[f32]) -> Result<RawTranscript, VoiceRuntimeError> {
         let id = self.alloc_id();
-        let pcm_f32_b64 = {
-            use base64::Engine as _;
-            let mut bytes = Vec::with_capacity(pcm.len() * 4);
-            for &sample in pcm {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        };
+        let pcm_f32_b64 = encode_pcm_zeroizing(pcm);
         let resp = self.call(
             &WorkerRequest::Stt {
                 id,
                 sample_rate: PARAKEET_SAMPLE_RATE_HZ,
-                pcm_f32_b64,
+                pcm_f32_b64: pcm_f32_b64.as_str().to_owned(),
             },
             id,
         )?;
         let text = resp
             .text
             .ok_or_else(|| VoiceRuntimeError::WorkerProtocol("missing stt text".to_string()))?;
+        Ok(RawTranscript { text })
+    }
+
+    fn transcribe_partial_pcm16k(
+        &mut self,
+        pcm: &[f32],
+    ) -> Result<RawTranscript, VoiceRuntimeError> {
+        let id = self.alloc_id();
+        let audio_f32_b64 = encode_pcm_zeroizing(pcm);
+        let resp = self.call(
+            &WorkerRequest::SttPartial {
+                id,
+                sample_rate: PARAKEET_SAMPLE_RATE_HZ,
+                audio_f32_b64: audio_f32_b64.as_str().to_owned(),
+            },
+            id,
+        )?;
+        let text = resp.text.ok_or_else(|| {
+            VoiceRuntimeError::WorkerProtocol("missing stt_partial text".to_string())
+        })?;
         Ok(RawTranscript { text })
     }
 
@@ -1273,6 +1371,20 @@ impl VoiceRuntime {
         })
     }
 
+    pub fn transcribe_partial(
+        &mut self,
+        pcm_16k: &[f32],
+    ) -> Result<ScrubbedText, VoiceRuntimeError> {
+        if self.sink.kill_switch().is_halted() {
+            return Ok(ScrubbedText::from_static(""));
+        }
+        let raw = self.backend.transcribe_partial_pcm16k(pcm_16k)?;
+        if self.sink.kill_switch().is_halted() {
+            return Ok(ScrubbedText::from_static(""));
+        }
+        Ok(self.redactor.scrub(&raw.text))
+    }
+
     pub fn speak(
         &mut self,
         turn_id: TurnId,
@@ -1333,6 +1445,15 @@ impl VoiceRuntime {
     pub fn shutdown(mut self) -> Result<(), VoiceRuntimeError> {
         self.backend.shutdown()
     }
+}
+
+fn encode_pcm_zeroizing(pcm: &[f32]) -> Zeroizing<String> {
+    use base64::Engine as _;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(pcm.len() * 4));
+    for &sample in pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()))
 }
 
 fn drain_stderr_tail(mut stderr: impl Read, tail: Arc<Mutex<String>>) {
@@ -1491,5 +1612,32 @@ mod tests {
             .transcribe(TurnId(1), SpokenLang::En, &[0.0; 160])
             .expect("transcribe returns halted event");
         assert_eq!(event, VoiceEvent::Halted { turn_id: TurnId(1) });
+    }
+
+    #[test]
+    fn zeroizing_pcm_wipes_samples_and_transcribe_partial_scrubs_secrets() {
+        let mut buf = ZeroizingPcm::new(vec![0.25, -0.5, 0.75, 1.0]);
+        assert_eq!(buf.len(), 4);
+        assert!(!buf.is_empty());
+        assert!(format!("{buf:?}").contains("len=4"));
+        assert!(!format!("{buf:?}").contains("0.75"));
+        buf.zeroize_in_place();
+        assert!(buf.as_slice().iter().all(|&s| s == 0.0));
+        buf.push(0.5);
+        buf.clear_zeroize();
+        assert!(buf.is_empty());
+
+        let kill_switch = KillSwitchLatch::new();
+        let (sink, _ring) =
+            AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, kill_switch)
+                .expect("headless ring");
+        let mock = MockVoiceBackend::new("wait stop token ops_secret123", vec![]);
+        let mut runtime =
+            VoiceRuntime::with_mock(mock, sink, SecretRedactor::with_default_blocklist());
+        let partial = runtime
+            .transcribe_partial(&[0.1; 320])
+            .expect("transcribe partial");
+        assert!(partial.as_str().contains("wait stop"));
+        assert!(!partial.as_str().contains("ops_secret123"));
     }
 }

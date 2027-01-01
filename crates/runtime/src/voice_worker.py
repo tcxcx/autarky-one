@@ -57,6 +57,11 @@ def main() -> int:
     kokoro = Kokoro.from_session(session, args.kokoro_voices)
     providers = list(session.get_providers())
 
+    silero_session = None
+    silero_path = os.environ.get("AUTARKY_SILERO_VAD_PATH")
+    if silero_path and Path(silero_path).is_file():
+        silero_session = ort.InferenceSession(silero_path, providers=["CPUExecutionProvider"])
+
     emit(
         proto_out,
         {
@@ -65,6 +70,7 @@ def main() -> int:
             "sample_rate_in": 16000,
             "sample_rate_out": 24000,
             "kokoro_providers": providers,
+            "silero_vad": silero_session is not None,
         },
     )
 
@@ -76,20 +82,40 @@ def main() -> int:
         try:
             req = json.loads(line)
             req_id = req.get("id")
-            op = req.get("op")
+            op = req.get("op") or req.get("cmd")
             if op == "shutdown":
                 emit(proto_out, {"id": req_id, "ok": True})
                 return 0
-            if op == "stt":
+            if op in ("stt", "stt_partial"):
                 sr = int(req.get("sample_rate", 16000))
-                pcm = decode_pcm_f32(req["pcm_f32_b64"])
+                b64 = req.get("pcm_f32_b64") or req.get("audio_f32_b64")
+                if b64 is None:
+                    raise ValueError("missing pcm_f32_b64/audio_f32_b64")
+                pcm = decode_pcm_f32(b64)
                 stream = recognizer.create_stream()
                 stream.accept_waveform(sr, pcm)
                 recognizer.decode_stream(stream)
-                emit(
-                    proto_out,
-                    {"id": req_id, "ok": True, "text": stream.result.text.strip()},
-                )
+                payload = {"id": req_id, "ok": True, "text": stream.result.text.strip()}
+                if op == "stt_partial":
+                    payload["partial"] = True
+                emit(proto_out, payload)
+            elif op == "vad":
+                b64 = req.get("pcm_f32_b64") or req.get("audio_f32_b64")
+                if b64 is None:
+                    raise ValueError("missing pcm_f32_b64/audio_f32_b64")
+                pcm = decode_pcm_f32(b64)
+                if silero_session is not None:
+                    sr_arr = np.array([int(req.get("sample_rate", 16000))], dtype=np.int64)
+                    state = np.zeros((2, 1, 128), dtype=np.float32)
+                    audio = pcm.reshape(1, -1).astype(np.float32)
+                    out = silero_session.run(
+                        None, {"input": audio, "state": state, "sr": sr_arr}
+                    )
+                    prob = float(np.squeeze(out[0]))
+                    emit(proto_out, {"id": req_id, "ok": True, "speech_prob": prob, "backend": "silero"})
+                else:
+                    rms = float(np.sqrt(np.mean(np.square(pcm)))) if pcm.size else 0.0
+                    emit(proto_out, {"id": req_id, "ok": True, "speech_prob": min(1.0, rms * 10.0), "backend": "rms"})
             elif op == "tts":
                 text = str(req["text"])
                 lang = str(req.get("lang", "en"))

@@ -894,6 +894,7 @@ public func autarky_macos_capture_display(
             return
         }
         guard let display = content.displays.first(where: { $0.displayID == displayId }) else {
+            BridgeState.shared.invalidateContentCache()
             once.fire(bytes: nil, errCode: 3)
             return
         }

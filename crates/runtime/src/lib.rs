@@ -37,5 +37,11 @@ pub mod screen;
 #[cfg(feature = "desktop-control")]
 pub mod desktop;
 
+#[cfg(feature = "vision-agent")]
+pub mod vision_agent;
+
+#[cfg(feature = "vision-agent")]
+pub mod computer_use;
+
 #[cfg(feature = "voice")]
 pub mod voice;

@@ -1,3 +1,4 @@
+use crate::secrets::{attach_bearer_auth, EndpointAuth, SecretVault};
 use autarky_core::decisions::{
     plan_utterance, resolve_spoken_node, select_sheet_focus, ClauseDecision, CompiledSystemPrefix,
     ConfidenceGate, DecisionOutcome, DecisionSource, FleetDecisionBatch, FleetIntent, RawLogprob,
@@ -8,7 +9,7 @@ use autarky_core::screen::{
     build_screen_triage_request, parse_screen_triage_response, ScreenError, ScreenTriageView,
     SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
 };
-use autarky_core::secrecy::{RedactedFrame, ScrubbedText, SecretRedactor};
+use autarky_core::secrecy::{RedactedFrame, ScrubbedText, SealedSecret, SecretRedactor};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::future::join_all;
@@ -20,7 +21,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -108,6 +109,10 @@ pub enum DecisionRuntimeError {
     BackendUnavailable(&'static str),
     #[error("decision runtime halted by kill switch")]
     Halted,
+    #[error("endpoint auth resolution failed: {0}")]
+    BackendAuth(String),
+    #[error("unauthenticated startup probe expected HTTP 401, got {status}")]
+    AuthProbeFailed { status: u16 },
     #[error("screen triage contract error: {0}")]
     ScreenContract(#[from] ScreenError),
 }
@@ -247,6 +252,68 @@ fn build_clef_command(
     cmd
 }
 
+fn build_vlm_command(
+    binary: &Path,
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+    api_key: &str,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("-m")
+        .arg(model_path)
+        .arg("--mmproj")
+        .arg(mmproj_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-np",
+            "1",
+            "-c",
+            "8192",
+            "-b",
+            "2048",
+            "-ub",
+            "2048",
+            "--image-max-tokens",
+            "1024",
+            "--jinja",
+            "--log-disable",
+        ])
+        .env("LLAMA_API_KEY", api_key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+pub async fn probe_unauthenticated_401(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<(), DecisionRuntimeError> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(DecisionRuntimeError::ClientInit)?;
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(DecisionRuntimeError::RequestFailed)?;
+    let status = resp.status().as_u16();
+    if status != 401 {
+        return Err(DecisionRuntimeError::AuthProbeFailed { status });
+    }
+    Ok(())
+}
+
 impl LlamaServerSupervisor {
     pub async fn spawn(
         binary_override: Option<&Path>,
@@ -314,6 +381,42 @@ impl LlamaServerSupervisor {
         Ok(supervisor)
     }
 
+    pub async fn spawn_vlm(
+        llama_server_bin: Option<&Path>,
+        model_path: &Path,
+        mmproj_path: &Path,
+        startup_timeout: Duration,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let binary = locate_llama_server(llama_server_bin)
+            .ok_or(DecisionRuntimeError::BinaryNotFound)?;
+        if !model_path.is_file() {
+            return Err(DecisionRuntimeError::ModelNotFound(model_path.to_path_buf()));
+        }
+        if !mmproj_path.is_file() {
+            return Err(DecisionRuntimeError::MmprojNotFound(mmproj_path.to_path_buf()));
+        }
+        ensure_llama_supports_api_key_env(&binary).await?;
+        let port = find_free_loopback_port()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let api_key = generate_ephemeral_api_key();
+
+        let child = build_vlm_command(&binary, model_path, mmproj_path, port, api_key.as_str())
+            .spawn()
+            .map_err(DecisionRuntimeError::SpawnFailed)?;
+
+        let pid = child.id();
+        let mut supervisor = Self {
+            child: Some(child),
+            pid,
+            port,
+            base_url,
+            api_key: Some(api_key),
+        };
+        supervisor.wait_until_healthy(startup_timeout).await?;
+        probe_unauthenticated_401(&supervisor.base_url, Duration::from_secs(5)).await?;
+        Ok(supervisor)
+    }
+
     async fn wait_until_healthy(&mut self, timeout: Duration) -> Result<(), DecisionRuntimeError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(1))
@@ -356,6 +459,12 @@ impl LlamaServerSupervisor {
 
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref().map(String::as_str)
+    }
+
+    pub fn sealed_api_key(&self) -> Option<Arc<SealedSecret>> {
+        self.api_key
+            .as_ref()
+            .map(|k| Arc::new(SealedSecret::new(k.as_str().to_owned())))
     }
 }
 
@@ -493,13 +602,15 @@ struct LlamaChatBackend {
     client: reqwest::Client,
     base_url: String,
     completions_url: String,
-    api_key: Option<Zeroizing<String>>,
+    auth: EndpointAuth,
+    vault: Option<Arc<SecretVault>>,
 }
 
 impl LlamaChatBackend {
     fn new(
         base_url: impl Into<String>,
-        api_key: Option<String>,
+        auth: EndpointAuth,
+        vault: Option<Arc<SecretVault>>,
         timeout: Duration,
     ) -> Result<Self, DecisionRuntimeError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
@@ -512,7 +623,8 @@ impl LlamaChatBackend {
             client,
             base_url,
             completions_url,
-            api_key: api_key.map(Zeroizing::new),
+            auth,
+            vault,
         })
     }
 }
@@ -551,8 +663,13 @@ impl DecisionBackend for LlamaChatBackend {
             };
 
             let mut http_req = self.client.post(&self.completions_url).json(&payload);
-            if let Some(key) = self.api_key.as_deref() {
-                http_req = http_req.bearer_auth(key.as_str());
+            if let Some(secret) = self
+                .auth
+                .resolve_bearer_secret(self.vault.as_deref())
+                .await
+                .map_err(|e| DecisionRuntimeError::BackendAuth(e.to_string()))?
+            {
+                http_req = attach_bearer_auth(http_req, &secret);
             }
             let response = http_req
                 .send()
@@ -610,7 +727,8 @@ pub struct ClefSystemOneClient {
     client: reqwest::Client,
     base_url: String,
     systemone_url: String,
-    api_key: Option<Zeroizing<String>>,
+    auth: EndpointAuth,
+    vault: Option<Arc<SecretVault>>,
     supervisor: Option<LlamaServerSupervisor>,
     kill_switch: KillSwitchLatch,
 }
@@ -627,7 +745,10 @@ impl ClefSystemOneClient {
             LlamaServerSupervisor::spawn_clef(None, model_path, mmproj_path, startup_timeout)
                 .await?;
         let base_url = supervisor.base_url().to_string();
-        let api_key = supervisor.api_key().map(|k| Zeroizing::new(k.to_string()));
+        let auth = match supervisor.sealed_api_key() {
+            Some(secret) => EndpointAuth::ManagedEphemeral(secret),
+            None => EndpointAuth::None,
+        };
         let systemone_url = format!("{base_url}/v1/systemone");
         let client = reqwest::Client::builder()
             .timeout(request_timeout)
@@ -637,7 +758,8 @@ impl ClefSystemOneClient {
             client,
             base_url,
             systemone_url,
-            api_key,
+            auth,
+            vault: None,
             supervisor: Some(supervisor),
             kill_switch,
         })
@@ -646,6 +768,22 @@ impl ClefSystemOneClient {
     pub fn with_endpoint(
         base_url: impl Into<String>,
         api_key: Option<String>,
+        request_timeout: Duration,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        Self::with_endpoint_auth(
+            base_url,
+            EndpointAuth::from_optional_ephemeral(api_key),
+            None,
+            request_timeout,
+            kill_switch,
+        )
+    }
+
+    pub fn with_endpoint_auth(
+        base_url: impl Into<String>,
+        auth: EndpointAuth,
+        vault: Option<Arc<SecretVault>>,
         request_timeout: Duration,
         kill_switch: KillSwitchLatch,
     ) -> Result<Self, DecisionRuntimeError> {
@@ -659,7 +797,8 @@ impl ClefSystemOneClient {
             client,
             base_url,
             systemone_url,
-            api_key: api_key.map(Zeroizing::new),
+            auth,
+            vault,
             supervisor: None,
             kill_switch,
         })
@@ -683,8 +822,13 @@ impl ClefSystemOneClient {
         request.validate()?;
 
         let mut http_req = self.client.post(&self.systemone_url).json(request);
-        if let Some(key) = self.api_key.as_deref() {
-            http_req = http_req.bearer_auth(key.as_str());
+        if let Some(secret) = self
+            .auth
+            .resolve_bearer_secret(self.vault.as_deref())
+            .await
+            .map_err(|e| DecisionRuntimeError::BackendAuth(e.to_string()))?
+        {
+            http_req = attach_bearer_auth(http_req, &secret);
         }
 
         let response = http_req
@@ -864,8 +1008,11 @@ impl DecisionEngine {
         )
         .await?;
         let base_url = supervisor.base_url().to_string();
-        let api_key = supervisor.api_key().map(str::to_string);
-        let backend = LlamaChatBackend::new(base_url, api_key, config.request_timeout)?;
+        let auth = match supervisor.sealed_api_key() {
+            Some(secret) => EndpointAuth::ManagedEphemeral(secret),
+            None => EndpointAuth::None,
+        };
+        let backend = LlamaChatBackend::new(base_url, auth, None, config.request_timeout)?;
         let initial_sha = config.system_prefix.sha256();
         Ok(Self {
             backend: Box::new(backend),
@@ -886,7 +1033,17 @@ impl DecisionEngine {
         config: DecisionEngineConfig,
         kill_switch: KillSwitchLatch,
     ) -> Result<Self, DecisionRuntimeError> {
-        let backend = LlamaChatBackend::new(base_url, None, config.request_timeout)?;
+        Self::with_endpoint_auth(base_url, EndpointAuth::None, None, config, kill_switch)
+    }
+
+    pub fn with_endpoint_auth(
+        base_url: impl Into<String>,
+        auth: EndpointAuth,
+        vault: Option<Arc<SecretVault>>,
+        config: DecisionEngineConfig,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let backend = LlamaChatBackend::new(base_url, auth, vault, config.request_timeout)?;
         let initial_sha = config.system_prefix.sha256();
         Ok(Self {
             backend: Box::new(backend),
@@ -908,9 +1065,26 @@ impl DecisionEngine {
         config: DecisionEngineConfig,
         kill_switch: KillSwitchLatch,
     ) -> Result<Self, DecisionRuntimeError> {
-        let client = ClefSystemOneClient::with_endpoint(
+        Self::with_clef_endpoint_auth(
             base_url,
-            api_key,
+            EndpointAuth::from_optional_ephemeral(api_key),
+            None,
+            config,
+            kill_switch,
+        )
+    }
+
+    pub fn with_clef_endpoint_auth(
+        base_url: impl Into<String>,
+        auth: EndpointAuth,
+        vault: Option<Arc<SecretVault>>,
+        config: DecisionEngineConfig,
+        kill_switch: KillSwitchLatch,
+    ) -> Result<Self, DecisionRuntimeError> {
+        let client = ClefSystemOneClient::with_endpoint_auth(
+            base_url,
+            auth,
+            vault,
             config.request_timeout,
             kill_switch.clone(),
         )?;
@@ -1189,6 +1363,44 @@ mod tests {
             .and_then(|(_, v)| v)
             .map(|v| v.to_string_lossy().into_owned());
         assert_eq!(clef_env.as_deref(), Some(key.as_str()));
+
+        let vlm_cmd = build_vlm_command(
+            Path::new("/opt/homebrew/bin/llama-server"),
+            Path::new("/tmp/vlm.gguf"),
+            Path::new("/tmp/vlm-mmproj.gguf"),
+            18082,
+            key.as_str(),
+        );
+        let vlm_args: Vec<String> = vlm_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!vlm_args.iter().any(|a| a == "--api-key"));
+        assert!(!vlm_args.iter().any(|a| a.contains(key.as_str())));
+        for required in [
+            ["--host", "127.0.0.1"],
+            ["-ngl", "99"],
+            ["-fa", "on"],
+            ["-np", "1"],
+            ["-c", "8192"],
+            ["-b", "2048"],
+            ["-ub", "2048"],
+            ["--image-max-tokens", "1024"],
+        ] {
+            let idx = vlm_args
+                .iter()
+                .position(|a| a == required[0])
+                .unwrap_or_else(|| panic!("missing flag {}", required[0]));
+            assert_eq!(vlm_args.get(idx + 1).map(String::as_str), Some(required[1]));
+        }
+        assert!(vlm_args.iter().any(|a| a == "--jinja"));
+        assert!(vlm_args.iter().any(|a| a == "--log-disable"));
+        let vlm_env = vlm_cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LLAMA_API_KEY")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(vlm_env.as_deref(), Some(key.as_str()));
     }
 
     #[tokio::test]

@@ -945,14 +945,21 @@ impl DesktopExecutor for MeshDesktopExecutor {
                                 message: "invalid remote desktop jpeg base64".to_string(),
                             })?,
                     );
-                    if let Some((jw, jh)) = crate::screen::parse_jpeg_dimensions(&decoded) {
-                        if jw != meta.transform.encoded_width || jh != meta.transform.encoded_height
-                        {
+                    match crate::screen::parse_jpeg_dimensions(&decoded) {
+                        Some((jw, jh))
+                            if jw == meta.transform.encoded_width
+                                && jh == meta.transform.encoded_height => {}
+                        Some((jw, jh)) => {
                             return Err(ActionError::Platform {
                                 message: format!(
                                     "remote jpeg dimensions {jw}x{jh} mismatch transform {}x{}",
                                     meta.transform.encoded_width, meta.transform.encoded_height
                                 ),
+                            });
+                        }
+                        None => {
+                            return Err(ActionError::Platform {
+                                message: "remote jpeg missing valid SOF dimensions".to_string(),
                             });
                         }
                     }

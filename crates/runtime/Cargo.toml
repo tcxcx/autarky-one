@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = ["brain-full"]
-brain-full = ["spoke", "decisions", "voice"]
+brain-full = ["spoke", "decisions", "voice", "vision-agent"]
 spoke = ["edge", "orca", "screen-capture", "desktop-control"]
 edge = ["secrets", "mesh", "mcu"]
+vision-agent = ["decisions", "desktop-control", "dep:sha2"]
 screen-capture = [
     "dep:rand_core",
     "dep:tokio",
@@ -70,6 +71,7 @@ decisions = [
     "dep:tokio",
     "dep:zeroize",
     "screen-capture",
+    "secrets",
 ]
 voice = [
     "dep:base64",
@@ -77,6 +79,7 @@ voice = [
     "dep:ringbuf",
     "dep:serde",
     "dep:serde_json",
+    "dep:zeroize",
 ]
 
 [dependencies]
@@ -135,3 +138,7 @@ required-features = ["decisions", "mcu", "secrets"]
 [[test]]
 name = "desktop_runtime"
 required-features = ["desktop-control", "mesh", "test-support"]
+
+[[test]]
+name = "computer_use_loop"
+required-features = ["vision-agent", "test-support"]

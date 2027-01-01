@@ -143,7 +143,7 @@ impl Default for FakeDesktopState {
             events: Vec::new(),
             captures: Vec::new(),
             overlays: Vec::new(),
-            capture_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9],
+            capture_jpeg: Vec::new(),
             fail_after_move_count: None,
             move_count: 0,
             bump_takeover_on_move: None,
@@ -258,8 +258,13 @@ impl DesktopObserver for FakeDesktopHost {
                 out_height,
                 black_boxes_px: boxes,
             });
+            let bytes = if guard.capture_jpeg.is_empty() {
+                minimal_sof0_jpeg(out_width, out_height)
+            } else {
+                guard.capture_jpeg.clone()
+            };
             Ok(CapturedDesktopImage {
-                jpeg_bytes: Zeroizing::new(guard.capture_jpeg.clone()),
+                jpeg_bytes: Zeroizing::new(bytes),
                 width: out_width,
                 height: out_height,
             })
@@ -454,4 +459,16 @@ impl DesktopOverlay for FakeDesktopHost {
         guard.overlays.push(command.clone());
         Ok(())
     }
+}
+
+pub fn minimal_sof0_jpeg(width: u32, height: u32) -> Vec<u8> {
+    let w = width.clamp(1, u16::MAX as u32) as u16;
+    let h = height.clamp(1, u16::MAX as u32) as u16;
+    let [hb, hl] = h.to_be_bytes();
+    let [wb, wl] = w.to_be_bytes();
+    vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, hb, hl, wb, wl, 0x01, 0x01,
+        0x11, 0x00, 0xFF, 0xD9,
+    ]
 }

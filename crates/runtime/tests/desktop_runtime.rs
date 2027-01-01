@@ -757,6 +757,47 @@ async fn click_double_and_triple_emit_incrementing_click_count() {
         })
         .collect();
     assert_eq!(counts, vec![(true, 1), (false, 1), (true, 2), (false, 2)]);
+
+    let res3 = session
+        .execute_action(
+            &target,
+            DesktopAction::Click {
+                point: GlobalCgPoint { x: 200.0, y: 200.0 },
+                button: MouseButton::Left,
+                count: 3,
+            },
+        )
+        .await
+        .expect("triple click");
+    assert!(res3.ok);
+
+    let all_counts: Vec<(bool, u8)> = host
+        .events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            FakeInputEvent::MouseButton {
+                is_down,
+                click_count,
+                ..
+            } => Some((is_down, click_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        all_counts,
+        vec![
+            (true, 1),
+            (false, 1),
+            (true, 2),
+            (false, 2),
+            (true, 1),
+            (false, 1),
+            (true, 2),
+            (false, 2),
+            (true, 3),
+            (false, 3),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -913,6 +954,131 @@ async fn mesh_desktop_executor_rejects_mismatched_spoke_id() {
         .update_overlay(&wrong_target, OverlayCommand::ClearAll)
         .await
         .is_err());
+    drop(exec);
+    drop(mesh_handle);
+}
+
+#[tokio::test]
+async fn mesh_desktop_executor_rejects_corrupt_and_mismatched_sof_jpeg_before_redaction() {
+    use autarky_runtime::desktop::fake::minimal_sof0_jpeg;
+    use autarky_runtime::screen::parse_jpeg_dimensions;
+
+    let default_fake = minimal_sof0_jpeg(640, 360);
+    assert_eq!(parse_jpeg_dimensions(&default_fake), Some((640, 360)));
+
+    let brain_id = PeerIdentity::generate();
+    let spoke_identity = PeerIdentity::generate();
+    let spoke_name = SpokeId::parse("spoke-sof").expect("spoke name");
+    let ledger = PairTokenLedger::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        brain_id.clone(),
+        PeerAllowlist::new(),
+        ledger.clone(),
+        KillSwitchLatch::new(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr().expect("addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn"));
+    let mut events = mesh_handle.subscribe_events();
+
+    let bind = autarky_core::fleet::MeshBindAddr::parse("100.96.0.1:8787").expect("bind addr");
+    let now_ms = autarky_runtime::desktop::unix_time_ms();
+    let invite = ledger.mint(
+        bind,
+        brain_id.public_key_bytes(),
+        DeviceTier::TierACompute,
+        Duration::from_secs(60),
+        now_ms,
+    );
+    let (client, _) =
+        MeshClient::pair_with_invite_at(&invite, &spoke_identity, spoke_name.clone(), addr)
+            .await
+            .expect("pair spoke");
+    let (mut reader, tx) = client.split();
+
+    while let Ok(ev) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+        if matches!(ev, Ok(MeshEvent::PeerConnected { .. })) {
+            break;
+        }
+    }
+
+    let exec = MeshDesktopExecutor::new(
+        Arc::clone(&mesh_handle),
+        spoke_name.clone(),
+        Duration::from_secs(2),
+        Arc::new(SecretRedactor::with_default_blocklist()),
+    );
+
+    let host = FakeDesktopHost::new();
+    let (session, session_target) = make_session(host.clone(), KillSwitchLatch::new());
+    let mut sample_obs = session
+        .observe_display(&session_target, None, 640, 360)
+        .await
+        .expect("sample obs");
+    let target = DesktopTarget::new(
+        spoke_name.clone(),
+        DisplayId(1),
+        SessionBootId::parse("boot-sof-01").expect("boot"),
+    );
+    sample_obs.meta.target = target.clone();
+    let encoded_w = sample_obs.meta.transform.encoded_width;
+    let encoded_h = sample_obs.meta.transform.encoded_height;
+
+    let corrupt_bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9,
+    ];
+    let mismatched_bytes = minimal_sof0_jpeg(encoded_w + 16, encoded_h);
+    let valid_bytes = minimal_sof0_jpeg(encoded_w, encoded_h);
+
+    let obs_meta = sample_obs.meta.clone();
+    let responder = tokio::spawn(async move {
+        for payload in [corrupt_bytes, mismatched_bytes, valid_bytes] {
+            let frame = reader.recv_frame().await.expect("next frame");
+            let MeshClientFrame::TaskDispatch { task_id, .. } = frame else {
+                panic!("expected TaskDispatch");
+            };
+            tx.send_task_result(
+                task_id,
+                RemoteTaskOutcome::DesktopObserved {
+                    meta: Box::new(obs_meta.clone()),
+                    jpeg_base64: STANDARD.encode(&payload),
+                    visible_windows: Vec::new(),
+                    focused_private_browsing: false,
+                },
+            )
+            .await
+            .expect("send result");
+        }
+    });
+
+    let err_corrupt = exec
+        .observe_display(&target, None, 640, 360)
+        .await
+        .expect_err("corrupt jpeg must fail closed");
+    assert!(matches!(
+        err_corrupt,
+        autarky_core::desktop::ActionError::Platform { .. }
+    ));
+
+    let err_mismatch = exec
+        .observe_display(&target, None, 640, 360)
+        .await
+        .expect_err("mismatched SOF jpeg must fail closed");
+    assert!(matches!(
+        err_mismatch,
+        autarky_core::desktop::ActionError::Platform { .. }
+    ));
+
+    let ok = exec
+        .observe_display(&target, None, 640, 360)
+        .await
+        .expect("matching SOF jpeg must succeed");
+    assert_eq!(ok.frame.width(), encoded_w);
+    assert_eq!(ok.frame.height(), encoded_h);
+
+    responder.await.expect("responder done");
     drop(exec);
     drop(mesh_handle);
 }
