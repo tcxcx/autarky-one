@@ -893,7 +893,7 @@ pub fn plan_utterance(
     let mut pending_prefix: Option<usize> = None;
     for (idx, seg) in raw_segments.iter().enumerate() {
         let has_pred = has_preds[idx];
-        if !has_pred && merge_forward_flags[idx] {
+        if !has_pred && (merge_forward_flags[idx] || pending_prefix.is_some()) {
             if pending_prefix.is_none() {
                 pending_prefix = Some(seg.start);
             }
@@ -1654,5 +1654,73 @@ mod tests {
             normalize_parakeet_aliases("(#4) status", &roster),
             "(node4-pi) status"
         );
+    }
+
+    #[test]
+    fn plan_and_quick_rule_keep_three_soft_joined_subjects_disjoint_after_hard_break() {
+        let roster = four_node_roster();
+        let assert_disjoint = |plan: &UtterancePlan| {
+            let mut cursor = 0;
+            for clause in &plan.clauses {
+                let rel = plan.canonical_text[cursor..]
+                    .find(&clause.canonical_text)
+                    .expect("clause must appear monotonically in canonical text");
+                let start = cursor + rel;
+                let end = start + clause.canonical_text.len();
+                assert!(start >= cursor);
+                assert!(end <= plan.canonical_text.len());
+                cursor = end;
+            }
+        };
+
+        let cases = [
+            (
+                "node 1 sync git, node 2 and node 3 and node 4 status",
+                FleetIntent::SyncGit,
+                FleetIntent::StatusSummary,
+            ),
+            (
+                "node 1 check tests. node 2 and node 3 and node 4 inspect logs.",
+                FleetIntent::CheckTests,
+                FleetIntent::InspectLogs,
+            ),
+            (
+                "node 1 check tests, node 2 and node 3, and node 4 inspect logs",
+                FleetIntent::CheckTests,
+                FleetIntent::InspectLogs,
+            ),
+        ];
+
+        for (raw, first_intent, second_intent) in cases {
+            let plan = plan_utterance(&ScrubbedText::from_static(raw), &roster, None);
+            assert_eq!(plan.clauses.len(), 2, "case: {raw}");
+            assert_disjoint(&plan);
+
+            let batch = quick_rule_decide(&plan);
+            assert!(
+                matches!(
+                    &batch.clauses[0],
+                    ClauseDecision::Execute { intent, targets, .. }
+                        if *intent == first_intent
+                            && targets == &vec![SpokeId::parse("node1-mac").expect("id")]
+                ),
+                "unexpected clause 0 for {raw}: {:?}",
+                batch.clauses[0]
+            );
+            assert!(
+                matches!(
+                    &batch.clauses[1],
+                    ClauseDecision::Execute { intent, targets, .. }
+                        if *intent == second_intent
+                            && targets == &vec![
+                                SpokeId::parse("node2-mac").expect("id"),
+                                SpokeId::parse("node3-omarchy").expect("id"),
+                                SpokeId::parse("node4-pi").expect("id"),
+                            ]
+                ),
+                "unexpected clause 1 for {raw}: {:?}",
+                batch.clauses[1]
+            );
+        }
     }
 }
