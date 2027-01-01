@@ -2477,7 +2477,7 @@ impl ScreenWatcherActor {
                     mmproj_path.display()
                 ));
             }
-            let res = crate::workers::probe_host_vlm_resources(true);
+            let res = crate::workers::probe_host_vlm_resources(true).await;
             let _ = self.maybe_evict_vlm_for_resources(res).await?;
             Some((model_path, mmproj_path))
         } else {
@@ -2851,11 +2851,6 @@ impl ScreenWatcherActor {
 
     pub async fn is_clef_resident(&self) -> bool {
         self.triage_backend_slot.lock().await.is_some()
-    }
-
-    pub async fn unload_vlm_client(&self) {
-        let mut vlm_slot = self.init.vlm_client_slot.lock().await;
-        vlm_slot.take();
     }
 
     pub async fn maybe_evict_vlm_for_resources(

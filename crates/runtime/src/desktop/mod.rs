@@ -230,7 +230,7 @@ pub fn default_platform_stack() -> (
         (
             Arc::new(windows::WindowsDesktopObserver),
             Arc::new(windows::WindowsDesktopActuator),
-            Arc::new(windows::WindowsDesktopOverlay),
+            Arc::new(windows::WindowsDesktopOverlay::new()),
         )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

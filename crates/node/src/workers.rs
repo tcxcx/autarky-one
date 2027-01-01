@@ -23,8 +23,10 @@ use autarky_runtime::secrets::{EndpointAuth, SecretVault};
 use autarky_runtime::vision_agent::{
     resolve_default_vlm_model_paths, OpenAiVisionToolClient, VisionToolModel, VlmHostResources,
     VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode, VlmServerConfig,
-    DEFAULT_CLEF_PEAK_GIB_9B, DEFAULT_STACK_RESERVE_GIB, DEFAULT_VLM_PEAK_GIB_8B,
+    DEFAULT_VLM_PEAK_GIB_8B,
 };
+#[cfg(target_os = "macos")]
+use autarky_runtime::vision_agent::{DEFAULT_CLEF_PEAK_GIB_9B, DEFAULT_STACK_RESERVE_GIB};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1083,12 +1085,7 @@ impl NodeWorkerPool {
             }
         };
 
-        let handle = self
-            .workers
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(spoke_id).cloned());
-        let local_signalled = handle
+        let local_signalled = existing_worker
             .and_then(|h| {
                 h.active_cancels
                     .lock()
@@ -2149,8 +2146,7 @@ pub fn default_remote_task_timeout() -> Duration {
 }
 
 async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionToolModel>, String> {
-    let mut slot = deps.vlm_client_slot.lock().await;
-    if let Some(cached) = slot.as_ref() {
+    if let Some(cached) = deps.vlm_client_slot.lock().await.as_ref() {
         return Ok(Arc::clone(&cached.client));
     }
     let cfg = deps.vlm_config.clone().unwrap_or_default();
@@ -2167,6 +2163,10 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
             )
             .map_err(|err| format!("invalid vlm endpoint: {err}"))?,
         );
+        let mut slot = deps.vlm_client_slot.lock().await;
+        if let Some(cached) = slot.as_ref() {
+            return Ok(Arc::clone(&cached.client));
+        }
         *slot = Some(CachedVlmClient {
             client: Arc::clone(&client),
             uses_local_vram: false,
@@ -2181,10 +2181,12 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
         })?,
     };
     let clef_resident = deps.screen_watcher.is_clef_resident().await;
-    let placement = VlmPlacementPolicy::evaluate(
-        cfg.residency_mode,
-        probe_host_vlm_resources(clef_resident),
-    );
+    let host_resources = probe_host_vlm_resources(clef_resident).await;
+    let mut slot = deps.vlm_client_slot.lock().await;
+    if let Some(cached) = slot.as_ref() {
+        return Ok(Arc::clone(&cached.client));
+    }
+    let placement = VlmPlacementPolicy::evaluate(cfg.residency_mode, host_resources);
     match placement {
         VlmPlacementDecision::InsufficientMemory {
             required_gib,
@@ -2315,7 +2317,7 @@ fn apply_loop_exit(
     }
 }
 
-pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
+fn probe_host_vlm_resources_blocking() -> VlmHostResources {
     #[cfg(target_os = "macos")]
     {
         let host_ram_gib = detect_host_ram_gib();
@@ -2323,7 +2325,7 @@ pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
             host_ram_gib,
             gpu_vram_gib: host_ram_gib * 0.78,
             unified_memory: true,
-            clef_resident,
+            clef_resident: false,
             vlm_peak_gib: DEFAULT_VLM_PEAK_GIB_8B,
             clef_peak_gib: DEFAULT_CLEF_PEAK_GIB_9B,
             stack_reserve_gib: DEFAULT_STACK_RESERVE_GIB,
@@ -2336,13 +2338,13 @@ pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
         VlmHostResources::discrete_gpu(
             host_ram_gib,
             gpu_vram_gib,
-            clef_resident,
+            false,
             DEFAULT_VLM_PEAK_GIB_8B,
         )
     }
     #[cfg(all(target_os = "windows", not(feature = "spoke")))]
     {
-        VlmHostResources::discrete_gpu(0.0, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+        VlmHostResources::discrete_gpu(0.0, 0.0, false, DEFAULT_VLM_PEAK_GIB_8B)
     }
     #[cfg(all(target_os = "linux", feature = "spoke"))]
     {
@@ -2351,20 +2353,36 @@ pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
         VlmHostResources::discrete_gpu(
             host_ram_gib,
             gpu_vram_gib,
-            clef_resident,
+            false,
             DEFAULT_VLM_PEAK_GIB_8B,
         )
     }
     #[cfg(all(target_os = "linux", not(feature = "spoke")))]
     {
         let host_ram_gib = detect_host_ram_gib();
-        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, false, DEFAULT_VLM_PEAK_GIB_8B)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let host_ram_gib = detect_host_ram_gib();
-        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, false, DEFAULT_VLM_PEAK_GIB_8B)
     }
+}
+
+pub async fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
+    static HOST_RESOURCES: tokio::sync::OnceCell<VlmHostResources> =
+        tokio::sync::OnceCell::const_new();
+    let mut base = *HOST_RESOURCES
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(probe_host_vlm_resources_blocking)
+                .await
+                .unwrap_or_else(|_| {
+                    VlmHostResources::discrete_gpu(0.0, 0.0, false, DEFAULT_VLM_PEAK_GIB_8B)
+                })
+        })
+        .await;
+    base.clef_resident = clef_resident;
+    base
 }
 
 #[cfg(target_os = "macos")]
@@ -2431,9 +2449,9 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::net::TcpListener;
 
-    #[test]
-    fn probe_host_vlm_resources_reports_positive_ram() {
-        let res = probe_host_vlm_resources(true);
+    #[tokio::test]
+    async fn probe_host_vlm_resources_reports_positive_ram() {
+        let res = probe_host_vlm_resources(true).await;
         assert!(res.host_ram_gib > 0.0);
         assert!(res.clef_resident);
         #[cfg(target_os = "macos")]
@@ -2441,6 +2459,9 @@ mod tests {
             assert!(res.unified_memory);
             assert!(res.gpu_vram_gib > 0.0);
         }
+        let non_resident = probe_host_vlm_resources(false).await;
+        assert!(!non_resident.clef_resident);
+        assert_eq!(non_resident.host_ram_gib, res.host_ram_gib);
     }
 
     #[test]

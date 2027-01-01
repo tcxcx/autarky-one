@@ -3,26 +3,31 @@ use crate::desktop::{
     TakeoverMonitor,
 };
 use crate::desktop_cross_os::{
-    encode_baseline_jpeg_rgb24, named_key_to_win32_vk, normalize_win32_virtual_desktop_point,
-    ordered_modifier_keys_down, ordered_modifier_keys_up, paint_rgb24_black_boxes,
-    parse_nvidia_smi_vram_mib, parse_win32_keyboard_layout_id, scale_letterbox_rgb24,
-    win32_vk_is_extended, ModifierLatch, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
+    classify_win32_focus_editability, encode_baseline_jpeg_rgb24, named_key_to_win32_vk,
+    normalize_win32_virtual_desktop_point, ordered_modifier_keys_down, ordered_modifier_keys_up,
+    paint_rgb24_black_boxes, parse_nvidia_smi_vram_mib, parse_win32_keyboard_layout_id,
+    run_command_output_bounded, scale_letterbox_rgb24, win32_vk_is_extended, Rgb24Size,
+    WINDOWS_SYNTHETIC_EXTRA_INFO,
 };
 use crate::screen::is_private_window_title;
 use autarky_core::desktop::{
-    ActionError, CapturePixelRect, DisplayDescriptor, DisplayId, FocusEditability,
-    FocusedElementInfo, FrameTransform, GlobalCgPoint, GlobalCgRect, KeyModifiers, MouseButton,
-    NamedKey, OverlayCommand, OverlayId, OverlayItem, PermissionPosture, PermissionState,
-    VisibleWindowInfo, WindowSystem,
+    ActionError, CapturePixelRect, DisplayDescriptor, DisplayId, FocusedElementInfo,
+    FrameTransform, GlobalCgPoint, GlobalCgRect, KeyModifiers, MouseButton, NamedKey,
+    OverlayCommand, OverlayId, OverlayItem, PermissionPosture, PermissionState, VisibleWindowInfo,
+    WindowSystem,
 };
 use autarky_core::fleet::{HaltSource, KillSwitchLatch};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use windows_sys::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect, FrameRect, GetDC,
@@ -50,17 +55,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PeekMessageW, PostThreadMessageW, RegisterClassExW,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LWA_COLORKEY, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, PostThreadMessageW, RegisterClassExW,
+    SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, GUITHREADINFO,
+    GWL_STYLE, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LWA_COLORKEY, MONITORINFOF_PRIMARY, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_USER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use zeroize::Zeroizing;
@@ -68,6 +74,7 @@ use zeroize::Zeroizing;
 const WM_OVERLAY_SYNC: u32 = WM_USER + 42;
 const WM_OVERLAY_DESTROY_ALL: u32 = WM_USER + 43;
 const OVERLAY_CHROMA_KEY: COLORREF = 0x0000_0000;
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct ScreenDcGuard(HDC);
 
@@ -133,6 +140,15 @@ fn window_text(hwnd: HWND) -> String {
     }
     let mut buf = vec![0u16; (len as usize).saturating_add(1)];
     let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let copied = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     if copied <= 0 {
         return String::new();
     }
@@ -293,6 +309,9 @@ struct EnumWindowState {
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    if is_excluded_overlay_hwnd(hwnd) {
+        return 1;
+    }
     if unsafe { IsWindowVisible(hwnd) } == 0 {
         return 1;
     }
@@ -519,15 +538,43 @@ impl DesktopObserver for WindowsDesktopObserver {
         }
         let title = window_text(fg);
         let mut pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        let fg_thread = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
         let (app_name, bundle_id) = process_image_name(pid);
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let has_gui = fg_thread != 0 && unsafe { GetGUIThreadInfo(fg_thread, &mut gui) } != 0;
+        let hwnd_focus = if has_gui && !gui.hwndFocus.is_null() {
+            gui.hwndFocus
+        } else {
+            fg
+        };
+        let has_caret = has_gui && !gui.hwndCaret.is_null();
+        let class_name = window_class_name(hwnd_focus);
+        let style = unsafe { GetWindowLongW(hwnd_focus, GWL_STYLE) } as u32;
+        let mut dlg_res: usize = 0;
+        let dlg_ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd_focus,
+                WM_GETDLGCODE,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                &mut dlg_res,
+            )
+        };
+        let dlg_code = if dlg_ok != 0 { dlg_res as u32 } else { 0 };
+        let (role, editability, is_password_field) =
+            classify_win32_focus_editability(&class_name, style, has_caret, dlg_code);
         let mut rc = RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         };
-        let element_bounds = if unsafe { GetWindowRect(fg, &mut rc) } != 0
+        let element_bounds = if unsafe { GetWindowRect(hwnd_focus, &mut rc) } != 0
             && rc.right > rc.left
             && rc.bottom > rc.top
         {
@@ -545,10 +592,10 @@ impl DesktopObserver for WindowsDesktopObserver {
             app_name,
             bundle_id,
             window_title: title,
-            role: Some("window".to_string()),
-            editability: FocusEditability::Unknown,
+            role: Some(role),
+            editability,
             value_preview: None,
-            secure_input_enabled: false,
+            secure_input_enabled: is_password_field,
             element_bounds,
             private_browsing,
         })
@@ -722,11 +769,6 @@ fn normalized_point(point: GlobalCgPoint) -> Result<(i32, i32), ActionError> {
     normalize_win32_virtual_desktop_point(point, ox, oy, vw, vh)
 }
 
-fn win32_modifier_latch() -> &'static Mutex<ModifierLatch> {
-    static LATCH: OnceLock<Mutex<ModifierLatch>> = OnceLock::new();
-    LATCH.get_or_init(|| Mutex::new(ModifierLatch::default()))
-}
-
 fn win32_modifier_vk(key: NamedKey) -> (u16, u32) {
     match key {
         NamedKey::Command => (named_key_to_win32_vk(NamedKey::Command), KEYEVENTF_EXTENDEDKEY),
@@ -822,21 +864,14 @@ impl DesktopActuator for WindowsDesktopActuator {
         }
         let mut batch = Vec::with_capacity(5);
         if is_down {
-            if let Ok(mut latch) = win32_modifier_latch().lock() {
-                latch.record_key_down(key, modifiers);
-            }
             for mkey in ordered_modifier_keys_down(modifiers) {
                 let (mvk, mflags) = win32_modifier_vk(mkey);
                 batch.push(key_input(mvk, 0, mflags));
             }
             batch.push(key_input(vk, 0, flags));
         } else {
-            let release_mods = win32_modifier_latch()
-                .lock()
-                .map(|mut latch| latch.take_release_modifiers(key, modifiers))
-                .unwrap_or(modifiers);
             batch.push(key_input(vk, 0, flags));
-            for mkey in ordered_modifier_keys_up(release_mods) {
+            for mkey in ordered_modifier_keys_up(modifiers) {
                 let (mvk, mflags) = win32_modifier_vk(mkey);
                 batch.push(key_input(mvk, 0, mflags | KEYEVENTF_KEYUP));
             }
@@ -855,21 +890,35 @@ impl DesktopActuator for WindowsDesktopActuator {
     }
 }
 
-struct OverlayRegistry {
-    items: HashMap<(DisplayId, OverlayId), OverlayItem>,
-    windows: HashMap<DisplayId, usize>,
-    window_displays: HashMap<usize, DisplayDescriptor>,
+type OverlayItemsMap = Arc<Mutex<HashMap<(DisplayId, OverlayId), OverlayItem>>>;
+
+fn excluded_overlay_hwnds() -> &'static Mutex<HashSet<usize>> {
+    static EXCLUDED: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    EXCLUDED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn overlay_registry() -> &'static Mutex<OverlayRegistry> {
-    static REGISTRY: OnceLock<Mutex<OverlayRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        Mutex::new(OverlayRegistry {
-            items: HashMap::new(),
-            windows: HashMap::new(),
-            window_displays: HashMap::new(),
-        })
-    })
+fn register_excluded_overlay_hwnd(hwnd: HWND) {
+    if let Ok(mut set) = excluded_overlay_hwnds().lock() {
+        set.insert(hwnd as usize);
+    }
+}
+
+fn unregister_excluded_overlay_hwnd(hwnd: usize) {
+    if let Ok(mut set) = excluded_overlay_hwnds().lock() {
+        set.remove(&hwnd);
+    }
+}
+
+fn is_excluded_overlay_hwnd(hwnd: HWND) -> bool {
+    excluded_overlay_hwnds()
+        .lock()
+        .map(|set| set.contains(&(hwnd as usize)))
+        .unwrap_or(false)
+}
+
+thread_local! {
+    static OVERLAY_WINDOW_CTX: RefCell<HashMap<usize, (DisplayDescriptor, OverlayItemsMap)>> =
+        RefCell::new(HashMap::new());
 }
 
 fn rgb_colorref(r: u8, g: u8, b: u8) -> COLORREF {
@@ -894,10 +943,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                         FillRect(hdc, &ps.rcPaint, bg);
                     }
                 }
-                let snapshot = overlay_registry().lock().ok().and_then(|reg| {
-                    let disp = reg.window_displays.get(&(hwnd as usize))?.clone();
-                    let items: Vec<OverlayItem> = reg
-                        .items
+                let snapshot = OVERLAY_WINDOW_CTX.with(|ctx| {
+                    let (disp, items_map) = ctx.borrow().get(&(hwnd as usize))?.clone();
+                    let items: Vec<OverlayItem> = items_map
+                        .lock()
+                        .ok()?
                         .iter()
                         .filter(|((did, _), _)| *did == disp.display_id)
                         .map(|(_, item)| item.clone())
@@ -1075,16 +1125,19 @@ fn paint_overlay_items(hdc: HDC, disp: &DisplayDescriptor, items: &[OverlayItem]
     }
 }
 
-struct OverlayThreadHandle {
+struct OverlayWorker {
     thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    items: OverlayItemsMap,
 }
 
-fn ensure_overlay_window_for_display(disp: &DisplayDescriptor, class_name: &[u16]) {
-    let existing = overlay_registry()
-        .lock()
-        .ok()
-        .and_then(|r| r.windows.get(&disp.display_id).copied());
-    if let Some(hwnd_val) = existing {
+fn ensure_overlay_window_for_display(
+    disp: &DisplayDescriptor,
+    class_name: &[u16],
+    windows: &mut HashMap<DisplayId, usize>,
+    items: &OverlayItemsMap,
+) {
+    if let Some(&hwnd_val) = windows.get(&disp.display_id) {
         unsafe {
             InvalidateRect(hwnd_val as HWND, std::ptr::null(), 1);
             SetWindowPos(
@@ -1122,153 +1175,180 @@ fn ensure_overlay_window_for_display(disp: &DisplayDescriptor, class_name: &[u16
     if hwnd.is_null() {
         return;
     }
+    register_excluded_overlay_hwnd(hwnd);
+    OVERLAY_WINDOW_CTX.with(|ctx| {
+        ctx.borrow_mut()
+            .insert(hwnd as usize, (disp.clone(), Arc::clone(items)));
+    });
+    windows.insert(disp.display_id, hwnd as usize);
     unsafe {
         SetLayeredWindowAttributes(hwnd, OVERLAY_CHROMA_KEY, 255, LWA_COLORKEY);
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
-    if let Ok(mut reg) = overlay_registry().lock() {
-        reg.windows.insert(disp.display_id, hwnd as usize);
-        reg.window_displays.insert(hwnd as usize, disp.clone());
-    }
 }
 
-fn sync_overlay_windows(class_name: &[u16]) {
-    let active_displays: Vec<DisplayId> = overlay_registry()
+fn sync_overlay_windows(
+    class_name: &[u16],
+    windows: &mut HashMap<DisplayId, usize>,
+    items: &OverlayItemsMap,
+) {
+    let active_displays: HashSet<DisplayId> = items
         .lock()
-        .map(|reg| reg.items.keys().map(|(d, _)| *d).collect())
+        .map(|map| map.keys().map(|(d, _)| *d).collect())
         .unwrap_or_default();
     let known_displays = WindowsDesktopObserver.list_displays().unwrap_or_default();
-    let stale_hwnds: Vec<usize> = overlay_registry()
-        .lock()
-        .map(|mut reg| {
-            let stale_keys: Vec<DisplayId> = reg
-                .windows
-                .keys()
-                .copied()
-                .filter(|d| !active_displays.contains(d))
-                .collect();
-            let mut hwnds = Vec::new();
-            for key in stale_keys {
-                if let Some(h) = reg.windows.remove(&key) {
-                    reg.window_displays.remove(&h);
-                    hwnds.push(h);
-                }
+    let stale_keys: Vec<DisplayId> = windows
+        .keys()
+        .copied()
+        .filter(|d| !active_displays.contains(d))
+        .collect();
+    for key in stale_keys {
+        if let Some(h) = windows.remove(&key) {
+            OVERLAY_WINDOW_CTX.with(|ctx| {
+                ctx.borrow_mut().remove(&h);
+            });
+            unsafe {
+                DestroyWindow(h as HWND);
             }
-            hwnds
-        })
-        .unwrap_or_default();
-    for h in stale_hwnds {
-        unsafe {
-            DestroyWindow(h as HWND);
+            unregister_excluded_overlay_hwnd(h);
         }
     }
     for disp in &known_displays {
         if active_displays.contains(&disp.display_id) {
-            ensure_overlay_window_for_display(disp, class_name);
+            ensure_overlay_window_for_display(disp, class_name, windows, items);
         }
     }
 }
 
-fn destroy_all_overlay_windows() {
-    let hwnds: Vec<usize> = overlay_registry()
-        .lock()
-        .map(|mut reg| {
-            reg.window_displays.clear();
-            reg.windows.drain().map(|(_, h)| h).collect()
-        })
-        .unwrap_or_default();
+fn destroy_all_overlay_windows(windows: &mut HashMap<DisplayId, usize>) {
+    let hwnds: Vec<usize> = windows.drain().map(|(_, h)| h).collect();
     for h in hwnds {
+        OVERLAY_WINDOW_CTX.with(|ctx| {
+            ctx.borrow_mut().remove(&h);
+        });
         unsafe {
             DestroyWindow(h as HWND);
         }
+        unregister_excluded_overlay_hwnd(h);
     }
 }
 
-static OVERLAY_HANDLE: OnceLock<Option<OverlayThreadHandle>> = OnceLock::new();
-
-fn overlay_thread() -> Option<u32> {
-    OVERLAY_HANDLE
-        .get_or_init(|| {
-            let ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
-            let ready_bg = Arc::clone(&ready);
-            std::thread::Builder::new()
-                .name("autarky-win32-overlay".to_string())
-                .spawn(move || {
-                    let class_name = wide_null("AutarkyOverlayWindowClass");
-                    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
-                    let wc = WNDCLASSEXW {
-                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                        style: 0,
-                        lpfnWndProc: Some(overlay_wnd_proc),
-                        cbClsExtra: 0,
-                        cbWndExtra: 0,
-                        hInstance: hinstance,
-                        hIcon: std::ptr::null_mut(),
-                        hCursor: std::ptr::null_mut(),
-                        hbrBackground: std::ptr::null_mut(),
-                        lpszMenuName: std::ptr::null(),
-                        lpszClassName: class_name.as_ptr(),
-                        hIconSm: std::ptr::null_mut(),
-                    };
-                    let atom = unsafe { RegisterClassExW(&wc) };
-                    let mut msg: MSG = unsafe { std::mem::zeroed() };
+fn spawn_overlay_worker() -> Result<OverlayWorker, ActionError> {
+    let items: OverlayItemsMap = Arc::new(Mutex::new(HashMap::new()));
+    let items_bg = Arc::clone(&items);
+    let ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
+    let ready_bg = Arc::clone(&ready);
+    let thread = std::thread::Builder::new()
+        .name("autarky-win32-overlay".to_string())
+        .spawn(move || {
+            let class_name = wide_null("AutarkyOverlayWindowClass");
+            let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            let atom = unsafe { RegisterClassExW(&wc) };
+            let class_ok =
+                atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS;
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            }
+            let tid = unsafe { GetCurrentThreadId() };
+            {
+                let (lock, cvar) = &*ready_bg;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(if class_ok { tid } else { 0 });
+                    cvar.notify_all();
+                }
+            }
+            if !class_ok {
+                return;
+            }
+            let mut windows: HashMap<DisplayId, usize> = HashMap::new();
+            while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                if msg.message == WM_OVERLAY_SYNC {
+                    sync_overlay_windows(&class_name, &mut windows, &items_bg);
+                } else if msg.message == WM_OVERLAY_DESTROY_ALL {
+                    destroy_all_overlay_windows(&mut windows);
+                } else {
                     unsafe {
-                        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
-                    let tid = unsafe { GetCurrentThreadId() };
-                    {
-                        let (lock, cvar) = &*ready_bg;
-                        if let Ok(mut guard) = lock.lock() {
-                            *guard = Some(if atom == 0 { 0 } else { tid });
-                            cvar.notify_all();
-                        }
-                    }
-                    if atom == 0 {
-                        return;
-                    }
-                    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-                        if msg.message == WM_OVERLAY_SYNC {
-                            sync_overlay_windows(&class_name);
-                        } else if msg.message == WM_OVERLAY_DESTROY_ALL {
-                            destroy_all_overlay_windows();
-                        } else {
-                            unsafe {
-                                TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
-                            }
-                        }
-                    }
-                    destroy_all_overlay_windows();
-                })
-                .ok()?;
-            let (lock, cvar) = &*ready;
-            let mut guard = lock.lock().ok()?;
-            while guard.is_none() {
-                guard = cvar.wait(guard).ok()?;
+                }
             }
-            let tid = (*guard)?;
-            if tid == 0 {
-                None
-            } else {
-                Some(OverlayThreadHandle { thread_id: tid })
-            }
+            destroy_all_overlay_windows(&mut windows);
         })
-        .as_ref()
-        .map(|h| h.thread_id)
+        .map_err(|err| ActionError::Platform {
+            message: format!("failed to spawn win32 overlay thread: {err}"),
+        })?;
+    let (lock, cvar) = &*ready;
+    let mut guard = lock.lock().map_err(|_| ActionError::Platform {
+        message: "win32 overlay ready lock poisoned".to_string(),
+    })?;
+    while guard.is_none() {
+        guard = cvar.wait(guard).map_err(|_| ActionError::Platform {
+            message: "win32 overlay wait poisoned".to_string(),
+        })?;
+    }
+    let tid = guard.unwrap_or(0);
+    if tid == 0 {
+        let _ = thread.join();
+        return Err(ActionError::Platform {
+            message: "RegisterClassExW failed for win32 overlay".to_string(),
+        });
+    }
+    Ok(OverlayWorker {
+        thread_id: tid,
+        thread: Some(thread),
+        items,
+    })
 }
 
-pub struct WindowsDesktopOverlay;
+pub struct WindowsDesktopOverlay {
+    inner: Mutex<Option<OverlayWorker>>,
+}
+
+impl WindowsDesktopOverlay {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+}
+
+impl Default for WindowsDesktopOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Drop for WindowsDesktopOverlay {
     fn drop(&mut self) {
-        if let Some(Some(handle)) = OVERLAY_HANDLE.get() {
-            if let Ok(mut reg) = overlay_registry().lock() {
-                reg.items.clear();
+        let worker = self.inner.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut worker) = worker {
+            if let Ok(mut items) = worker.items.lock() {
+                items.clear();
             }
             unsafe {
-                PostThreadMessageW(handle.thread_id, WM_OVERLAY_DESTROY_ALL, 0, 0);
+                PostThreadMessageW(worker.thread_id, WM_OVERLAY_DESTROY_ALL, 0, 0);
+                PostThreadMessageW(worker.thread_id, WM_QUIT, 0, 0);
+            }
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -1276,44 +1356,66 @@ impl Drop for WindowsDesktopOverlay {
 
 impl DesktopOverlay for WindowsDesktopOverlay {
     fn can_render(&self) -> bool {
-        overlay_thread().is_some()
+        unsafe { !GetModuleHandleW(std::ptr::null()).is_null() }
     }
 
     fn apply(&self, command: &OverlayCommand) -> Result<(), ActionError> {
-        let tid = overlay_thread().ok_or_else(|| ActionError::Platform {
-            message: "win32 overlay thread unavailable".to_string(),
+        let mut guard = self.inner.lock().map_err(|_| ActionError::Platform {
+            message: "win32 overlay state poisoned".to_string(),
         })?;
-        let msg = {
-            let mut reg = overlay_registry().lock().map_err(|_| ActionError::Platform {
-                message: "win32 overlay registry poisoned".to_string(),
-            })?;
-            match command {
-                OverlayCommand::Upsert {
-                    display_id,
-                    id,
-                    item,
-                } => {
-                    reg.items.insert((*display_id, id.clone()), item.clone());
-                    WM_OVERLAY_SYNC
+        match command {
+            OverlayCommand::Clear { .. }
+            | OverlayCommand::ClearDisplay { .. }
+            | OverlayCommand::ClearAll => {
+                let Some(worker) = guard.as_ref() else {
+                    return Ok(());
+                };
+                let msg = {
+                    let mut items = worker.items.lock().map_err(|_| ActionError::Platform {
+                        message: "win32 overlay items poisoned".to_string(),
+                    })?;
+                    match command {
+                        OverlayCommand::Clear { display_id, id } => {
+                            items.remove(&(*display_id, id.clone()));
+                            WM_OVERLAY_SYNC
+                        }
+                        OverlayCommand::ClearDisplay { display_id } => {
+                            items.retain(|(d, _), _| d != display_id);
+                            WM_OVERLAY_SYNC
+                        }
+                        OverlayCommand::ClearAll => {
+                            items.clear();
+                            WM_OVERLAY_DESTROY_ALL
+                        }
+                        OverlayCommand::Upsert { .. } => unreachable!(),
+                    }
+                };
+                unsafe {
+                    PostThreadMessageW(worker.thread_id, msg, 0, 0);
                 }
-                OverlayCommand::Clear { display_id, id } => {
-                    reg.items.remove(&(*display_id, id.clone()));
-                    WM_OVERLAY_SYNC
-                }
-                OverlayCommand::ClearDisplay { display_id } => {
-                    reg.items.retain(|(d, _), _| d != display_id);
-                    WM_OVERLAY_SYNC
-                }
-                OverlayCommand::ClearAll => {
-                    reg.items.clear();
-                    WM_OVERLAY_DESTROY_ALL
-                }
+                Ok(())
             }
-        };
-        unsafe {
-            PostThreadMessageW(tid, msg, 0, 0);
+            OverlayCommand::Upsert {
+                display_id,
+                id,
+                item,
+            } => {
+                if guard.is_none() {
+                    *guard = Some(spawn_overlay_worker()?);
+                }
+                let worker = guard.as_ref().expect("overlay worker initialized");
+                {
+                    let mut items = worker.items.lock().map_err(|_| ActionError::Platform {
+                        message: "win32 overlay items poisoned".to_string(),
+                    })?;
+                    items.insert((*display_id, id.clone()), item.clone());
+                }
+                unsafe {
+                    PostThreadMessageW(worker.thread_id, WM_OVERLAY_SYNC, 0, 0);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -1324,10 +1426,7 @@ struct HookState {
     alt_down: AtomicBool,
 }
 
-fn hook_state() -> &'static Mutex<Option<Arc<HookState>>> {
-    static STATE: OnceLock<Mutex<Option<Arc<HookState>>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(None))
-}
+static ACTIVE_HOOK_STATE: AtomicPtr<HookState> = AtomicPtr::new(std::ptr::null_mut());
 
 unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
@@ -1343,7 +1442,9 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: WPARAM, lparam
                     | WM_MOUSEWHEEL
                     | WM_MOUSEHWHEEL
             ) {
-                if let Some(state) = hook_state().lock().ok().and_then(|g| g.clone()) {
+                let ptr = ACTIVE_HOOK_STATE.load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
                     state.takeover_gen.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -1358,7 +1459,9 @@ unsafe extern "system" fn low_level_key_proc(code: i32, wparam: WPARAM, lparam: 
         if info.dwExtraInfo != WINDOWS_SYNTHETIC_EXTRA_INFO {
             let msg = wparam as u32;
             let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-            if let Some(state) = hook_state().lock().ok().and_then(|g| g.clone()) {
+            let ptr = ACTIVE_HOOK_STATE.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
                 match info.vkCode as u16 {
                     VK_CONTROL | 0xA2 | 0xA3 => {
                         state.ctrl_down.store(is_down, Ordering::Release);
@@ -1395,18 +1498,31 @@ impl WindowsTakeoverMonitor {
         takeover_gen: Arc<AtomicU64>,
         kill_switch: KillSwitchLatch,
     ) -> Result<Self, ActionError> {
-        let state = Arc::new(HookState {
+        let raw = Box::into_raw(Box::new(HookState {
             takeover_gen,
             kill_switch,
             ctrl_down: AtomicBool::new(false),
             alt_down: AtomicBool::new(false),
-        });
-        if let Ok(mut guard) = hook_state().lock() {
-            *guard = Some(state);
+        }));
+        if ACTIVE_HOOK_STATE
+            .compare_exchange(
+                std::ptr::null_mut(),
+                raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+            return Err(ActionError::Platform {
+                message: "win32 takeover monitor already active".to_string(),
+            });
         }
         let ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
         let ready_bg = Arc::clone(&ready);
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("autarky-win32-hooks".to_string())
             .spawn(move || {
                 let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -1445,24 +1561,62 @@ impl WindowsTakeoverMonitor {
                         UnhookWindowsHookEx(key_hook);
                     }
                 }
-            })
-            .map_err(|err| ActionError::Platform {
-                message: format!("failed to spawn win32 hook thread: {err}"),
-            })?;
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                let prev = ACTIVE_HOOK_STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !prev.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(prev));
+                    }
+                }
+                return Err(ActionError::Platform {
+                    message: format!("failed to spawn win32 hook thread: {err}"),
+                });
+            }
+        };
         let (lock, cvar) = &*ready;
-        let mut guard = lock.lock().map_err(|_| ActionError::Platform {
-            message: "win32 hook ready lock poisoned".to_string(),
-        })?;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let _ = thread.join();
+                let prev = ACTIVE_HOOK_STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                if !prev.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(prev));
+                    }
+                }
+                return Err(ActionError::Platform {
+                    message: "win32 hook ready lock poisoned".to_string(),
+                });
+            }
+        };
         while guard.is_none() {
-            guard = cvar.wait(guard).map_err(|_| ActionError::Platform {
-                message: "win32 hook wait poisoned".to_string(),
-            })?;
+            guard = match cvar.wait(guard) {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = thread.join();
+                    let prev = ACTIVE_HOOK_STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !prev.is_null() {
+                        unsafe {
+                            drop(Box::from_raw(prev));
+                        }
+                    }
+                    return Err(ActionError::Platform {
+                        message: "win32 hook wait poisoned".to_string(),
+                    });
+                }
+            };
         }
         let thread_id = guard.unwrap_or(0);
+        drop(guard);
         if thread_id == 0 {
             let _ = thread.join();
-            if let Ok(mut g) = hook_state().lock() {
-                *g = None;
+            let prev = ACTIVE_HOOK_STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !prev.is_null() {
+                unsafe {
+                    drop(Box::from_raw(prev));
+                }
             }
             return Err(ActionError::Platform {
                 message: "SetWindowsHookExW failed".to_string(),
@@ -1489,8 +1643,11 @@ impl Drop for WindowsTakeoverMonitor {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        if let Ok(mut guard) = hook_state().lock() {
-            *guard = None;
+        let prev = ACTIVE_HOOK_STATE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !prev.is_null() {
+            unsafe {
+                drop(Box::from_raw(prev));
+            }
         }
     }
 }
@@ -1503,12 +1660,14 @@ pub fn probe_windows_host_ram_and_vram_gib() -> (f32, f32) {
     } else {
         0.0
     };
-    let vram_gib = Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| parse_nvidia_smi_vram_mib(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or(0.0);
+    let vram_gib = run_command_output_bounded(
+        "nvidia-smi",
+        &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        NVIDIA_SMI_TIMEOUT,
+        true,
+    )
+    .ok()
+    .and_then(|bytes| parse_nvidia_smi_vram_mib(&String::from_utf8_lossy(&bytes)))
+    .unwrap_or(0.0);
     (ram_gib, vram_gib)
 }

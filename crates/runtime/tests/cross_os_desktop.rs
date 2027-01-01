@@ -1,17 +1,22 @@
 use autarky_core::desktop::{
-    ActionError, CapturePixelRect, DisplayId, GlobalCgPoint, GlobalCgRect, KeyModifiers, NamedKey,
+    ActionError, CapturePixelRect, DisplayId, FocusEditability, GlobalCgPoint, GlobalCgRect,
+    KeyModifiers, MouseButton, NamedKey,
 };
+use autarky_runtime::desktop::{DesktopActuator, HeldInputGuard};
 use autarky_runtime::desktop_cross_os::{
+    classify_linux_focus_editability, classify_win32_focus_editability,
     encode_baseline_jpeg_rgb24, named_key_to_linux_evdev_code, named_key_to_win32_vk,
     named_key_to_xkb_or_linux_name, normalize_win32_virtual_desktop_point,
     ordered_modifier_keys_down, ordered_modifier_keys_up, paint_rgb24_black_boxes,
     parse_hyprland_clients_json, parse_hyprland_cursorpos, parse_hyprland_monitors_json,
     parse_linux_drm_vram_bytes, parse_nvidia_smi_vram_mib, parse_ppm_p6_rgb24,
-    parse_win32_keyboard_layout_id, parse_xrandr_geometry, scale_letterbox_rgb24,
-    win32_vk_is_extended, ModifierLatch, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
+    parse_win32_keyboard_layout_id, parse_xrandr_geometry, run_command_output_bounded,
+    scale_letterbox_rgb24, win32_vk_is_extended, Rgb24Size, WINDOWS_SYNTHETIC_EXTRA_INFO,
 };
 use autarky_runtime::screen::parse_jpeg_dimensions;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const ALL_NAMED_KEYS: [NamedKey; 66] = [
     NamedKey::Enter,
@@ -453,62 +458,191 @@ fn letterbox_redaction_and_baseline_jpeg_encoder_round_trip() {
     assert_eq!(parse_jpeg_dimensions(&odd_jpeg), Some((19, 13)));
 }
 
+#[derive(Default)]
+struct RecordingKeyActuator {
+    events: Arc<Mutex<Vec<(NamedKey, KeyModifiers, bool)>>>,
+}
+
+impl DesktopActuator for RecordingKeyActuator {
+    fn move_pointer(&self, _point: GlobalCgPoint) -> Result<(), ActionError> {
+        Ok(())
+    }
+
+    fn drag_pointer(&self, _point: GlobalCgPoint, _button: MouseButton) -> Result<(), ActionError> {
+        Ok(())
+    }
+
+    fn mouse_button(
+        &self,
+        _point: GlobalCgPoint,
+        _button: MouseButton,
+        _is_down: bool,
+        _click_count: u8,
+    ) -> Result<(), ActionError> {
+        Ok(())
+    }
+
+    fn scroll(&self, _point: GlobalCgPoint, _dx: i32, _dy: i32) -> Result<(), ActionError> {
+        Ok(())
+    }
+
+    fn key_event(
+        &self,
+        key: NamedKey,
+        modifiers: KeyModifiers,
+        is_down: bool,
+    ) -> Result<(), ActionError> {
+        self.events
+            .lock()
+            .expect("recording actuator lock")
+            .push((key, modifiers, is_down));
+        Ok(())
+    }
+
+    fn type_utf16_chunk(&self, _units: &[u16]) -> Result<(), ActionError> {
+        Ok(())
+    }
+}
+
 #[test]
-fn modifier_latch_releases_latched_and_passed_modifiers_in_reverse_order() {
-    let mut latch = ModifierLatch::default();
+fn ordered_modifiers_and_held_input_guard_release_exact_modifiers() {
     let mods = KeyModifiers {
         command: true,
         control: true,
         alt: false,
         shift: true,
     };
-    latch.record_key_down(NamedKey::KeyC, mods);
-    let release = latch.take_release_modifiers(NamedKey::KeyC, KeyModifiers::default());
-    assert_eq!(release, mods);
     assert_eq!(
-        ordered_modifier_keys_down(release),
+        ordered_modifier_keys_down(mods),
         vec![NamedKey::Command, NamedKey::Control, NamedKey::Shift]
     );
     assert_eq!(
-        ordered_modifier_keys_up(release),
+        ordered_modifier_keys_up(mods),
         vec![NamedKey::Shift, NamedKey::Control, NamedKey::Command]
     );
+
+    let actuator = RecordingKeyActuator::default();
+    let alt_mod = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    {
+        let mut guard = HeldInputGuard::new(&actuator, GlobalCgPoint { x: 0.0, y: 0.0 });
+        guard.push_key(NamedKey::KeyC, mods).expect("key c down");
+        guard
+            .push_key(NamedKey::KeyV, alt_mod)
+            .expect("key v down");
+    }
+    let recorded = actuator.events.lock().expect("events").clone();
     assert_eq!(
-        latch.take_release_modifiers(NamedKey::KeyC, KeyModifiers::default()),
-        KeyModifiers::default()
+        recorded,
+        vec![
+            (NamedKey::KeyC, mods, true),
+            (NamedKey::KeyV, alt_mod, true),
+            (NamedKey::KeyV, alt_mod, false),
+            (NamedKey::KeyC, mods, false),
+        ]
+    );
+}
+
+#[test]
+fn win32_and_linux_focus_editability_classifiers_cover_known_and_fail_closed_cases() {
+    assert_eq!(
+        classify_win32_focus_editability("Edit", 0x0020, true, 0),
+        ("secure_text_field".to_string(), FocusEditability::NonEditable, true)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("RichEdit20W", 0x0800, false, 0),
+        ("text_field".to_string(), FocusEditability::NonEditable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("Edit", 0, false, 0),
+        ("text_field".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("Scintilla", 0, false, 0),
+        ("text_field".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("CASCADIA_HOSTING_WINDOW_CLASS", 0, false, 0),
+        ("terminal".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("Shell_TrayWnd", 0, false, 0),
+        ("window".to_string(), FocusEditability::NonEditable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("CustomView", 0, true, 0),
+        ("text_field".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("CustomView", 0, false, 0x0088),
+        ("text_field".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_win32_focus_editability("Chrome_WidgetWin_1", 0, false, 0),
+        ("window".to_string(), FocusEditability::Unknown, false)
     );
 
-    latch.record_key_down(
-        NamedKey::KeyV,
-        KeyModifiers {
-            control: true,
-            ..KeyModifiers::default()
-        },
-    );
-    let union = latch.take_release_modifiers(
-        NamedKey::KeyV,
-        KeyModifiers {
-            alt: true,
-            ..KeyModifiers::default()
-        },
+    assert_eq!(
+        classify_linux_focus_editability("hyprlock", ""),
+        ("auth_prompt".to_string(), FocusEditability::NonEditable, true)
     );
     assert_eq!(
-        ordered_modifier_keys_up(union),
-        vec![NamedKey::Alt, NamedKey::Control]
+        classify_linux_focus_editability("pinentry-gtk-2", ""),
+        ("auth_prompt".to_string(), FocusEditability::NonEditable, true)
     );
+    assert_eq!(
+        classify_linux_focus_editability("", "Authentication Required"),
+        ("auth_prompt".to_string(), FocusEditability::NonEditable, true)
+    );
+    assert_eq!(
+        classify_linux_focus_editability("Alacritty", "zsh"),
+        ("terminal".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_linux_focus_editability("com.mitchellh.ghostty", "shell"),
+        ("terminal".to_string(), FocusEditability::Editable, false)
+    );
+    assert_eq!(
+        classify_linux_focus_editability("waybar", ""),
+        ("window".to_string(), FocusEditability::NonEditable, false)
+    );
+    assert_eq!(
+        classify_linux_focus_editability("firefox", "kitty docs"),
+        ("window".to_string(), FocusEditability::Unknown, false)
+    );
+}
 
-    latch.record_key_down(
-        NamedKey::KeyA,
-        KeyModifiers {
-            shift: true,
-            ..KeyModifiers::default()
-        },
-    );
-    latch.record_key_down(NamedKey::KeyA, KeyModifiers::default());
-    assert_eq!(
-        latch.take_release_modifiers(NamedKey::KeyA, KeyModifiers::default()),
-        KeyModifiers::default()
-    );
+#[cfg(unix)]
+#[test]
+fn run_command_output_bounded_handles_success_exit_missing_and_timeout() {
+    let ok = run_command_output_bounded("sh", &["-c", "printf hello"], Duration::from_secs(2), true)
+        .expect("bounded ok");
+    assert_eq!(ok, b"hello");
+
+    let discarded =
+        run_command_output_bounded("sh", &["-c", "printf ignored"], Duration::from_secs(2), false)
+            .expect("bounded discard");
+    assert!(discarded.is_empty());
+
+    let nonzero = run_command_output_bounded("sh", &["-c", "exit 7"], Duration::from_secs(2), true)
+        .expect_err("nonzero must fail");
+    assert!(matches!(nonzero, ActionError::Platform { .. }));
+
+    let missing = run_command_output_bounded(
+        "autarky-nonexistent-binary-check",
+        &[],
+        Duration::from_secs(1),
+        true,
+    )
+    .expect_err("missing must fail");
+    assert!(matches!(missing, ActionError::PermissionDenied { .. }));
+
+    let timed_out =
+        run_command_output_bounded("sleep", &["5"], Duration::from_millis(80), false)
+            .expect_err("timeout must kill child");
+    assert!(matches!(timed_out, ActionError::Platform { .. }));
 }
 
 #[test]

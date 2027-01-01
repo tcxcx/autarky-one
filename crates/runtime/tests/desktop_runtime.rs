@@ -1208,7 +1208,7 @@ async fn non_us_keyboard_layout_metadata_and_modifier_chords() {
             },
             FakeInputEvent::Key {
                 key: NamedKey::KeyZ,
-                modifiers: KeyModifiers::default(),
+                modifiers: cmd_shift,
                 is_down: false,
             },
             FakeInputEvent::Key {
@@ -1218,7 +1218,7 @@ async fn non_us_keyboard_layout_metadata_and_modifier_chords() {
             },
             FakeInputEvent::Key {
                 key: NamedKey::KeyC,
-                modifiers: KeyModifiers::default(),
+                modifiers: ctrl_alt,
                 is_down: false,
             },
         ]

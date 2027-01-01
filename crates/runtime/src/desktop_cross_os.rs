@@ -1,10 +1,12 @@
 use crate::screen::is_private_window_title;
 use autarky_core::desktop::{
-    ActionError, CapturePixelRect, DisplayDescriptor, DisplayId, GlobalCgPoint, GlobalCgRect,
-    KeyModifiers, NamedKey, VisibleWindowInfo,
+    ActionError, CapturePixelRect, DisplayDescriptor, DisplayId, FocusEditability, GlobalCgPoint,
+    GlobalCgRect, KeyModifiers, NamedKey, VisibleWindowInfo,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub const WINDOWS_SYNTHETIC_EXTRA_INFO: usize = 0x4155_5441;
@@ -1025,29 +1027,183 @@ pub fn named_key_to_linux_evdev_code(key: NamedKey) -> u16 {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct ModifierLatch {
-    latched: HashMap<NamedKey, KeyModifiers>,
+pub fn classify_win32_focus_editability(
+    class_name: &str,
+    style: u32,
+    has_caret: bool,
+    dlg_code: u32,
+) -> (String, FocusEditability, bool) {
+    const ES_PASSWORD: u32 = 0x0020;
+    const ES_READONLY: u32 = 0x0800;
+    const DLGC_HASSETSEL: u32 = 0x0008;
+    const DLGC_WANTCHARS: u32 = 0x0080;
+
+    let lower = class_name.trim().to_ascii_lowercase();
+    let is_edit_like = lower == "edit" || lower.starts_with("richedit");
+    if is_edit_like && (style & ES_PASSWORD) != 0 {
+        return ("secure_text_field".to_string(), FocusEditability::NonEditable, true);
+    }
+    if is_edit_like && (style & ES_READONLY) != 0 {
+        return ("text_field".to_string(), FocusEditability::NonEditable, false);
+    }
+    if is_edit_like || lower == "scintilla" || lower == "combobox" {
+        return ("text_field".to_string(), FocusEditability::Editable, false);
+    }
+    if matches!(
+        lower.as_str(),
+        "consolewindowclass"
+            | "cascadia_hosting_window_class"
+            | "mintty"
+            | "wezterm"
+            | "alacritty"
+            | "org.wezfurlong.wezterm"
+    ) {
+        return ("terminal".to_string(), FocusEditability::Editable, false);
+    }
+    if matches!(
+        lower.as_str(),
+        "shell_traywnd"
+            | "progman"
+            | "workerw"
+            | "button"
+            | "static"
+            | "syslistview32"
+            | "systreeview32"
+            | "toolbarwindow32"
+    ) {
+        return ("window".to_string(), FocusEditability::NonEditable, false);
+    }
+    let want_chars_mask = DLGC_WANTCHARS | DLGC_HASSETSEL;
+    if has_caret || (dlg_code & want_chars_mask) == want_chars_mask {
+        return ("text_field".to_string(), FocusEditability::Editable, false);
+    }
+    ("window".to_string(), FocusEditability::Unknown, false)
 }
 
-impl ModifierLatch {
-    pub fn record_key_down(&mut self, key: NamedKey, modifiers: KeyModifiers) {
-        if modifiers.command || modifiers.control || modifiers.alt || modifiers.shift {
-            self.latched.insert(key, modifiers);
-        } else {
-            self.latched.remove(&key);
+pub fn classify_linux_focus_editability(
+    app_class: &str,
+    window_title: &str,
+) -> (String, FocusEditability, bool) {
+    let cls = app_class.trim().to_ascii_lowercase();
+    if matches!(
+        cls.as_str(),
+        "hyprlock"
+            | "swaylock"
+            | "gtklock"
+            | "pinentry"
+            | "polkit-gnome-authentication-agent-1"
+            | "gcr-prompter"
+            | "lxqt-policykit-agent"
+    ) || cls.starts_with("pinentry-")
+    {
+        return ("auth_prompt".to_string(), FocusEditability::NonEditable, true);
+    }
+    if cls.is_empty() {
+        let title = window_title.trim().to_ascii_lowercase();
+        if title == "pinentry"
+            || title.contains("authentication required")
+            || title.contains("unlock login keyring")
+        {
+            return ("auth_prompt".to_string(), FocusEditability::NonEditable, true);
         }
     }
+    if matches!(
+        cls.as_str(),
+        "alacritty"
+            | "kitty"
+            | "foot"
+            | "wezterm"
+            | "org.wezfurlong.wezterm"
+            | "ghostty"
+            | "com.mitchellh.ghostty"
+            | "konsole"
+            | "gnome-terminal"
+            | "org.gnome.terminal"
+            | "xterm"
+            | "urxvt"
+            | "st"
+            | "rio"
+            | "tilix"
+            | "terminator"
+    ) {
+        return ("terminal".to_string(), FocusEditability::Editable, false);
+    }
+    if matches!(
+        cls.as_str(),
+        "waybar" | "wofi" | "rofi" | "eww" | "dunst" | "mako" | "swaync"
+    ) {
+        return ("window".to_string(), FocusEditability::NonEditable, false);
+    }
+    ("window".to_string(), FocusEditability::Unknown, false)
+}
 
-    pub fn take_release_modifiers(&mut self, key: NamedKey, passed: KeyModifiers) -> KeyModifiers {
-        let latched = self.latched.remove(&key).unwrap_or_default();
-        KeyModifiers {
-            command: passed.command || latched.command,
-            control: passed.control || latched.control,
-            alt: passed.alt || latched.alt,
-            shift: passed.shift || latched.shift,
+pub fn run_command_output_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    capture_stdout: bool,
+) -> Result<Vec<u8>, ActionError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().map_err(|err| match err.kind() {
+        ErrorKind::NotFound | ErrorKind::PermissionDenied => ActionError::PermissionDenied {
+            permission: format!("{bin}: {err}"),
+        },
+        _ => ActionError::Platform {
+            message: format!("{bin}: {err}"),
+        },
+    })?;
+    let reader = if capture_stdout {
+        child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        })
+    } else {
+        None
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ActionError::Platform {
+                        message: format!("{bin} timed out after {}ms", timeout.as_millis()),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ActionError::Platform {
+                    message: format!("{bin}: {err}"),
+                });
+            }
         }
+    };
+    let stdout = match reader {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !status.success() {
+        return Err(ActionError::Platform {
+            message: format!("{bin} exited with {status}"),
+        });
     }
+    Ok(stdout)
 }
 
 pub fn ordered_modifier_keys_down(modifiers: KeyModifiers) -> Vec<NamedKey> {

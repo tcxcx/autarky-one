@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 struct GuardEntry {
     input: HeldInput,
+    modifiers: KeyModifiers,
     click_count: u8,
 }
 
@@ -64,6 +65,7 @@ impl<'a> HeldInputGuard<'a> {
                 .into_iter()
                 .map(|input| GuardEntry {
                     input,
+                    modifiers: KeyModifiers::default(),
                     click_count: 1,
                 })
                 .collect(),
@@ -85,6 +87,7 @@ impl<'a> HeldInputGuard<'a> {
         self.actuator.mouse_button(point, button, true, count)?;
         self.stack.push(GuardEntry {
             input: HeldInput::Mouse { button },
+            modifiers: KeyModifiers::default(),
             click_count: count,
         });
         Ok(())
@@ -94,6 +97,7 @@ impl<'a> HeldInputGuard<'a> {
         self.actuator.key_event(key, modifiers, true)?;
         self.stack.push(GuardEntry {
             input: HeldInput::Key { key },
+            modifiers,
             click_count: 1,
         });
         Ok(())
@@ -119,7 +123,7 @@ impl<'a> HeldInputGuard<'a> {
                     );
                 }
                 HeldInput::Key { key } => {
-                    let _ = self.actuator.key_event(key, KeyModifiers::default(), false);
+                    let _ = self.actuator.key_event(key, entry.modifiers, false);
                 }
             }
         }
