@@ -42,6 +42,20 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       },
     ],
   },
+  screenWatcher: {
+    enabled: false,
+    backend: "clef-flash",
+    blockedCount: 0,
+    lastVerdict: null,
+  },
+  mcuPorts: [
+    {
+      port: "/dev/cu.usbserial-2140",
+      label: "cu.usbserial-2140",
+      lastStatus: "ready",
+      lastTelemetry: null,
+    },
+  ],
   library: [
     {
       id: "brain-mac",

@@ -1,5 +1,6 @@
 pub mod decisions;
 pub mod fleet;
+pub mod screen;
 pub mod secrecy;
 pub mod ui;
 pub mod voice;
@@ -15,6 +16,12 @@ pub use fleet::{
     KillSwitchLatch, KillSwitchState, ManifestSpoke, MeshBindAddr, MeshIpAddr, PairInviteUri,
     PairTokenId, RepoId, RepoSpec, ResolvedRoute, RoutePolicy, RoutePreference, RouteProbeState,
     SerialPortPath, SpokeId, TopologyNode,
+};
+pub use screen::{
+    blocked_privacy_verdict, build_screen_triage_request, parse_screen_triage_response,
+    McuPortView, ScreenAction, ScreenError, ScreenTriageView, ScreenWatcherStatus,
+    SystemOneAnswer, SystemOneQuestion, SystemOneRequest, SystemOneResponse, SystemOneUsage,
+    MAX_SCORE_LEVELS, MAX_SYSTEM_ONE_QUESTIONS, MIN_CHOICE_OPTIONS, MIN_SCORE_LEVELS,
 };
 pub use secrecy::{
     BlockedAppSet, CaptureRedactionOutcome, OpSecretRef, RedactedFrame, RedactorRegistration,

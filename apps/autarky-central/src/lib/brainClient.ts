@@ -7,9 +7,13 @@ import type {
   DiscoverySource,
   HaltSource,
   KillSwitchState,
+  McuPortView,
   NearbyCandidateView,
   RoutePolicy,
   RoutePreference,
+  ScreenAction,
+  ScreenTriageView,
+  ScreenWatcherStatus,
   SecretBindingHealthView,
   SecretPlaneStatus,
   SessionStatus,
@@ -142,6 +146,14 @@ const ROUTE_PREFERENCE_SET = makeEnumSet<RoutePreference>({
   cloudflare_one_first: true,
 });
 
+const SCREEN_ACTION_SET = makeEnumSet<ScreenAction>({
+  no_action: true,
+  notify_warning: true,
+  notify_error: true,
+  prompt_user: true,
+  alert_halted: true,
+});
+
 function isThemePreset(value: unknown): value is ThemePreset {
   return typeof value === "string" && THEME_SET.has(value);
 }
@@ -263,6 +275,48 @@ function isSecretPlaneStatus(value: unknown): value is SecretPlaneStatus {
   );
 }
 
+function isScreenTriageView(value: unknown): value is ScreenTriageView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.actionable === "boolean" &&
+    isFiniteNumber(value.actionableProb) &&
+    typeof value.recommendedAction === "string" &&
+    SCREEN_ACTION_SET.has(value.recommendedAction) &&
+    isFiniteNumber(value.urgencyScore) &&
+    typeof value.appName === "string" &&
+    typeof value.summaryLabel === "string" &&
+    isFiniteNumber(value.capturedAtMs) &&
+    isFiniteNumber(value.latencyMs) &&
+    typeof value.blockedByPrivacy === "boolean"
+  );
+}
+
+function isScreenWatcherStatus(value: unknown): value is ScreenWatcherStatus {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.enabled === "boolean" &&
+    typeof value.backend === "string" &&
+    isFiniteNumber(value.blockedCount) &&
+    (value.lastVerdict === null || isScreenTriageView(value.lastVerdict))
+  );
+}
+
+function isMcuPortView(value: unknown): value is McuPortView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.port === "string" &&
+    typeof value.label === "string" &&
+    isNullableString(value.lastStatus) &&
+    isNullableString(value.lastTelemetry)
+  );
+}
+
 export function isSnapshot(value: unknown): value is UiSnapshot {
   if (!isObject(value)) {
     return false;
@@ -272,6 +326,9 @@ export function isSnapshot(value: unknown): value is UiSnapshot {
     isThemePreset(value.theme) &&
     isKillSwitchState(value.killSwitch) &&
     isSecretPlaneStatus(value.secretPlane) &&
+    isScreenWatcherStatus(value.screenWatcher) &&
+    Array.isArray(value.mcuPorts) &&
+    value.mcuPorts.every(isMcuPortView) &&
     Array.isArray(value.library) &&
     value.library.every(isDeviceCardView) &&
     Array.isArray(value.nearby) &&
@@ -307,6 +364,10 @@ export function isUiEvent(value: unknown): value is UiEvent {
       return isThemePreset(value.theme);
     case "turn_recorded":
       return isTurnSummary(value.turn);
+    case "screen_watcher_updated":
+      return isScreenWatcherStatus(value.status);
+    case "mcu_ports_updated":
+      return Array.isArray(value.ports) && value.ports.every(isMcuPortView);
     case "error":
       return typeof value.message === "string";
     default:
@@ -403,6 +464,16 @@ export function applyUiEvent(
           ...state.snapshot,
           recentTurns: prependTurn(state.snapshot.recentTurns, event.turn),
         },
+      };
+    case "screen_watcher_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, screenWatcher: event.status },
+      };
+    case "mcu_ports_updated":
+      return {
+        ...state,
+        snapshot: { ...state.snapshot, mcuPorts: event.ports },
       };
     case "error":
       return state;
@@ -582,6 +653,21 @@ export function applyLocalCommand(
         },
       };
     }
+    case "toggle_screen_watcher":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          screenWatcher: {
+            ...state.snapshot.screenWatcher,
+            enabled: command.enabled,
+          },
+        },
+      };
+    case "trigger_screen_triage":
+    case "ping_mcu":
+    case "set_mcu_pin":
+      return state;
   }
 }
 

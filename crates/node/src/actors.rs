@@ -3,7 +3,7 @@ use autarky_core::{
     AutarkyManifest, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
     DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetIntent, FleetRoster, HaltSource,
     KillSwitchLatch, MeshBindAddr, MeshIpAddr, NearbyCandidateView, OpSecretRef, RoutePolicy,
-    RoutePreference, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
+    RoutePreference, ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
     SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary,
     UiCommand, UiEvent, UiSnapshot,
 };
@@ -2264,6 +2264,13 @@ impl BrainRuntime {
             theme: reg.theme,
             kill_switch: self.kill_switch.snapshot(),
             secret_plane: (*secret_plane).clone(),
+            screen_watcher: ScreenWatcherStatus {
+                enabled: false,
+                backend: "clef-flash".to_string(),
+                blocked_count: 0,
+                last_verdict: None,
+            },
+            mcu_ports: Vec::new(),
             library: reg.library.clone(),
             nearby: (*nearby).clone(),
             sessions: (*sessions).clone(),
@@ -2406,6 +2413,16 @@ impl BrainRuntime {
                 {
                     emitted.push(UiEvent::TurnRecorded { turn });
                 }
+            }
+            UiCommand::ToggleScreenWatcher { .. } | UiCommand::TriggerScreenTriage => {
+                emitted.push(UiEvent::Error {
+                    message: self.redactor.scrub("screen watcher is not yet wired"),
+                });
+            }
+            UiCommand::PingMcu { .. } | UiCommand::SetMcuPin { .. } => {
+                emitted.push(UiEvent::Error {
+                    message: self.redactor.scrub("mcu control bridge is not yet wired"),
+                });
             }
         }
         self.broadcast(emitted)

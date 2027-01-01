@@ -1,6 +1,7 @@
 use crate::fleet::{
     DeviceClass, DeviceTier, KillSwitchState, RoutePolicy, SpokeId,
 };
+use crate::screen::{McuPortView, ScreenWatcherStatus};
 use crate::secrecy::ScrubbedText;
 use crate::voice::TurnId;
 use serde::{Deserialize, Serialize};
@@ -155,9 +156,21 @@ pub enum UiCommand {
     BroadcastCommand {
         text: String,
     },
+    ToggleScreenWatcher {
+        enabled: bool,
+    },
+    TriggerScreenTriage,
+    PingMcu {
+        port: String,
+    },
+    SetMcuPin {
+        port: String,
+        pin: u8,
+        high: bool,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum UiEvent {
     LibraryUpdated {
@@ -189,12 +202,18 @@ pub enum UiEvent {
     TurnRecorded {
         turn: TurnSummary,
     },
+    ScreenWatcherUpdated {
+        status: ScreenWatcherStatus,
+    },
+    McuPortsUpdated {
+        ports: Vec<McuPortView>,
+    },
     Error {
         message: ScrubbedText,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSnapshot {
     #[ts(type = "number")]
@@ -202,6 +221,8 @@ pub struct UiSnapshot {
     pub theme: ThemePreset,
     pub kill_switch: KillSwitchState,
     pub secret_plane: SecretPlaneStatus,
+    pub screen_watcher: ScreenWatcherStatus,
+    pub mcu_ports: Vec<McuPortView>,
     pub library: Vec<DeviceCardView>,
     pub nearby: Vec<NearbyCandidateView>,
     pub sessions: Vec<SessionSummaryView>,
@@ -242,6 +263,10 @@ mod tests {
         SessionSummaryView::export_all_to(&out_dir).expect("SessionSummaryView");
         SecretBindingHealthView::export_all_to(&out_dir).expect("SecretBindingHealthView");
         SecretPlaneStatus::export_all_to(&out_dir).expect("SecretPlaneStatus");
+        crate::screen::ScreenAction::export_all_to(&out_dir).expect("ScreenAction");
+        crate::screen::ScreenTriageView::export_all_to(&out_dir).expect("ScreenTriageView");
+        ScreenWatcherStatus::export_all_to(&out_dir).expect("ScreenWatcherStatus");
+        McuPortView::export_all_to(&out_dir).expect("McuPortView");
         TurnSummary::export_all_to(&out_dir).expect("TurnSummary");
         UiCommand::export_all_to(&out_dir).expect("UiCommand");
         UiEvent::export_all_to(&out_dir).expect("UiEvent");
@@ -257,9 +282,13 @@ mod tests {
             "DiscoverySource",
             "HaltSource",
             "KillSwitchState",
+            "McuPortView",
             "NearbyCandidateView",
             "RoutePolicy",
             "RoutePreference",
+            "ScreenAction",
+            "ScreenTriageView",
+            "ScreenWatcherStatus",
             "ScrubbedText",
             "SecretBindingHealthView",
             "SecretPlaneStatus",
@@ -332,5 +361,97 @@ mod tests {
             "op://Autarky/test/token"
         );
         assert_eq!(json["secretPlane"]["bindings"][0]["healthy"], true);
+    }
+
+    #[test]
+    fn ui_command_serializes_screen_and_mcu_variants() {
+        let toggle = serde_json::to_value(UiCommand::ToggleScreenWatcher { enabled: true })
+            .expect("serialize ToggleScreenWatcher");
+        assert_eq!(toggle["type"], "toggle_screen_watcher");
+        assert_eq!(toggle["enabled"], true);
+
+        let triage = serde_json::to_value(UiCommand::TriggerScreenTriage)
+            .expect("serialize TriggerScreenTriage");
+        assert_eq!(triage["type"], "trigger_screen_triage");
+
+        let ping = serde_json::to_value(UiCommand::PingMcu {
+            port: "/dev/cu.usbmodem1101".to_string(),
+        })
+        .expect("serialize PingMcu");
+        assert_eq!(ping["type"], "ping_mcu");
+        assert_eq!(ping["port"], "/dev/cu.usbmodem1101");
+
+        let set_pin = serde_json::to_value(UiCommand::SetMcuPin {
+            port: "/dev/cu.usbmodem1101".to_string(),
+            pin: 13,
+            high: true,
+        })
+        .expect("serialize SetMcuPin");
+        assert_eq!(set_pin["type"], "set_mcu_pin");
+        assert_eq!(set_pin["port"], "/dev/cu.usbmodem1101");
+        assert_eq!(set_pin["pin"], 13);
+        assert_eq!(set_pin["high"], true);
+
+        let roundtrip: UiCommand =
+            serde_json::from_value(set_pin).expect("deserialize SetMcuPin");
+        assert_eq!(
+            roundtrip,
+            UiCommand::SetMcuPin {
+                port: "/dev/cu.usbmodem1101".to_string(),
+                pin: 13,
+                high: true,
+            }
+        );
+    }
+
+    #[test]
+    fn ui_event_serializes_screen_watcher_and_mcu_ports_updated() {
+        let screen_ev = UiEvent::ScreenWatcherUpdated {
+            status: ScreenWatcherStatus {
+                enabled: true,
+                backend: "clef-flash".to_string(),
+                blocked_count: 3,
+                last_verdict: Some(crate::screen::ScreenTriageView {
+                    actionable: false,
+                    actionable_prob: 0.0,
+                    recommended_action: crate::screen::ScreenAction::NoAction,
+                    urgency_score: 0.0,
+                    app_name: ScrubbedText::from_static("1Password"),
+                    summary_label: ScrubbedText::from_static("1Password: blocked by privacy guard"),
+                    captured_at_ms: 1_700_000_000_000,
+                    latency_ms: 0,
+                    blocked_by_privacy: true,
+                }),
+            },
+        };
+        let screen_json =
+            serde_json::to_value(&screen_ev).expect("serialize ScreenWatcherUpdated");
+        assert_eq!(screen_json["type"], "screen_watcher_updated");
+        assert_eq!(screen_json["status"]["enabled"], true);
+        assert_eq!(screen_json["status"]["backend"], "clef-flash");
+        assert_eq!(screen_json["status"]["blockedCount"], 3);
+        assert_eq!(
+            screen_json["status"]["lastVerdict"]["blockedByPrivacy"],
+            true
+        );
+        assert_eq!(
+            screen_json["status"]["lastVerdict"]["recommendedAction"],
+            "no_action"
+        );
+
+        let mcu_ev = UiEvent::McuPortsUpdated {
+            ports: vec![McuPortView {
+                port: "/dev/cu.usbmodem1101".to_string(),
+                label: "cu.usbmodem1101".to_string(),
+                last_status: Some("pong".to_string()),
+                last_telemetry: Some(ScrubbedText::from_static("temp=23.5C")),
+            }],
+        };
+        let mcu_json = serde_json::to_value(&mcu_ev).expect("serialize McuPortsUpdated");
+        assert_eq!(mcu_json["type"], "mcu_ports_updated");
+        assert_eq!(mcu_json["ports"][0]["port"], "/dev/cu.usbmodem1101");
+        assert_eq!(mcu_json["ports"][0]["label"], "cu.usbmodem1101");
+        assert_eq!(mcu_json["ports"][0]["lastStatus"], "pong");
+        assert_eq!(mcu_json["ports"][0]["lastTelemetry"], "temp=23.5C");
     }
 }

@@ -3,4 +3,4 @@ import type { DeviceClass } from "./DeviceClass";
 import type { RoutePolicy } from "./RoutePolicy";
 import type { ThemePreset } from "./ThemePreset";
 
-export type UiCommand = { "type": "set_route", spokeId: string, route: RoutePolicy, } | { "type": "start_pair", class: DeviceClass, } | { "type": "pair_nearby", candidateId: string, name: string, } | { "type": "toggle_mic" } | { "type": "trigger_kill_switch" } | { "type": "reset_kill_switch" } | { "type": "set_theme", theme: ThemePreset, } | { "type": "broadcast_command", text: string, };
+export type UiCommand = { "type": "set_route", spokeId: string, route: RoutePolicy, } | { "type": "start_pair", class: DeviceClass, } | { "type": "pair_nearby", candidateId: string, name: string, } | { "type": "toggle_mic" } | { "type": "trigger_kill_switch" } | { "type": "reset_kill_switch" } | { "type": "set_theme", theme: ThemePreset, } | { "type": "broadcast_command", text: string, } | { "type": "toggle_screen_watcher", enabled: boolean, } | { "type": "trigger_screen_triage" } | { "type": "ping_mcu", port: string, } | { "type": "set_mcu_pin", port: string, pin: number, high: boolean, };

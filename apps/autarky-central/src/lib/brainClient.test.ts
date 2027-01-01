@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import type {
   DeviceCardView,
   DeviceClass,
+  McuPortView,
   NearbyCandidateView,
+  ScreenWatcherStatus,
   SessionSummaryView,
   ThemePreset,
   TurnSummary,
@@ -71,6 +73,32 @@ const SAMPLE_TURN: TurnSummary = {
   latencyMs: 42,
 };
 
+const SAMPLE_SCREEN_STATUS: ScreenWatcherStatus = {
+  enabled: true,
+  backend: "clef-flash",
+  blockedCount: 2,
+  lastVerdict: {
+    actionable: true,
+    actionableProb: 0.91,
+    recommendedAction: "notify_warning",
+    urgencyScore: 2.4,
+    appName: "Terminal",
+    summaryLabel: "Terminal: notify_warning (urgency 2.4)",
+    capturedAtMs: 1_700_000_000_000,
+    latencyMs: 148,
+    blockedByPrivacy: false,
+  },
+};
+
+const SAMPLE_MCU_PORTS: McuPortView[] = [
+  {
+    port: "/dev/cu.usbmodem1101",
+    label: "cu.usbmodem1101",
+    lastStatus: "pong",
+    lastTelemetry: "temp=23.5C",
+  },
+];
+
 const INVITE_URI_RE =
   /^evaristo:\/\/pair\?token=[^\s&]+&brain=100\.96\.0\.2:7421&exp=\d+&tier=(tier-a|tier-b|tier-c)&pk=[0-9a-f]{64}$/;
 
@@ -112,11 +140,29 @@ describe("isSnapshot", () => {
       recentTurns: [{ turnId: "not-a-number", transcript: "x", outcomeLabel: "y", latencyMs: 1 }],
     };
     expect(isSnapshot(badTurns)).toBe(false);
+
+    const badScreenWatcher = {
+      ...PREVIEW_SNAPSHOT,
+      screenWatcher: {
+        ...SAMPLE_SCREEN_STATUS,
+        lastVerdict: {
+          ...SAMPLE_SCREEN_STATUS.lastVerdict,
+          recommendedAction: "unknown_action",
+        },
+      },
+    };
+    expect(isSnapshot(badScreenWatcher)).toBe(false);
+
+    const badMcuPorts = {
+      ...PREVIEW_SNAPSHOT,
+      mcuPorts: [{ port: "/dev/cu.usbmodem1" }],
+    };
+    expect(isSnapshot(badMcuPorts)).toBe(false);
   });
 });
 
 describe("isUiEvent", () => {
-  test("accepts all 10 valid UiEvent variants", () => {
+  test("accepts all 12 valid UiEvent variants", () => {
     const validEvents: UiEvent[] = [
       { type: "library_updated", devices: [SAMPLE_CARD] },
       { type: "nearby_updated", candidates: [SAMPLE_CANDIDATE] },
@@ -149,6 +195,8 @@ describe("isUiEvent", () => {
       },
       { type: "theme_changed", theme: "everforest" },
       { type: "turn_recorded", turn: SAMPLE_TURN },
+      { type: "screen_watcher_updated", status: SAMPLE_SCREEN_STATUS },
+      { type: "mcu_ports_updated", ports: SAMPLE_MCU_PORTS },
       { type: "error", message: "pairing token expired" },
     ];
 
@@ -201,12 +249,14 @@ describe("isUiEvent", () => {
         turn: { ...SAMPLE_TURN, latencyMs: Number.NaN },
       }),
     ).toBe(false);
+    expect(isUiEvent({ type: "screen_watcher_updated", status: { enabled: true } })).toBe(false);
+    expect(isUiEvent({ type: "mcu_ports_updated", ports: [{ port: 123 }] })).toBe(false);
     expect(isUiEvent({ type: "error", message: 42 })).toBe(false);
   });
 });
 
 describe("applyUiEvent", () => {
-  test("updates state across all 10 UiEvent variants", () => {
+  test("updates state across all 12 UiEvent variants", () => {
     let state = makeState();
 
     state = applyUiEvent(state, { type: "library_updated", devices: [SAMPLE_CARD] }, "raspberry_pi");
@@ -286,6 +336,20 @@ describe("applyUiEvent", () => {
 
     state = applyUiEvent(state, { type: "turn_recorded", turn: SAMPLE_TURN }, "windows_pc");
     expect(state.snapshot.recentTurns[0]).toEqual(SAMPLE_TURN);
+
+    state = applyUiEvent(
+      state,
+      { type: "screen_watcher_updated", status: SAMPLE_SCREEN_STATUS },
+      "windows_pc",
+    );
+    expect(state.snapshot.screenWatcher).toEqual(SAMPLE_SCREEN_STATUS);
+
+    state = applyUiEvent(
+      state,
+      { type: "mcu_ports_updated", ports: SAMPLE_MCU_PORTS },
+      "windows_pc",
+    );
+    expect(state.snapshot.mcuPorts).toEqual(SAMPLE_MCU_PORTS);
 
     const beforeError = state;
     state = applyUiEvent(state, { type: "error", message: "boom" }, "windows_pc");
