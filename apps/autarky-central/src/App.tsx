@@ -5,7 +5,9 @@ import type {
   DeviceClass,
   DeviceDetailView,
   DeviceTier,
+  FleetIntent,
   RoutePolicy,
+  TaskId,
   ThemePreset,
   UiCommand,
 } from "./generated";
@@ -26,16 +28,19 @@ import {
   fetchDeviceDetail,
   loadStoredTheme,
   saveStoredTheme,
-  THEME_STORAGE_KEY,
+  themeStorageKeyForFleet,
   type BrainConnectionHandle,
   type FleetClientState,
 } from "./lib/brainClient";
 import {
+  INTENT_META,
   THEME_META,
   THEME_ORDER,
   TIER_META,
   TIER_ORDER,
 } from "./lib/catalog";
+
+const MAX_RECENT_NODE_TASKS = 20;
 
 interface ToastState {
   message: string;
@@ -72,12 +77,22 @@ export function App() {
   const [selectedDetail, setSelectedDetail] = useState<DeviceDetailView | null>(
     null,
   );
+  const [activeBatchTargets, setActiveBatchTargets] = useState<string[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const connectionRef = useRef<BrainConnectionHandle | null>(null);
   const pendingPairClassRef = useRef<DeviceClass>("linux_omarchy");
   const selectedDeviceIdRef = useRef<string | null>(null);
+  const libraryRef = useRef<readonly DeviceCardView[]>(client.snapshot.library);
+  const fleetIdRef = useRef<string>(client.snapshot.fleetId);
+  const modeRef = useRef(client.mode);
+  const secretPlaneRef = useRef(client.snapshot.secretPlane);
   const toastTimerRef = useRef<number | null>(null);
+
+  libraryRef.current = client.snapshot.library;
+  fleetIdRef.current = client.snapshot.fleetId;
+  modeRef.current = client.mode;
+  secretPlaneRef.current = client.snapshot.secretPlane;
 
   const showToast = useCallback(
     (message: string, tone: "info" | "error" = "info") => {
@@ -93,25 +108,100 @@ export function App() {
     [],
   );
 
+  const openDevice = useCallback(
+    (card: DeviceCardView) => {
+      setOpenCardMenuId(null);
+      selectedDeviceIdRef.current = card.id;
+      setSelectedDeviceId(card.id);
+      setSelectedDetail(null);
+      void fetchDeviceDetail(
+        modeRef.current,
+        card,
+        secretPlaneRef.current,
+      ).then((detail) => {
+        if (selectedDeviceIdRef.current === detail.card.id) {
+          setSelectedDetail(detail);
+        }
+      });
+    },
+    [],
+  );
+
+  const openDeviceById = useCallback(
+    (spokeId: string) => {
+      const target = libraryRef.current.find((card) => card.id === spokeId);
+      if (target) {
+        openDevice(target);
+      }
+    },
+    [openDevice],
+  );
+
   useEffect(() => {
     const handle = connectBrainClient({
       onLiveSnapshot: (snapshot) => {
+        libraryRef.current = snapshot.library;
+        fleetIdRef.current = snapshot.fleetId;
+        secretPlaneRef.current = snapshot.secretPlane;
         setClient((prev) => ({
           ...prev,
           snapshot,
         }));
       },
       onEvent: (event) => {
+        if (event.type === "library_updated") {
+          libraryRef.current = event.devices;
+        }
         setClient((prev) =>
           applyUiEvent(prev, event, pendingPairClassRef.current),
         );
         if (event.type === "theme_changed") {
-          saveStoredTheme(event.theme);
+          saveStoredTheme(event.theme, fleetIdRef.current);
+        } else if (event.type === "fleet_dispatch_planned") {
+          setActiveBatchTargets(event.targetSpokes);
+          if (event.focusSheet !== null) {
+            const alreadyViewingTarget =
+              selectedDeviceIdRef.current !== null &&
+              event.targetSpokes.includes(selectedDeviceIdRef.current);
+            if (!alreadyViewingTarget) {
+              const targetCard = libraryRef.current.find(
+                (card) => card.id === event.focusSheet,
+              );
+              if (targetCard) {
+                setActiveTab("library");
+                openDevice(targetCard);
+              }
+            }
+          }
+        } else if (event.type === "node_task_updated") {
+          if (selectedDeviceIdRef.current === event.spokeId) {
+            setSelectedDetail((prev) => {
+              if (!prev || prev.card.id !== event.spokeId) {
+                return prev;
+              }
+              const nextRecentTasks = [
+                event.task,
+                ...prev.recentTasks.filter(
+                  (task) => task.taskId !== event.task.taskId,
+                ),
+              ].slice(0, MAX_RECENT_NODE_TASKS);
+              return {
+                ...prev,
+                card: {
+                  ...prev.card,
+                  evaristoActive: event.summary.busy,
+                  evaristo: event.summary,
+                },
+                recentTasks: nextRecentTasks,
+              };
+            });
+          }
         } else if (event.type === "error") {
           showToast(event.message, "error");
         }
       },
       onMode: (mode) => {
+        modeRef.current = mode;
         setClient((prev) => ({
           ...prev,
           mode,
@@ -126,14 +216,14 @@ export function App() {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [showToast]);
+  }, [openDevice, showToast]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== THEME_STORAGE_KEY) {
+      if (event.key !== themeStorageKeyForFleet(fleetIdRef.current)) {
         return;
       }
-      const nextTheme = loadStoredTheme();
+      const nextTheme = loadStoredTheme(fleetIdRef.current);
       if (!nextTheme) {
         return;
       }
@@ -153,7 +243,7 @@ export function App() {
         pendingPairClassRef.current = command.class;
       }
       if (command.type === "set_theme") {
-        saveStoredTheme(command.theme);
+        saveStoredTheme(command.theme, fleetIdRef.current);
       }
       if (client.mode === "live") {
         connectionRef.current?.send(command);
@@ -199,23 +289,6 @@ export function App() {
     setSelectedDeviceId(null);
     setSelectedDetail(null);
   }, []);
-
-  const openDevice = useCallback(
-    (card: DeviceCardView) => {
-      setOpenCardMenuId(null);
-      selectedDeviceIdRef.current = card.id;
-      setSelectedDeviceId(card.id);
-      setSelectedDetail(null);
-      void fetchDeviceDetail(client.mode, card, client.snapshot.secretPlane).then(
-        (detail) => {
-          if (selectedDeviceIdRef.current === detail.card.id) {
-            setSelectedDetail(detail);
-          }
-        },
-      );
-    },
-    [client.mode, client.snapshot.secretPlane],
-  );
 
   const activeDeviceCard = useMemo(
     () =>
@@ -292,6 +365,74 @@ export function App() {
     [dispatchCommand, showToast],
   );
 
+  const batchTargetCards = useMemo(() => {
+    const byId = new Map(client.snapshot.library.map((card) => [card.id, card]));
+    return activeBatchTargets
+      .map((id) => byId.get(id))
+      .filter((card): card is DeviceCardView => card !== undefined);
+  }, [activeBatchTargets, client.snapshot.library]);
+
+  const handleDispatchTask = useCallback(
+    (spokeId: string, intent: FleetIntent, instruction: string | null) => {
+      if (client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Reset kill-switch to run tasks.", "error");
+        return;
+      }
+      if (client.mode !== "live") {
+        showToast(
+          `Preview mode. Connect to a live Brain to run ${INTENT_META[intent].label} on ${spokeId}.`,
+        );
+        return;
+      }
+      dispatchCommand({
+        type: "dispatch_node_task",
+        spokeId,
+        intent,
+        instruction,
+      });
+      showToast(`${INTENT_META[intent].label} queued on ${spokeId}.`);
+    },
+    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handleSubmitNodePrompt = useCallback(
+    (spokeId: string, text: string) => {
+      if (client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Reset kill-switch to send tasks.", "error");
+        return;
+      }
+      if (client.mode !== "live") {
+        showToast(
+          `Preview mode. Connect to a live Brain to dispatch directly to ${spokeId}.`,
+        );
+        return;
+      }
+      dispatchCommand({
+        type: "broadcast_command",
+        text,
+        targetSpoke: spokeId,
+      });
+      showToast(`Task sent to ${spokeId}.`);
+    },
+    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handleCancelTask = useCallback(
+    (spokeId: string, taskId: TaskId) => {
+      if (client.mode !== "live") {
+        showToast(`Preview mode. Connect to a live Brain to cancel tasks on ${spokeId}.`);
+        return;
+      }
+      dispatchCommand({
+        type: "cancel_node_task",
+        spokeId,
+        taskId,
+      });
+      showToast(`Cancel requested for task #${taskId} on ${spokeId}.`);
+    },
+    [client.mode, dispatchCommand, showToast],
+  );
+
   const handleTriggerCapability = useCallback(
     (spokeId: string, capability: CapabilityAction) => {
       if (capability === "orca_sessions") {
@@ -302,26 +443,10 @@ export function App() {
         return;
       }
       if (capability === "screen_share") {
-        setOpenCardMenuId(null);
-        closeDevice();
-        setSessionSpokeFilter(null);
-        setActiveTab("sessions");
-        if (client.snapshot.killSwitch.halted) {
-          showToast("Fleet is halted. Reset kill-switch to triage.", "error");
-        } else if (client.mode !== "live") {
-          showToast("Preview mode. Connect to a live Brain to run screen triage.");
-        } else {
-          dispatchCommand({
-            type: "dispatch_node_task",
-            spokeId,
-            intent: "screen_triage",
-            instruction: null,
-          });
-          showToast("Clef-Flash screen triage requested.");
-        }
+        handleDispatchTask(spokeId, "screen_triage", null);
       }
     },
-    [client.mode, client.snapshot.killSwitch.halted, closeDevice, dispatchCommand, showToast],
+    [closeDevice, handleDispatchTask],
   );
 
   const handleSelectTierFilter = useCallback((tier: DeviceTier | "all") => {
@@ -434,6 +559,8 @@ export function App() {
   return (
     <div className="app-shell" data-theme={client.snapshot.theme}>
       <TopBar
+        fleetId={client.snapshot.fleetId}
+        library={client.snapshot.library}
         mode={client.mode}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
@@ -448,7 +575,11 @@ export function App() {
         onToggleKillSwitch={handleToggleKillSwitch}
         onBroadcast={(text) => {
           dispatchCommand({ type: "broadcast_command", text, targetSpoke: null });
-          showToast(`Broadcast sent: ${text}`);
+          showToast(
+            client.mode === "live"
+              ? `Dispatching: ${text}`
+              : `Preview mode. Recorded turn: ${text}`,
+          );
         }}
       />
 
@@ -531,6 +662,7 @@ export function App() {
                     key={card.id}
                     card={card}
                     shortcutIndex={index < 9 ? index + 1 : null}
+                    isBatchTarget={activeBatchTargets.includes(card.id)}
                     viewMode={viewMode}
                     menuOpen={openCardMenuId === card.id}
                     onMenuOpenChange={(open) =>
@@ -672,10 +804,15 @@ export function App() {
       {activeDeviceDetail && (
         <DeviceSheet
           detail={activeDeviceDetail}
+          batchTargets={batchTargetCards}
           halted={client.snapshot.killSwitch.halted}
           onClose={closeDevice}
+          onSwitchNode={openDeviceById}
           onSetRoute={handleSetRoute}
           onTriggerCapability={handleTriggerCapability}
+          onDispatchTask={handleDispatchTask}
+          onSubmitNodePrompt={handleSubmitNodePrompt}
+          onCancelTask={handleCancelTask}
         />
       )}
 

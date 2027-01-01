@@ -58,18 +58,24 @@ export interface FleetClientState {
 
 export const THEME_STORAGE_KEY = "autarky-central.theme";
 
-export function loadStoredTheme(): ThemePreset | null {
+export function themeStorageKeyForFleet(fleetId: string = "default"): string {
+  return `autarky_theme_${fleetId}`;
+}
+
+export function loadStoredTheme(fleetId: string = "default"): ThemePreset | null {
   try {
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(themeStorageKeyForFleet(fleetId)) ??
+      (fleetId === "default" ? window.localStorage.getItem(THEME_STORAGE_KEY) : null);
     return THEME_ORDER.find((preset) => preset === raw) ?? null;
   } catch {
     return null;
   }
 }
 
-export function saveStoredTheme(theme: ThemePreset): void {
+export function saveStoredTheme(theme: ThemePreset, fleetId: string = "default"): void {
   try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    window.localStorage.setItem(themeStorageKeyForFleet(fleetId), theme);
   } catch {
     return;
   }
@@ -660,7 +666,7 @@ export function applyLocalCommand(
 ): FleetClientState {
   switch (command.type) {
     case "set_theme":
-      saveStoredTheme(command.theme);
+      saveStoredTheme(command.theme, state.snapshot.fleetId);
       return {
         ...state,
         snapshot: { ...state.snapshot, theme: command.theme },

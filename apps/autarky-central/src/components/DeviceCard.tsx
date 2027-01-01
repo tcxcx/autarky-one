@@ -2,7 +2,9 @@ import { useEffect, useRef } from "react";
 import type { DeviceCardView } from "../generated";
 import {
   CLASS_META,
+  INTENT_META,
   routePolicyShortLabel,
+  TASK_STATUS_META,
   transportTone,
 } from "../lib/catalog";
 import { DeviceIllustration } from "./DeviceIllustration";
@@ -12,6 +14,7 @@ import type { ViewMode } from "./TopBar";
 interface DeviceCardProps {
   card: DeviceCardView;
   shortcutIndex: number | null;
+  isBatchTarget: boolean;
   viewMode: ViewMode;
   menuOpen: boolean;
   onMenuOpenChange: (open: boolean) => void;
@@ -21,9 +24,53 @@ interface DeviceCardProps {
   onCopyEndpoint: (endpoint: string) => void;
 }
 
+function WorkerStatusBadge({
+  card,
+  compact,
+}: {
+  card: DeviceCardView;
+  compact: boolean;
+}) {
+  const { activeTask, lastCompletedTask, queuedCount } = card.evaristo;
+  if (activeTask) {
+    const intentLabel = compact
+      ? INTENT_META[activeTask.intent].shortLabel
+      : INTENT_META[activeTask.intent].label;
+    const verb = activeTask.status === "queued" ? "Queued" : "Running";
+    const queueSuffix = queuedCount > 0 ? ` +${queuedCount}` : "";
+    return (
+      <span
+        className="badge"
+        data-tone={activeTask.status === "queued" ? "info" : "accent"}
+      >
+        {verb}: {intentLabel}
+        {queueSuffix}
+      </span>
+    );
+  }
+  if (lastCompletedTask) {
+    const statusMeta = TASK_STATUS_META[lastCompletedTask.status];
+    const intentLabel = INTENT_META[lastCompletedTask.intent].shortLabel;
+    return (
+      <span className="badge" data-tone={statusMeta.tone}>
+        {intentLabel}: {statusMeta.label}
+      </span>
+    );
+  }
+  if (card.evaristoActive && card.online) {
+    return (
+      <span className="badge" data-tone="ok">
+        {compact ? "Evaristo" : "Evaristo active"}
+      </span>
+    );
+  }
+  return null;
+}
+
 export function DeviceCard({
   card,
   shortcutIndex,
+  isBatchTarget,
   viewMode,
   menuOpen,
   onMenuOpenChange,
@@ -120,10 +167,16 @@ export function DeviceCard({
     </div>
   );
 
+  const activePreviewText = card.evaristo.activeTask
+    ? (card.evaristo.activeTask.summary?.trim() ||
+        card.evaristo.activeTask.instruction.trim())
+    : "";
+
   if (viewMode === "list") {
     return (
       <div
         className="device-row"
+        data-batch-target={isBatchTarget ? "true" : undefined}
         role="button"
         tabIndex={0}
         onClick={handleCardClick}
@@ -148,6 +201,9 @@ export function DeviceCard({
             <span className="device-name" style={{ fontSize: "14px" }}>
               {card.name}
             </span>
+            {card.ordinal !== null && (
+              <span className="ordinal-tag">#{card.ordinal}</span>
+            )}
           </div>
           <div className="device-class-label">{classMeta.shortLabel}</div>
         </div>
@@ -172,11 +228,7 @@ export function DeviceCard({
               {card.activeOrcaSessions} Orca
             </span>
           )}
-          {card.evaristoActive && (
-            <span className="badge" data-tone="ok">
-              Evaristo
-            </span>
-          )}
+          <WorkerStatusBadge card={card} compact />
         </div>
 
         <div className="card-controls">
@@ -205,6 +257,7 @@ export function DeviceCard({
     <div
       className="device-card"
       data-offline={!card.online}
+      data-batch-target={isBatchTarget ? "true" : undefined}
       role="button"
       tabIndex={0}
       onClick={handleCardClick}
@@ -224,6 +277,9 @@ export function DeviceCard({
                 data-pulse={card.evaristoActive && card.online}
               />
               <h2 className="device-name">{card.name}</h2>
+              {card.ordinal !== null && (
+                <span className="ordinal-tag">#{card.ordinal}</span>
+              )}
             </div>
             <div className="device-class-label">
               {classMeta.label} · {routePolicyShortLabel(card.routePolicy)}
@@ -256,6 +312,12 @@ export function DeviceCard({
         {card.localHost && <span className="mono-tag">{card.localHost}</span>}
       </div>
 
+      {activePreviewText.length > 0 && (
+        <div className="worker-preview" title={activePreviewText}>
+          {activePreviewText}
+        </div>
+      )}
+
       <div className="device-card-footer">
         <div className="badge-cluster">
           <span className="badge" data-tone={tone}>
@@ -267,11 +329,7 @@ export function DeviceCard({
               {card.activeOrcaSessions === 1 ? "session" : "sessions"}
             </span>
           )}
-          {card.evaristoActive && card.online && (
-            <span className="badge" data-tone="ok">
-              Evaristo active
-            </span>
-          )}
+          <WorkerStatusBadge card={card} compact={false} />
         </div>
         <span className="latency-pill">
           {card.latencyMs !== null
