@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type {
   DeviceCardView,
   DeviceClass,
+  DeviceDetailView,
   McuPortView,
   NearbyCandidateView,
   NodeTaskView,
@@ -9,6 +10,7 @@ import type {
   SessionSummaryView,
   ThemePreset,
   TurnSummary,
+  UiCommand,
   UiEvent,
 } from "../generated";
 import {
@@ -911,5 +913,178 @@ describe("mergeRecentTasks", () => {
     expect(isEvaristoSummaryNewer(liveCompleted, staleHttpQueued)).toBe(true);
     expect(isEvaristoSummaryNewer(staleHttpQueued, liveCompleted)).toBe(false);
     expect(isEvaristoSummaryNewer(liveCompleted, liveCompleted)).toBe(false);
+  });
+});
+
+describe("phase 4 desktop contracts", () => {
+  const sampleDetail: DeviceDetailView = {
+    card: SAMPLE_CARD,
+    osSummary: "macOS 15",
+    chipSummary: "M4 Pro",
+    loadPct: 12,
+    batteryPct: 100,
+    capabilities: ["screen_share"],
+    secretHealth: [],
+    dualBootPair: null,
+    recentTasks: [SAMPLE_TASK],
+    securityFooter: "Secured",
+    sessionBootId: "boot-001",
+    displays: [
+      {
+        displayId: 3,
+        name: "External",
+        isPrimary: false,
+        bounds: { x: -1050, y: -1050, width: 1050, height: 1680 },
+        pixelWidth: 1050,
+        pixelHeight: 1680,
+        scaleFactor: 1.0,
+        refreshHz: 60,
+      },
+    ],
+    permissions: {
+      screenRecording: "granted",
+      accessibility: "granted",
+      postInput: "granted",
+      listenInput: "denied",
+      portalRemoteDesktop: "not_applicable",
+      elevatedUipiRestricted: false,
+      secureEventInputActive: false,
+    },
+    canCaptureScreen: true,
+    canInjectInput: true,
+    canRenderOverlay: true,
+    keyboardLayout: "US",
+  };
+
+  test("accepts capabilities_updated, overlays_cleared, desktop_control, and new statuses", () => {
+    expect(
+      isUiEvent({
+        type: "capabilities_updated",
+        spokeId: "edge-pi-02",
+        detail: sampleDetail,
+      }),
+    ).toBe(true);
+    expect(
+      isUiEvent({
+        type: "overlays_cleared",
+        spokeId: "edge-pi-02",
+        displayId: 3,
+      }),
+    ).toBe(true);
+    expect(
+      isUiEvent({
+        type: "overlays_cleared",
+        spokeId: "edge-pi-02",
+        displayId: null,
+      }),
+    ).toBe(true);
+
+    for (const status of ["paused", "paused_by_user_takeover", "awaiting_consent"] as const) {
+      const task: NodeTaskView = {
+        ...SAMPLE_TASK,
+        intent: "desktop_control",
+        status,
+        targetDisplay: 3,
+        currentStep: 1,
+        recentSteps: [
+          {
+            stepIdx: 0,
+            actionSummary: "click button",
+            fingerprintHex: "deadbeef",
+            verified: true,
+            postFrameSha256Hex: "a".repeat(64),
+            executedAtMs: 1_700_000_000_010,
+          },
+        ],
+      };
+      expect(
+        isUiEvent({
+          type: "node_task_updated",
+          spokeId: "edge-pi-02",
+          summary: {
+            busy: true,
+            queuedCount: 0,
+            activeTask: task,
+            lastCompletedTask: null,
+            lastScreenVerdict: null,
+          },
+          task,
+        }),
+      ).toBe(true);
+    }
+
+    const baseState = makeState();
+    const commands: UiCommand[] = [
+      {
+        type: "start_desktop_task",
+        target: { spokeId: "edge-pi-02", displayId: 3, sessionBootId: "boot-001" },
+        instruction: "open terminal",
+      },
+      { type: "pause_node_task", spokeId: "edge-pi-02", taskId: 7 },
+      { type: "resume_node_task", spokeId: "edge-pi-02", taskId: 7 },
+      {
+        type: "steer_node_task",
+        spokeId: "edge-pi-02",
+        taskId: 7,
+        correction: "use left window",
+      },
+      {
+        type: "resolve_consent",
+        spokeId: "edge-pi-02",
+        taskId: 7,
+        consentId: 1,
+        decision: "approve",
+      },
+      { type: "clear_overlays", spokeId: "edge-pi-02", displayId: 3 },
+    ];
+    for (const cmd of commands) {
+      expect(applyLocalCommand(baseState, cmd)).toEqual(baseState);
+    }
+  });
+
+  test("rejects malformed recentSteps, displays, and permissions payloads", () => {
+    const badStepsTask = {
+      ...SAMPLE_TASK,
+      recentSteps: [{ stepIdx: "zero" }],
+    };
+    expect(
+      isUiEvent({
+        type: "node_task_updated",
+        spokeId: "edge-pi-02",
+        summary: {
+          busy: true,
+          queuedCount: 0,
+          activeTask: badStepsTask,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
+        task: badStepsTask,
+      }),
+    ).toBe(false);
+
+    expect(
+      isUiEvent({
+        type: "capabilities_updated",
+        spokeId: "edge-pi-02",
+        detail: {
+          ...sampleDetail,
+          displays: [{ displayId: "bad" }],
+        },
+      }),
+    ).toBe(false);
+
+    expect(
+      isUiEvent({
+        type: "capabilities_updated",
+        spokeId: "edge-pi-02",
+        detail: {
+          ...sampleDetail,
+          permissions: {
+            ...sampleDetail.permissions,
+            screenRecording: "maybe",
+          },
+        },
+      }),
+    ).toBe(false);
   });
 });

@@ -306,6 +306,88 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
+const PERMISSION_STATE_SET = new Set<string>([
+  "granted",
+  "denied",
+  "not_applicable",
+  "unknown",
+]);
+
+function isGlobalCgRect(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isFiniteNumber(value.x) &&
+    isFiniteNumber(value.y) &&
+    isFiniteNumber(value.width) &&
+    isFiniteNumber(value.height)
+  );
+}
+
+function isDesktopTarget(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    typeof value.spokeId === "string" &&
+    isFiniteNumber(value.displayId) &&
+    typeof value.sessionBootId === "string"
+  );
+}
+
+function isDisplayDescriptor(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isFiniteNumber(value.displayId) &&
+    typeof value.name === "string" &&
+    typeof value.isPrimary === "boolean" &&
+    isGlobalCgRect(value.bounds) &&
+    isFiniteNumber(value.pixelWidth) &&
+    isFiniteNumber(value.pixelHeight) &&
+    isFiniteNumber(value.scaleFactor) &&
+    isNullableNumber(value.refreshHz)
+  );
+}
+
+function isPermissionState(value: unknown): boolean {
+  return typeof value === "string" && PERMISSION_STATE_SET.has(value);
+}
+
+function isPermissionPosture(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isPermissionState(value.screenRecording) &&
+    isPermissionState(value.accessibility) &&
+    isPermissionState(value.postInput) &&
+    isPermissionState(value.listenInput) &&
+    isPermissionState(value.portalRemoteDesktop) &&
+    typeof value.elevatedUipiRestricted === "boolean" &&
+    typeof value.secureEventInputActive === "boolean"
+  );
+}
+
+function isPendingConsentView(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isFiniteNumber(value.consentId) &&
+    isDesktopTarget(value.target) &&
+    typeof value.actionSummary === "string" &&
+    typeof value.riskReason === "string" &&
+    isFiniteNumber(value.frameSeq) &&
+    isFiniteNumber(value.requestedAtMs) &&
+    isFiniteNumber(value.expiresAtMs)
+  );
+}
+
+function isStepRecord(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    isFiniteNumber(value.stepIdx) &&
+    typeof value.actionSummary === "string" &&
+    typeof value.fingerprintHex === "string" &&
+    typeof value.verified === "boolean" &&
+    isNullableString(value.postFrameSha256Hex) &&
+    isFiniteNumber(value.executedAtMs)
+  );
+}
+
 function isNodeTaskView(value: unknown): value is NodeTaskView {
   if (!isObject(value)) {
     return false;
@@ -326,7 +408,12 @@ function isNodeTaskView(value: unknown): value is NodeTaskView {
     isNullableString(value.summary) &&
     isFiniteNumber(value.startedAtMs) &&
     isFiniteNumber(value.updatedAtMs) &&
-    isNullableNumber(value.latencyMs)
+    isNullableNumber(value.latencyMs) &&
+    isNullableNumber(value.targetDisplay) &&
+    isNullableNumber(value.currentStep) &&
+    (value.pendingConsent === null || isPendingConsentView(value.pendingConsent)) &&
+    Array.isArray(value.recentSteps) &&
+    value.recentSteps.every(isStepRecord)
   );
 }
 
@@ -615,7 +702,8 @@ function isDeviceDetail(value: unknown): value is DeviceDetailView {
     typeof value.securityFooter === "string" &&
     isNullableString(value.sessionBootId) &&
     Array.isArray(value.displays) &&
-    isObject(value.permissions) &&
+    value.displays.every(isDisplayDescriptor) &&
+    isPermissionPosture(value.permissions) &&
     typeof value.canCaptureScreen === "boolean" &&
     typeof value.canInjectInput === "boolean" &&
     typeof value.canRenderOverlay === "boolean" &&

@@ -640,8 +640,15 @@ impl SecretRedactor {
         ) {
             return CaptureRedactionOutcome::Blocked { matched_rule };
         }
+        if let Some(tf) = audit.transform {
+            if tf.validate().is_err() || tf.encoded_width != width || tf.encoded_height != height {
+                return CaptureRedactionOutcome::Blocked {
+                    matched_rule: "invalid_transform".to_string(),
+                };
+            }
+        }
         for win in audit.visible_windows {
-            if win.layer < 0 || !win.alpha.is_finite() || win.alpha <= 0.0 {
+            if win.layer < 0 || (win.alpha.is_finite() && win.alpha <= 0.0) {
                 continue;
             }
             if BlockedAppSet::is_os_auth_sheet(&win.owner_name, win.bundle_id.as_deref()) {
@@ -665,6 +672,9 @@ impl SecretRedactor {
                 )
             };
             if let Some(matched_rule) = matched {
+                if !win.bounds.is_valid() {
+                    return CaptureRedactionOutcome::Blocked { matched_rule };
+                }
                 let Some(transform) = audit.transform else {
                     return CaptureRedactionOutcome::Blocked { matched_rule };
                 };
@@ -1134,6 +1144,156 @@ mod tests {
         };
         assert!(matches!(
             redactor.redact_window_capture(&with_auth, 1000, 500, vec![1], 0),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        let halves = [
+            RedactedRegion {
+                rect: CapturePixelRect {
+                    x: 100,
+                    y: 100,
+                    width: 100,
+                    height: 150,
+                },
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            },
+            RedactedRegion {
+                rect: CapturePixelRect {
+                    x: 200,
+                    y: 100,
+                    width: 100,
+                    height: 150,
+                },
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            },
+        ];
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &CaptureAuditInput {
+                    redacted_regions: &halves,
+                    ..uncovered
+                },
+                1000,
+                500,
+                vec![1],
+                0,
+            ),
+            CaptureRedactionOutcome::Allowed(_)
+        ));
+
+        let gap_halves = [
+            RedactedRegion {
+                rect: CapturePixelRect {
+                    x: 100,
+                    y: 100,
+                    width: 99,
+                    height: 150,
+                },
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            },
+            RedactedRegion {
+                rect: CapturePixelRect {
+                    x: 200,
+                    y: 100,
+                    width: 100,
+                    height: 150,
+                },
+                matched_rule: "bundle:com.1password.1password".to_string(),
+            },
+        ];
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &CaptureAuditInput {
+                    redacted_regions: &gap_halves,
+                    ..uncovered
+                },
+                1000,
+                500,
+                vec![1],
+                0,
+            ),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        assert!(matches!(
+            redactor.redact_window_capture(&covered, 999, 500, vec![1], 0),
+            CaptureRedactionOutcome::Blocked {
+                ref matched_rule
+            } if matched_rule == "invalid_transform"
+        ));
+
+        let mut bad_tf = tf;
+        bad_tf.content_rect_in_encoded.width = f64::NAN;
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &CaptureAuditInput {
+                    transform: Some(&bad_tf),
+                    ..covered
+                },
+                1000,
+                500,
+                vec![1],
+                0,
+            ),
+            CaptureRedactionOutcome::Blocked {
+                ref matched_rule
+            } if matched_rule == "invalid_transform"
+        ));
+
+        let nan_alpha_win = VisibleWindowInfo {
+            alpha: f32::NAN,
+            ..blocked_win.clone()
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &CaptureAuditInput {
+                    visible_windows: &[nan_alpha_win],
+                    redacted_regions: &[],
+                    ..uncovered
+                },
+                1000,
+                500,
+                vec![1],
+                0,
+            ),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        let bad_bounds_win = VisibleWindowInfo {
+            bounds: GlobalCgRect {
+                x: f64::INFINITY,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            ..blocked_win.clone()
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(
+                &CaptureAuditInput {
+                    visible_windows: &[bad_bounds_win],
+                    ..covered
+                },
+                1000,
+                500,
+                vec![1],
+                0,
+            ),
+            CaptureRedactionOutcome::Blocked { .. }
+        ));
+
+        let active_auth_no_bid = CaptureAuditInput {
+            active_process: "coreautha",
+            active_bundle_id: None,
+            active_window_title: "Auth",
+            private_browsing: false,
+            visible_windows: &[],
+            transform: Some(&tf),
+            redacted_regions: &[],
+            budget: FrameBudget::DesktopObservation,
+        };
+        assert!(matches!(
+            redactor.redact_window_capture(&active_auth_no_bid, 1000, 500, vec![1], 0),
             CaptureRedactionOutcome::Blocked { .. }
         ));
     }

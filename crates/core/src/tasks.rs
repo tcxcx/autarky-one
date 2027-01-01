@@ -99,7 +99,7 @@ pub struct TaskCheckpoint {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPersistedStepRecord {
     step_idx: u16,
     action_summary: String,
@@ -110,14 +110,14 @@ struct RawPersistedStepRecord {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPersistedTaskCorrection {
     text: String,
     at_ms: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPersistedCheckpoint {
     task_id: TaskId,
     target: DesktopTarget,
@@ -128,14 +128,28 @@ struct RawPersistedCheckpoint {
     updated_at_ms: u64,
 }
 
+fn is_valid_hex(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl TaskCheckpoint {
     pub fn from_persisted_json(
         raw: &str,
         redactor: &SecretRedactor,
     ) -> Result<Self, serde_json::Error> {
         let parsed: RawPersistedCheckpoint = serde_json::from_str(raw)?;
+        for step in &parsed.completed_steps {
+            if !is_valid_hex(&step.fingerprint_hex) || step.fingerprint_hex.len() > 128 {
+                return Err(serde::de::Error::custom("invalid step fingerprint_hex"));
+            }
+            if let Some(sha) = &step.post_frame_sha256_hex {
+                if sha.len() != 64 || !is_valid_hex(sha) {
+                    return Err(serde::de::Error::custom("invalid step post_frame_sha256_hex"));
+                }
+            }
+        }
         let status = match parsed.status {
-            NodeTaskStatus::Running => NodeTaskStatus::Paused,
+            NodeTaskStatus::Running | NodeTaskStatus::AwaitingConsent => NodeTaskStatus::Paused,
             other => other,
         };
         Ok(Self {
@@ -285,6 +299,34 @@ mod tests {
         assert!(!checkpoint.goal.as_str().contains("eyJ.supersecret"));
         assert!(!checkpoint.completed_steps[0].action_summary.as_str().contains("ops_tok123"));
         assert!(!checkpoint.corrections[0].text.as_str().contains("op_xyz987"));
+
+        let awaiting_raw = raw.replace("\"status\":\"running\"", "\"status\":\"awaiting_consent\"");
+        let awaiting_cp =
+            TaskCheckpoint::from_persisted_json(&awaiting_raw, &redactor).expect("awaiting cp");
+        assert_eq!(awaiting_cp.status, NodeTaskStatus::Paused);
+
+        let extra_field = raw.replace("\"updatedAtMs\":600", "\"extra\":1,\"updatedAtMs\":600");
+        assert!(TaskCheckpoint::from_persisted_json(&extra_field, &redactor).is_err());
+
+        let bad_fp = raw.replace("\"fingerprintHex\":\"abcd\"", "\"fingerprintHex\":\"not-hex!\"");
+        assert!(TaskCheckpoint::from_persisted_json(&bad_fp, &redactor).is_err());
+
+        let bad_sha = raw.replace(
+            "\"postFrameSha256Hex\":null",
+            "\"postFrameSha256Hex\":\"abcd\"",
+        );
+        assert!(TaskCheckpoint::from_persisted_json(&bad_sha, &redactor).is_err());
+
+        let good_sha_hex = "a".repeat(64);
+        let good_sha = raw.replace(
+            "\"postFrameSha256Hex\":null",
+            &format!("\"postFrameSha256Hex\":\"{good_sha_hex}\""),
+        );
+        let good_cp = TaskCheckpoint::from_persisted_json(&good_sha, &redactor).expect("valid sha");
+        assert_eq!(
+            good_cp.completed_steps[0].post_frame_sha256_hex.as_deref(),
+            Some(good_sha_hex.as_str())
+        );
     }
 
     #[test]
