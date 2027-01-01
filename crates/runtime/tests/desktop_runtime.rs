@@ -1083,6 +1083,313 @@ async fn mesh_desktop_executor_rejects_corrupt_and_mismatched_sof_jpeg_before_re
     drop(mesh_handle);
 }
 
+#[tokio::test]
+async fn mid_session_display_unplug_returns_display_unavailable_without_fallback() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, mut target) = make_session(host.clone(), ks);
+    target.display_id = DisplayId(3);
+
+    let initial = session
+        .observe_display(&target, None, 960, 540)
+        .await
+        .expect("initial observe on display 3");
+    assert_eq!(initial.meta.target.display_id, DisplayId(3));
+    assert_eq!(host.captures().len(), 1);
+
+    host.with_state(|s| {
+        s.displays.retain(|d| d.display_id != DisplayId(3));
+    });
+
+    let err = session
+        .observe_display(&target, None, 960, 540)
+        .await
+        .expect_err("unplugged display must fail closed");
+    assert_eq!(
+        err,
+        autarky_core::desktop::ActionError::DisplayUnavailable {
+            display_id: DisplayId(3),
+        }
+    );
+    assert_eq!(
+        session.inspect_focus(&target),
+        Err(autarky_core::desktop::ActionError::DisplayUnavailable {
+            display_id: DisplayId(3),
+        })
+    );
+    assert_eq!(
+        session
+            .execute_action(
+                &target,
+                DesktopAction::MovePointer {
+                    point: GlobalCgPoint { x: 10.0, y: 10.0 },
+                },
+            )
+            .await,
+        Err(autarky_core::desktop::ActionError::DisplayUnavailable {
+            display_id: DisplayId(3),
+        })
+    );
+    assert_eq!(host.captures().len(), 1);
+}
+
+#[tokio::test]
+async fn non_us_keyboard_layout_metadata_and_modifier_chords() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, target) = make_session(host.clone(), ks);
+
+    for layout in [
+        "com.apple.keylayout.Spanish-ISO",
+        "com.apple.keylayout.French",
+    ] {
+        host.with_state(|s| {
+            s.keyboard_layout = Some(layout.to_string());
+        });
+        let caps = session.probe_capabilities();
+        assert_eq!(caps.keyboard_layout.as_deref(), Some(layout));
+    }
+
+    let cmd_shift = KeyModifiers {
+        command: true,
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    let ctrl_alt = KeyModifiers {
+        control: true,
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    let literal = "¡Acción rápida café 🚀!";
+
+    let r1 = session
+        .execute_action(
+            &target,
+            DesktopAction::KeyPress {
+                key: NamedKey::KeyZ,
+                modifiers: cmd_shift,
+            },
+        )
+        .await
+        .expect("cmd+shift+z");
+    assert!(r1.ok);
+
+    let r2 = session
+        .execute_action(
+            &target,
+            DesktopAction::KeyPress {
+                key: NamedKey::KeyC,
+                modifiers: ctrl_alt,
+            },
+        )
+        .await
+        .expect("ctrl+alt+c");
+    assert!(r2.ok);
+
+    let r3 = session
+        .execute_action(
+            &target,
+            DesktopAction::TypeText {
+                text: literal.to_string(),
+            },
+        )
+        .await
+        .expect("unicode type text");
+    assert!(r3.ok);
+
+    let events = host.events();
+    assert_eq!(
+        &events[..4],
+        &[
+            FakeInputEvent::Key {
+                key: NamedKey::KeyZ,
+                modifiers: cmd_shift,
+                is_down: true,
+            },
+            FakeInputEvent::Key {
+                key: NamedKey::KeyZ,
+                modifiers: KeyModifiers::default(),
+                is_down: false,
+            },
+            FakeInputEvent::Key {
+                key: NamedKey::KeyC,
+                modifiers: ctrl_alt,
+                is_down: true,
+            },
+            FakeInputEvent::Key {
+                key: NamedKey::KeyC,
+                modifiers: KeyModifiers::default(),
+                is_down: false,
+            },
+        ]
+    );
+    let mut reconstructed = Vec::new();
+    for ev in &events[4..] {
+        if let FakeInputEvent::TypeUtf16 { units } = ev {
+            assert!(units.len() <= 20);
+            assert!(String::from_utf16(units).is_ok());
+            reconstructed.extend_from_slice(units);
+        } else {
+            panic!("unexpected event after chords: {ev:?}");
+        }
+    }
+    assert_eq!(String::from_utf16(&reconstructed).expect("utf16"), literal);
+}
+
+#[tokio::test]
+async fn os_permission_denial_and_mid_session_revocation_fail_closed() {
+    let host = FakeDesktopHost::new();
+    let ks = KillSwitchLatch::new();
+    let (session, target) = make_session(host.clone(), ks);
+
+    let initial_caps = session.probe_capabilities();
+    assert!(initial_caps.can_capture_screen);
+    assert!(initial_caps.can_inject_input);
+    session
+        .observe_display(&target, None, 640, 360)
+        .await
+        .expect("initial observe");
+    session
+        .inspect_focus(&target)
+        .expect("initial inspect_focus");
+
+    host.with_state(|s| {
+        s.permissions.screen_recording = PermissionState::Denied;
+    });
+    let caps_sr = session.probe_capabilities();
+    assert!(!caps_sr.can_capture_screen);
+    assert_eq!(caps_sr.permissions.screen_recording, PermissionState::Denied);
+    assert_eq!(
+        session
+            .observe_display(&target, None, 640, 360)
+            .await
+            .expect_err("screen_recording denied"),
+        autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "screen_recording".to_string(),
+        }
+    );
+
+    host.with_state(|s| {
+        s.permissions.screen_recording = PermissionState::Granted;
+        s.permissions.accessibility = PermissionState::Denied;
+    });
+    let caps_ax = session.probe_capabilities();
+    assert_eq!(caps_ax.permissions.accessibility, PermissionState::Denied);
+    assert_eq!(
+        session
+            .inspect_focus(&target)
+            .expect_err("accessibility denied"),
+        autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "accessibility".to_string(),
+        }
+    );
+
+    host.with_state(|s| {
+        s.permissions.accessibility = PermissionState::Granted;
+    });
+    session
+        .execute_action(
+            &target,
+            DesktopAction::KeyDown {
+                key: NamedKey::Shift,
+            },
+        )
+        .await
+        .expect("shift down before revocation");
+    host.with_state(|s| {
+        s.permissions.post_input = PermissionState::Denied;
+    });
+    let caps_post = session.probe_capabilities();
+    assert!(!caps_post.can_inject_input);
+    assert_eq!(caps_post.permissions.post_input, PermissionState::Denied);
+    let post_res = session
+        .execute_action(
+            &target,
+            DesktopAction::MovePointer {
+                point: GlobalCgPoint { x: 40.0, y: 40.0 },
+            },
+        )
+        .await
+        .expect("post_input denied result");
+    assert!(!post_res.ok);
+    assert_eq!(
+        post_res.error,
+        Some(autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "post_input".to_string(),
+        })
+    );
+    assert!(post_res.held_state.held.is_empty());
+
+    host.with_state(|s| {
+        s.permissions.post_input = PermissionState::Granted;
+        s.permissions.listen_input = PermissionState::Denied;
+    });
+    let caps_listen = session.probe_capabilities();
+    assert!(!caps_listen.can_inject_input);
+    assert_eq!(caps_listen.permissions.listen_input, PermissionState::Denied);
+    let listen_res = session
+        .execute_action(
+            &target,
+            DesktopAction::MovePointer {
+                point: GlobalCgPoint { x: 50.0, y: 50.0 },
+            },
+        )
+        .await
+        .expect("listen_input denied result");
+    assert!(!listen_res.ok);
+    assert_eq!(
+        listen_res.error,
+        Some(autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "listen_input".to_string(),
+        })
+    );
+
+    host.with_state(|s| {
+        s.permissions.listen_input = PermissionState::Granted;
+        s.permissions.portal_remote_desktop = PermissionState::Denied;
+    });
+    let caps_portal = session.probe_capabilities();
+    assert!(!caps_portal.can_capture_screen);
+    assert!(!caps_portal.can_inject_input);
+    assert_eq!(
+        caps_portal.permissions.portal_remote_desktop,
+        PermissionState::Denied
+    );
+    assert_eq!(
+        session
+            .observe_display(&target, None, 640, 360)
+            .await
+            .expect_err("portal denied observe"),
+        autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "portal_remote_desktop".to_string(),
+        }
+    );
+    assert_eq!(
+        session
+            .inspect_focus(&target)
+            .expect_err("portal denied focus"),
+        autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "portal_remote_desktop".to_string(),
+        }
+    );
+    let portal_res = session
+        .execute_action(
+            &target,
+            DesktopAction::MovePointer {
+                point: GlobalCgPoint { x: 60.0, y: 60.0 },
+            },
+        )
+        .await
+        .expect("portal denied action result");
+    assert!(!portal_res.ok);
+    assert_eq!(
+        portal_res.error,
+        Some(autarky_core::desktop::ActionError::PermissionDenied {
+            permission: "portal_remote_desktop".to_string(),
+        })
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[ignore]
 #[tokio::test]

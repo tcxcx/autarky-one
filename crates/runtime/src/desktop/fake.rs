@@ -209,15 +209,33 @@ impl DesktopObserver for FakeDesktopHost {
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayDescriptor>, ActionError> {
-        Ok(self.with_state(|s| s.displays.clone()))
+        let guard = self.state.lock().expect("fake desktop lock poisoned");
+        if guard.permissions.portal_remote_desktop == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "portal_remote_desktop".to_string(),
+            });
+        }
+        Ok(guard.displays.clone())
     }
 
     fn visible_windows(&self) -> Result<Vec<VisibleWindowInfo>, ActionError> {
-        Ok(self.with_state(|s| s.windows.clone()))
+        let guard = self.state.lock().expect("fake desktop lock poisoned");
+        if guard.permissions.screen_recording == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "screen_recording".to_string(),
+            });
+        }
+        Ok(guard.windows.clone())
     }
 
     fn focused_element(&self) -> Result<FocusedElementInfo, ActionError> {
-        let mut info = self.with_state(|s| s.focused.clone());
+        let guard = self.state.lock().expect("fake desktop lock poisoned");
+        if guard.permissions.accessibility == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "accessibility".to_string(),
+            });
+        }
+        let mut info = guard.focused.clone();
         info.secure_input_enabled = self.secure_input.load(Ordering::Acquire);
         Ok(info)
     }

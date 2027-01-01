@@ -7,7 +7,7 @@ import type {
 } from "../generated";
 import { ConsentBanner, formatConsentExpiry } from "../components/ConsentBanner";
 import { DeviceCard } from "../components/DeviceCard";
-import { DeviceSheet } from "../components/DeviceSheet";
+import { DeviceSheet, resolveSelectedDisplayAfterHotplug } from "../components/DeviceSheet";
 import { SettingsDrawer } from "../components/SettingsDrawer";
 import { THEME_ORDER } from "./catalog";
 import { PREVIEW_DETAILS, PREVIEW_SNAPSHOT } from "./previewData";
@@ -224,6 +224,40 @@ describe("DeviceSheet SSR", () => {
     const missingBootHtml = renderSheet(missingBootDetail);
     expect(missingBootHtml).toContain("Session boot ID unavailable.");
     expect(missingBootHtml).toMatch(/aria-label="Desktop task instruction"[^>]*disabled=""/);
+  });
+
+  test("display-unplug guard clears vanished selection and disables Start Desktop Task instead of falling back to Display #1", () => {
+    const primary = PREVIEW_DETAILS["brain-mac"].displays[0];
+    const secondary = PREVIEW_DETAILS["brain-mac"].displays[1];
+    const afterUnplug = resolveSelectedDisplayAfterHotplug(
+      secondary.displayId,
+      false,
+      [primary],
+    );
+    expect(afterUnplug).toEqual({
+      selectedDisplayId: null,
+      displayUnplugged: true,
+    });
+    const afterSubsequentRender = resolveSelectedDisplayAfterHotplug(
+      afterUnplug.selectedDisplayId,
+      afterUnplug.displayUnplugged,
+      [primary],
+    );
+    expect(afterSubsequentRender).toEqual({
+      selectedDisplayId: null,
+      displayUnplugged: true,
+    });
+
+    const noDisplaysHtml = renderSheet({
+      ...PREVIEW_DETAILS["brain-mac"],
+      displays: [],
+    });
+    expect(noDisplaysHtml).toContain(
+      "Select an explicit target display above before starting.",
+    );
+    expect(noDisplaysHtml).toMatch(
+      /aria-label="Desktop task instruction"[^>]*disabled=""/,
+    );
   });
 
   test("renders Pause, Stop, Steer, and Step Timeline for running task", () => {

@@ -2607,7 +2607,16 @@ async fn parallel_four_node_compound_dispatch_runs_concurrently_across_local_and
     .await;
 
     wait_for_peers_connected(&mesh_handle, &["node2-mac", "node3-omarchy", "node4-pi"]).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let reg_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < reg_deadline {
+        if ["node2-mac", "node3-omarchy", "node4-pi"]
+            .iter()
+            .all(|id| runtime.device_detail(id).is_some_and(|d| d.card.online))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let mut events_rx = runtime.subscribe_events();
     let started = Instant::now();
@@ -4364,6 +4373,242 @@ async fn phase4_clear_overlays_command_updates_spoke_and_emits_event() {
         )),
         "expected ClearDisplay overlay command on host"
     );
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_voice_partial_pcm_pauses_and_halts_active_desktop_task() {
+    use autarky_core::{
+        DesktopTarget, DisplayId, HaltSource, LiveSteeringAction, NodeTaskStatus, SessionBootId,
+        UiEvent,
+    };
+    use autarky_runtime::vision_agent::VlmToolCall;
+    use autarky_runtime::voice::{
+        AudioPlaybackSink, MockVoiceBackend, VoiceRuntime, DEFAULT_PLAYBACK_CAPACITY_SAMPLES,
+    };
+
+    for (phrase, expected_action, expected_status, expect_halt) in [
+        (
+            "wait",
+            LiveSteeringAction::PauseActiveTask,
+            NodeTaskStatus::Paused,
+            false,
+        ),
+        (
+            "stop",
+            LiveSteeringAction::PauseActiveTask,
+            NodeTaskStatus::Paused,
+            false,
+        ),
+        (
+            "stop everything",
+            LiveSteeringAction::HaltAll,
+            NodeTaskStatus::Halted,
+            true,
+        ),
+    ] {
+        let base = temp_test_dir(&format!("p4-partial-{}", phrase.replace(' ', "-")));
+        let host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+        let local_session = make_desktop_session(Arc::clone(&host), "boot-partial-01");
+        let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+        let ks = KillSwitchLatch::new();
+        let (sink, _consumer) =
+            AudioPlaybackSink::new_headless(DEFAULT_PLAYBACK_CAPACITY_SAMPLES, ks.clone())
+                .expect("headless sink");
+        let voice_runtime = VoiceRuntime::with_mock(
+            MockVoiceBackend::new(phrase, vec![]),
+            sink,
+            SecretRedactor::with_default_blocklist(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let vlm = Arc::new(ScriptedVisionModel::with_gate(
+            vec![VlmToolCall::Done {
+                summary: "should not finish before partial".to_string(),
+            }],
+            Arc::clone(&entered),
+            Arc::clone(&gate),
+        ));
+
+        let runtime = BrainRuntime::spawn(BrainConfig {
+            manifest: Some(load_fixture_manifest()),
+            state_dir: Some(base.clone()),
+            local_spoke_id: local_spoke.clone(),
+            kill_switch: Some(ks.clone()),
+            local_desktop_session: Some(local_session),
+            vlm_model: Some(vlm),
+            voice_runtime: Some(voice_runtime),
+            ..BrainConfig::default()
+        });
+        let mut events_rx = runtime.subscribe_events();
+        let caps_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < caps_deadline {
+            if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if spoke_id == local_spoke {
+                    break;
+                }
+            }
+        }
+
+        let target = DesktopTarget::new(
+            local_spoke.clone(),
+            DisplayId(1),
+            SessionBootId::parse("boot-partial-01").expect("boot"),
+        );
+        let start_errs = runtime
+            .handle_ui_command(UiCommand::StartDesktopTask {
+                target,
+                instruction: "hold while testing partial voice".to_string(),
+            })
+            .await;
+        assert!(start_errs.is_empty(), "start errs: {start_errs:?}");
+
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("VLM turn must start");
+
+        let action = runtime
+            .voice
+            .process_partial_pcm(&vec![0.25_f32; 1_600])
+            .await;
+        assert_eq!(action, Some(expected_action), "phrase={phrase}");
+        gate.notify_waiters();
+
+        let mut saw_status = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_status && Instant::now() < deadline {
+            if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if spoke_id == local_spoke && task.status == expected_status {
+                    saw_status = true;
+                }
+            }
+        }
+        assert!(saw_status, "phrase={phrase} expected status {expected_status:?}");
+        if expect_halt {
+            let ks_snap = ks.snapshot();
+            assert!(ks_snap.halted);
+            assert_eq!(ks_snap.source, Some(HaltSource::VoiceCommand));
+        } else {
+            assert!(!ks.is_halted(), "phrase={phrase} must not trip kill switch");
+        }
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[tokio::test]
+async fn phase4_dispatch_direct_rejects_desktop_control_without_defaulting_spoke() {
+    use autarky_core::{FleetIntent, UiEvent};
+
+    let base = temp_test_dir("p4-dispatch-direct-desktop");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        ..BrainConfig::default()
+    });
+
+    let emitted = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: None,
+            intent: FleetIntent::DesktopControl,
+            instruction: Some("open settings".to_string()),
+        })
+        .await;
+    assert_eq!(emitted.len(), 1);
+    assert!(
+        matches!(emitted.first(), Some(UiEvent::Error { .. })),
+        "expected UiEvent::Error, got {emitted:?}"
+    );
+    assert!(
+        runtime.workers.recent_tasks_for(&local_spoke).is_empty(),
+        "no task must be queued on local spoke"
+    );
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn phase4_startup_reloads_running_checkpoint_as_paused_scrubbed_without_executing() {
+    use autarky_core::NodeTaskStatus;
+
+    let base = temp_test_dir("p4-checkpoint-reload");
+    let cp_dir = base.join("checkpoints");
+    std::fs::create_dir_all(&cp_dir).expect("create checkpoints dir");
+    let raw_secret = "eyJ.secretTokenValue.sig";
+    let checkpoint_json = format!(
+        r#"{{
+  "taskId": 9001,
+  "target": {{
+    "spokeId": "node1-mac",
+    "displayId": 1,
+    "sessionBootId": "boot-prev-01"
+  }},
+  "goal": "Deploy build with Authorization: Bearer {raw_secret}",
+  "status": "running",
+  "completedSteps": [
+    {{
+      "stepIdx": 0,
+      "actionSummary": "Typed Bearer {raw_secret} into prompt",
+      "fingerprintHex": "aabbccdd",
+      "verified": true,
+      "postFrameSha256Hex": "{sha}",
+      "executedAtMs": 1700000000000
+    }}
+  ],
+  "corrections": [],
+  "updatedAtMs": 1700000001000
+}}"#,
+        sha = "a".repeat(64)
+    );
+    std::fs::write(cp_dir.join("task-9001.json"), checkpoint_json).expect("write checkpoint");
+
+    let host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let local_session = make_desktop_session(Arc::clone(&host), "boot-fresh-02");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        local_desktop_session: Some(local_session),
+        ..BrainConfig::default()
+    });
+
+    let detail = runtime
+        .device_detail("node1-mac")
+        .expect("local device detail");
+    let reloaded = detail
+        .recent_tasks
+        .iter()
+        .find(|t| t.task_id.0 == 9001)
+        .expect("reloaded checkpoint task 9001 must appear in recent_tasks");
+    assert_eq!(reloaded.status, NodeTaskStatus::Paused);
+    assert!(!reloaded.instruction.as_str().contains(raw_secret));
+    assert!(reloaded.instruction.as_str().contains("[REDACTED]"));
+    assert_eq!(reloaded.recent_steps.len(), 1);
+    assert!(
+        !reloaded.recent_steps[0]
+            .action_summary
+            .as_str()
+            .contains(raw_secret)
+    );
+    assert!(
+        reloaded.recent_steps[0]
+            .action_summary
+            .as_str()
+            .contains("[REDACTED]")
+    );
+    assert!(host.captures().is_empty(), "must not auto-capture on boot");
+    assert!(host.events().is_empty(), "must not auto-actuate on boot");
 
     runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);

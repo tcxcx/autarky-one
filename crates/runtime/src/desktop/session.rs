@@ -257,8 +257,11 @@ impl SpokeDesktopSession {
     pub fn probe_capabilities(&self) -> DesktopCapabilitiesSnapshot {
         let permissions = self.observer.probe_permissions();
         let displays = self.observer.list_displays().unwrap_or_default();
-        let can_capture_screen = permissions.screen_recording == PermissionState::Granted;
+        let can_capture_screen = permissions.screen_recording == PermissionState::Granted
+            && permissions.portal_remote_desktop != PermissionState::Denied;
         let can_inject_input = permissions.post_input == PermissionState::Granted
+            && permissions.listen_input != PermissionState::Denied
+            && permissions.portal_remote_desktop != PermissionState::Denied
             && !permissions.secure_event_input_active
             && !permissions.elevated_uipi_restricted;
         let can_render_overlay = self.overlay.can_render();
@@ -276,6 +279,17 @@ impl SpokeDesktopSession {
 
     pub fn inspect_focus(&self, target: &DesktopTarget) -> Result<FocusedElementInfo, ActionError> {
         self.verify_boot_id(target)?;
+        let permissions = self.observer.probe_permissions();
+        if permissions.portal_remote_desktop == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "portal_remote_desktop".to_string(),
+            });
+        }
+        if permissions.accessibility == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "accessibility".to_string(),
+            });
+        }
         let _display = self.find_display(target.display_id)?;
         let mut info = self.observer.focused_element()?;
         info.secure_input_enabled =
@@ -293,6 +307,17 @@ impl SpokeDesktopSession {
         self.verify_boot_id(target)?;
         if self.kill_switch.is_halted() {
             return Err(ActionError::Halted);
+        }
+        let permissions = self.observer.probe_permissions();
+        if permissions.portal_remote_desktop == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "portal_remote_desktop".to_string(),
+            });
+        }
+        if permissions.screen_recording == PermissionState::Denied {
+            return Err(ActionError::PermissionDenied {
+                permission: "screen_recording".to_string(),
+            });
         }
         let display = self.find_display(target.display_id)?;
         let is_crop = crop.is_some();
@@ -498,6 +523,35 @@ impl SpokeDesktopSession {
             return Ok(self.error_result(ActionError::Halted, held_state));
         }
 
+        let permissions = self.observer.probe_permissions();
+        if permissions.portal_remote_desktop == PermissionState::Denied {
+            let held_state = self.release_all_held_now();
+            return Ok(self.error_result(
+                ActionError::PermissionDenied {
+                    permission: "portal_remote_desktop".to_string(),
+                },
+                held_state,
+            ));
+        }
+        if permissions.post_input == PermissionState::Denied {
+            let held_state = self.release_all_held_now();
+            return Ok(self.error_result(
+                ActionError::PermissionDenied {
+                    permission: "post_input".to_string(),
+                },
+                held_state,
+            ));
+        }
+        if permissions.listen_input == PermissionState::Denied {
+            let held_state = self.release_all_held_now();
+            return Ok(self.error_result(
+                ActionError::PermissionDenied {
+                    permission: "listen_input".to_string(),
+                },
+                held_state,
+            ));
+        }
+
         let display = self.find_display(target.display_id)?;
         let start_gen = self.takeover_gen.load(Ordering::Acquire);
         let result = self.dispatch_action_sync(display.bounds, action, start_gen);
@@ -513,7 +567,12 @@ impl SpokeDesktopSession {
                 held_state: self.held_state(),
             }),
             Err(err) => {
-                let held_state = if matches!(err, ActionError::Halted | ActionError::UserTakeover) {
+                let held_state = if matches!(
+                    err,
+                    ActionError::Halted
+                        | ActionError::UserTakeover
+                        | ActionError::PermissionDenied { .. }
+                ) {
                     self.release_all_held_now()
                 } else {
                     self.held_state()

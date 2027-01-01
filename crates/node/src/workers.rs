@@ -23,7 +23,7 @@ use autarky_runtime::secrets::{EndpointAuth, SecretVault};
 use autarky_runtime::vision_agent::{
     resolve_default_vlm_model_paths, OpenAiVisionToolClient, VisionToolModel, VlmHostResources,
     VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode, VlmServerConfig,
-    DEFAULT_VLM_PEAK_GIB_8B,
+    DEFAULT_CLEF_PEAK_GIB_9B, DEFAULT_STACK_RESERVE_GIB, DEFAULT_VLM_PEAK_GIB_8B,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -123,7 +123,7 @@ impl NodeWorkerPool {
     pub(crate) fn new(deps: Arc<WorkerExecutionDeps>) -> Self {
         let (halt_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
-        Self {
+        let pool = Self {
             workers: Arc::new(RwLock::new(BTreeMap::new())),
             desktop_controls: Arc::new(Mutex::new(BTreeMap::new())),
             desktop_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -131,6 +131,79 @@ impl NodeWorkerPool {
             halt_tx,
             shutdown_tx,
             deps,
+        };
+        pool.seed_paused_checkpoints();
+        pool
+    }
+
+    fn seed_paused_checkpoints(&self) {
+        let Some(store) = self.deps.checkpoint_store.as_ref() else {
+            return;
+        };
+        let Ok(checkpoints) = store.list(&self.deps.redactor) else {
+            return;
+        };
+        let mut max_task_id = 0u64;
+        for cp in checkpoints.into_iter().rev() {
+            max_task_id = max_task_id.max(cp.task_id.0);
+            if !matches!(
+                cp.status,
+                NodeTaskStatus::Paused | NodeTaskStatus::PausedByUserTakeover
+            ) {
+                continue;
+            }
+            let spoke_id = cp.target.spoke_id.clone();
+            let location = if spoke_id == self.deps.local_spoke_id {
+                TaskExecutionLocation::LocalBrain
+            } else {
+                TaskExecutionLocation::RemoteMesh
+            };
+            let current_step = cp
+                .completed_steps
+                .last()
+                .map(|s| s.step_idx.saturating_add(1));
+            let mut recent_steps = cp.completed_steps;
+            if recent_steps.len() > MAX_RECENT_DESKTOP_STEPS {
+                let drop_count = recent_steps.len() - MAX_RECENT_DESKTOP_STEPS;
+                recent_steps.drain(..drop_count);
+            }
+            let view = NodeTaskView {
+                task_id: cp.task_id,
+                batch_id: None,
+                spoke_id: spoke_id.clone(),
+                intent: FleetIntent::DesktopControl,
+                origin: TaskOrigin::DeviceSheet,
+                location,
+                status: cp.status,
+                instruction: cp.goal,
+                summary: Some(self.deps.redactor.scrub("restored paused checkpoint")),
+                started_at_ms: cp.updated_at_ms,
+                updated_at_ms: cp.updated_at_ms,
+                latency_ms: None,
+                target_display: Some(cp.target.display_id),
+                current_step,
+                pending_consent: None,
+                recent_steps,
+            };
+            let handle = self.ensure_worker(spoke_id.clone());
+            handle.snapshot_tx.send_modify(|arc| {
+                let next_snapshot = Arc::make_mut(arc);
+                if let Some(pos) = next_snapshot
+                    .recent_tasks
+                    .iter()
+                    .position(|t| t.task_id == view.task_id)
+                {
+                    next_snapshot.recent_tasks.remove(pos);
+                }
+                next_snapshot.recent_tasks.push_front(view.clone());
+                while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
+                    next_snapshot.recent_tasks.pop_back();
+                }
+            });
+        }
+        if max_task_id > 0 {
+            let next = max_task_id.saturating_add(1);
+            self.next_task_id.fetch_max(next, Ordering::Relaxed);
         }
     }
 
@@ -1513,6 +1586,14 @@ impl FleetDispatcher {
             }];
         }
 
+        if intent == FleetIntent::DesktopControl {
+            return vec![UiEvent::Error {
+                message: self.redactor.scrub(
+                    "desktop control requires explicit online node, display, and sessionBootId selection via StartDesktopTask",
+                ),
+            }];
+        }
+
         let target = spoke_id.unwrap_or_else(|| self.local_spoke_id.clone());
         let batch_id = BatchId(self.next_batch_id.fetch_add(1, Ordering::Relaxed));
         let scrubbed_instruction = self
@@ -1590,7 +1671,7 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
     let clef_resident = deps.screen_watcher.snapshot().enabled;
     let placement = VlmPlacementPolicy::evaluate(
         cfg.residency_mode,
-        VlmHostResources::node1_m4_pro_48gib(clef_resident, DEFAULT_VLM_PEAK_GIB_8B),
+        probe_host_vlm_resources(clef_resident),
     );
     match placement {
         VlmPlacementDecision::InsufficientMemory {
@@ -1712,6 +1793,82 @@ fn apply_loop_exit(
             view.status = NodeTaskStatus::Failed;
             view.summary = Some(redactor.scrub("max steps reached"));
             view.recent_steps = steps.clone();
+        }
+    }
+}
+
+pub fn probe_host_vlm_resources(clef_resident: bool) -> VlmHostResources {
+    let host_ram_gib = detect_host_ram_gib();
+    #[cfg(target_os = "macos")]
+    {
+        VlmHostResources {
+            host_ram_gib,
+            gpu_vram_gib: host_ram_gib * 0.78,
+            unified_memory: true,
+            clef_resident,
+            vlm_peak_gib: DEFAULT_VLM_PEAK_GIB_8B,
+            clef_peak_gib: DEFAULT_CLEF_PEAK_GIB_9B,
+            stack_reserve_gib: DEFAULT_STACK_RESERVE_GIB,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        VlmHostResources::discrete_gpu(host_ram_gib, 0.0, clef_resident, DEFAULT_VLM_PEAK_GIB_8B)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_host_ram_gib() -> f32 {
+    let mut memsize: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && memsize > 0 {
+        (memsize as f64 / (1024.0 * 1024.0 * 1024.0)) as f32
+    } else {
+        0.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_host_ram_gib() -> f32 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| {
+            contents.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                Some((kib as f64 / (1024.0 * 1024.0)) as f32)
+            })
+        })
+        .unwrap_or(0.0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn detect_host_ram_gib() -> f32 {
+    0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_host_vlm_resources;
+
+    #[test]
+    fn probe_host_vlm_resources_reports_positive_ram() {
+        let res = probe_host_vlm_resources(true);
+        assert!(res.host_ram_gib > 0.0);
+        assert!(res.clef_resident);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(res.unified_memory);
+            assert!(res.gpu_vram_gib > 0.0);
         }
     }
 }

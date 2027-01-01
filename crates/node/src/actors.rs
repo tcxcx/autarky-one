@@ -30,7 +30,7 @@ use autarky_runtime::secrets::{EndpointAuth, SecretVault};
 use autarky_runtime::vision_agent::VisionToolModel;
 use autarky_runtime::voice::{
     CpalOutputHandle, MicCaptureStream, VadAction, VadConfig, VadUtteranceDetector, VoiceEvent,
-    VoiceHandle, VoiceRuntime,
+    VoiceHandle, VoiceRuntime, ZeroizingPcm,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -49,6 +49,8 @@ const DEFAULT_MCU_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CLEF_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CLEF_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SPEAKING_DRAIN_WINDOW_MS: u64 = 15_000;
+const PARTIAL_STREAM_INTERVAL_SAMPLES: usize = 5_600;
+const MAX_PARTIAL_WINDOW_SAMPLES: usize = 64_000;
 const SECURITY_BADGE: &str = "Cloudflare One Mesh · Ed25519 · 1Password Autarky";
 const SECURITY_FOOTER: &str = "End-to-end Ed25519 mutual auth over 100.96.0.0/12 · zero plaintext secrets";
 
@@ -1574,6 +1576,11 @@ fn update_speaking_drain_window(
     }
 }
 
+enum MicChunk {
+    Partial(ZeroizingPcm),
+    Final(Vec<f32>),
+}
+
 impl VoiceTurnActor {
     fn spawn(
         voice_runtime: Option<VoiceRuntime>,
@@ -1728,6 +1735,26 @@ impl VoiceTurnActor {
         }
     }
 
+    async fn drive_mic_chunk_loop(&self, mut chunk_rx: mpsc::Receiver<MicChunk>) {
+        while let Some(chunk) = chunk_rx.recv().await {
+            if self
+                .voice_handle
+                .as_ref()
+                .is_some_and(VoiceHandle::is_halted)
+            {
+                continue;
+            }
+            match chunk {
+                MicChunk::Partial(pcm) => {
+                    let _ = self.process_partial_pcm(pcm.as_slice()).await;
+                }
+                MicChunk::Final(pcm) => {
+                    let _ = self.process_utterance_pcm(&pcm).await;
+                }
+            }
+        }
+    }
+
     async fn set_listening(&self, listening: bool) -> (bool, bool) {
         let (reply, rx) = oneshot::channel();
         if self
@@ -1802,8 +1829,9 @@ impl VoiceTurnActor {
         let speaking_for_thread = Arc::clone(&self.speaking_flag);
         let speaking_until_for_thread = Arc::clone(&self.speaking_until_ms);
         let barge_in_rms_threshold = self.barge_in_rms_threshold;
+        let workers_for_thread = self.turn_ctx.as_ref().map(|ctx| ctx.workers.clone());
         let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
-        let (utterance_tx, utterance_rx) = mpsc::channel::<Vec<f32>>(8);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<MicChunk>(16);
 
         if let Ok(mut guard) = self.mic_stop.lock() {
             *guard = Some(Arc::clone(&stop_flag));
@@ -1824,6 +1852,7 @@ impl VoiceTurnActor {
                 };
                 let mut vad = VadUtteranceDetector::new(VadConfig::default());
                 let mut pcm_buf = Vec::with_capacity(1_600);
+                let mut samples_since_partial = 0usize;
                 while !stop_for_thread.load(Ordering::Acquire) && !voice_handle.is_halted() {
                     pcm_buf.clear();
                     mic.drain_samples(&mut pcm_buf);
@@ -1837,7 +1866,26 @@ impl VoiceTurnActor {
                             barge_in_rms_threshold,
                             &voice_handle,
                         ) {
-                            let _ = utterance_tx.try_send(pcm);
+                            samples_since_partial = 0;
+                            let _ = chunk_tx.try_send(MicChunk::Final(pcm));
+                        } else if vad.is_in_speech() {
+                            samples_since_partial =
+                                samples_since_partial.saturating_add(pcm_buf.len());
+                            if samples_since_partial >= PARTIAL_STREAM_INTERVAL_SAMPLES {
+                                samples_since_partial = 0;
+                                let has_active_desktop = workers_for_thread
+                                    .as_ref()
+                                    .is_some_and(|w| w.active_desktop_task().is_some());
+                                if has_active_desktop {
+                                    if let Some(partial) =
+                                        vad.active_speech_snapshot(MAX_PARTIAL_WINDOW_SAMPLES)
+                                    {
+                                        let _ = chunk_tx.try_send(MicChunk::Partial(partial));
+                                    }
+                                }
+                            }
+                        } else {
+                            samples_since_partial = 0;
                         }
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -1865,7 +1913,7 @@ impl VoiceTurnActor {
                 }
                 let actor = self.clone();
                 let forward_task = tokio::spawn(async move {
-                    actor.drive_utterance_loop(utterance_rx).await;
+                    actor.drive_mic_chunk_loop(chunk_rx).await;
                 });
                 if let Ok(mut guard) = self.mic_forward_task.lock() {
                     *guard = Some(forward_task);

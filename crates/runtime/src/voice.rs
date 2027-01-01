@@ -265,6 +265,15 @@ impl VadUtteranceDetector {
         self.in_speech
     }
 
+    pub fn active_speech_snapshot(&self, max_samples: usize) -> Option<ZeroizingPcm> {
+        if !self.in_speech || self.active_samples.is_empty() || max_samples == 0 {
+            return None;
+        }
+        let slice = self.active_samples.as_slice();
+        let start = slice.len().saturating_sub(max_samples);
+        Some(ZeroizingPcm::new(slice[start..].to_vec()))
+    }
+
     pub fn reset(&mut self) {
         for sample in self.pre_roll.iter_mut() {
             sample.zeroize();

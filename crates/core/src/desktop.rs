@@ -1735,6 +1735,108 @@ mod tests {
     }
 
     #[test]
+    fn fractional_dpi_transforms_and_redaction_cover_outward() {
+        let display_125 = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1536.0,
+            height: 864.0,
+        };
+        let crop_125 = FrameTransform::for_crop(display_125, display_125, 1920, 1080, 1.25)
+            .expect("1.25x crop transform");
+        let center_125 = crop_125
+            .norm1000_to_global_cg(Norm1000Point::try_new(500, 500).expect("center pt"))
+            .expect("1.25x center");
+        assert!((center_125.x - 768.0).abs() < 1e-6);
+        assert!((center_125.y - 432.0).abs() < 1e-6);
+        let win_125 = GlobalCgRect {
+            x: 100.3,
+            y: 200.5,
+            width: 300.2,
+            height: 150.4,
+        };
+        let px_125 = crop_125
+            .window_intersection_to_capture_pixels(win_125)
+            .expect("1.25x intersection");
+        assert_eq!(px_125.x, 125);
+        assert_eq!(px_125.y, 250);
+        assert_eq!(px_125.width, 376);
+        assert_eq!(px_125.height, 189);
+        assert!(px_125.covers(CapturePixelRect {
+            x: 126,
+            y: 251,
+            width: 374,
+            height: 187,
+        }));
+        let overview_125 =
+            FrameTransform::for_letterboxed_overview(display_125, 960, 540, 1.25)
+                .expect("1.25x overview");
+        let ov_px_125 = overview_125
+            .window_intersection_to_capture_pixels(win_125)
+            .expect("1.25x overview intersection");
+        assert!(ov_px_125.width > 0 && ov_px_125.height > 0);
+        assert!(ov_px_125.right() <= 960 && ov_px_125.bottom() <= 540);
+
+        let display_150_exact = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2560.0 / 1.5,
+            height: 960.0,
+        };
+        let crop_150 = FrameTransform::for_crop(
+            display_150_exact,
+            display_150_exact,
+            2560,
+            1440,
+            1.5,
+        )
+        .expect("1.5x crop transform");
+        let win_150 = GlobalCgRect {
+            x: 200.2,
+            y: 120.7,
+            width: 400.3,
+            height: 220.6,
+        };
+        let px_150 = crop_150
+            .window_intersection_to_capture_pixels(win_150)
+            .expect("1.5x intersection");
+        let (rx0, ry0) = crop_150
+            .global_cg_to_capture_pixels(GlobalCgPoint {
+                x: win_150.x,
+                y: win_150.y,
+            })
+            .expect("1.5x top-left");
+        let (rx1, ry1) = crop_150
+            .global_cg_to_capture_pixels(GlobalCgPoint {
+                x: win_150.x + win_150.width,
+                y: win_150.y + win_150.height,
+            })
+            .expect("1.5x bottom-right");
+        assert!(f64::from(px_150.x) <= rx0 && f64::from(px_150.y) <= ry0);
+        assert!((px_150.right() as f64) >= rx1 && (px_150.bottom() as f64) >= ry1);
+
+        let display_150_alt = GlobalCgRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1680.0,
+            height: 945.0,
+        };
+        let overview_150 =
+            FrameTransform::for_letterboxed_overview(display_150_alt, 1000, 1000, 1.5)
+                .expect("1.5x alt overview");
+        assert!(overview_150.content_rect_in_encoded.y > 0.0);
+        assert_eq!(
+            overview_150.norm1000_to_global_cg(Norm1000Point::try_new(500, 50).expect("bar")),
+            Err(DesktopContractError::InLetterboxBar)
+        );
+        let center_150 = overview_150
+            .norm1000_to_global_cg(Norm1000Point::try_new(500, 500).expect("center"))
+            .expect("1.5x alt center");
+        assert!((center_150.x - 840.0).abs() < 1e-6);
+        assert!((center_150.y - 472.5).abs() < 1e-6);
+    }
+
+    #[test]
     fn norm1000_validation_and_serde_reject_invalid_values() {
         assert!(Norm1000Point::try_new(1001, 0).is_err());
         assert!(serde_json::from_str::<Norm1000Point>("[0, 1001]").is_err());

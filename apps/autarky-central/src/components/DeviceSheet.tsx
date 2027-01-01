@@ -70,6 +70,26 @@ function pickDefaultDisplayId(
   return displays.length > 0 ? displays[0].displayId : null;
 }
 
+export function resolveSelectedDisplayAfterHotplug(
+  prevSelected: DisplayId | null,
+  prevUnplugged: boolean,
+  displays: readonly DisplayDescriptor[],
+): { selectedDisplayId: DisplayId | null; displayUnplugged: boolean } {
+  if (prevSelected !== null) {
+    if (displays.some((item) => item.displayId === prevSelected)) {
+      return { selectedDisplayId: prevSelected, displayUnplugged: false };
+    }
+    return { selectedDisplayId: null, displayUnplugged: true };
+  }
+  if (prevUnplugged) {
+    return { selectedDisplayId: null, displayUnplugged: true };
+  }
+  return {
+    selectedDisplayId: pickDefaultDisplayId(displays),
+    displayUnplugged: false,
+  };
+}
+
 function formatScaleFactor(scale: number): string {
   const rounded = Math.round(scale * 100) / 100;
   return `${rounded}x`;
@@ -141,20 +161,18 @@ export function DeviceSheet({
   }, [card.id]);
 
   useEffect(() => {
-    setSelectedDisplayId((prev) => {
-      if (prev !== null) {
-        if (detail.displays.some((item) => item.displayId === prev)) {
-          return prev;
-        }
-        setDisplayUnplugged(true);
-        return null;
-      }
-      if (displayUnplugged) {
-        return null;
-      }
-      return pickDefaultDisplayId(detail.displays);
-    });
-  }, [detail.displays, displayUnplugged]);
+    const next = resolveSelectedDisplayAfterHotplug(
+      selectedDisplayId,
+      displayUnplugged,
+      detail.displays,
+    );
+    if (next.selectedDisplayId !== selectedDisplayId) {
+      setSelectedDisplayId(next.selectedDisplayId);
+    }
+    if (next.displayUnplugged !== displayUnplugged) {
+      setDisplayUnplugged(next.displayUnplugged);
+    }
+  }, [detail.displays, displayUnplugged, selectedDisplayId]);
 
   const classMeta = CLASS_META[card.class];
   const currentRouteKey = routePolicyKey(card.routePolicy);
