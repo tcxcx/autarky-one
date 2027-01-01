@@ -889,8 +889,9 @@ async fn handle_server_connection(
                     Message::Text(t) => t,
                     Message::Close(_) => break,
                     Message::Ping(p) => {
-                        ws.send(Message::Pong(p))
+                        timeout(WRITE_TIMEOUT, ws.send(Message::Pong(p)))
                             .await
+                            .map_err(|_| MeshError::Ws("write timed out".to_string()))?
                             .map_err(|err| MeshError::Ws(err.to_string()))?;
                         continue;
                     }

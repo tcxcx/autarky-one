@@ -40,6 +40,18 @@ enum Command {
         no_llm: bool,
         #[arg(long)]
         voice: bool,
+        #[arg(long)]
+        screen_watcher: bool,
+        #[arg(long)]
+        clef_model: Option<PathBuf>,
+        #[arg(long)]
+        clef_mmproj: Option<PathBuf>,
+        #[arg(long)]
+        clef_endpoint: Option<String>,
+    },
+    Mcu {
+        #[command(subcommand)]
+        action: McuCliCommand,
     },
     Spoke {
         #[command(subcommand)]
@@ -60,6 +72,23 @@ enum Command {
         manifest: Option<PathBuf>,
         #[arg(long)]
         local_spoke: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McuCliCommand {
+    Scan,
+    Ping {
+        port: String,
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
+    SetPin {
+        port: String,
+        pin: u8,
+        state: String,
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
     },
 }
 
@@ -314,7 +343,7 @@ fn derive_local_spoke_id(
 }
 
 #[cfg(feature = "webui")]
-async fn run_brain(
+struct BrainRunArgs {
     ui_port: u16,
     mesh_bind: Option<String>,
     manifest_path: Option<PathBuf>,
@@ -322,7 +351,27 @@ async fn run_brain(
     state_dir_override: Option<PathBuf>,
     no_llm: bool,
     enable_voice: bool,
-) -> Result<()> {
+    screen_watcher_enabled: bool,
+    clef_model_path: Option<PathBuf>,
+    clef_mmproj_path: Option<PathBuf>,
+    clef_endpoint: Option<String>,
+}
+
+#[cfg(feature = "webui")]
+async fn run_brain(args: BrainRunArgs) -> Result<()> {
+    let BrainRunArgs {
+        ui_port,
+        mesh_bind,
+        manifest_path,
+        local_spoke_override,
+        state_dir_override,
+        no_llm,
+        enable_voice,
+        screen_watcher_enabled,
+        clef_model_path,
+        clef_mmproj_path,
+        clef_endpoint,
+    } = args;
     use autarky_core::SecretRedactor;
     use autarky_one::actors::{BrainConfig, BrainRuntime};
     use autarky_one::web;
@@ -358,13 +407,14 @@ async fn run_brain(
     };
     let mesh_handle = match resolved_mesh_bind {
         Some(bind_addr) => {
-            let server = MeshServer::bind(
+            let server = MeshServer::bind_with_idle_timeout(
                 bind_addr,
                 identity.clone(),
                 allowlist.clone(),
                 pair_ledger.clone(),
                 kill_switch.clone(),
                 DeviceTier::TierACompute,
+                MeshServer::DEFAULT_IDLE_TIMEOUT,
             )
             .await
             .with_context(|| format!("bind mesh server on {}", bind_addr.socket_addr()))?;
@@ -510,6 +560,7 @@ async fn run_brain(
         local_spoke_id,
         enable_orca_polling: true,
         enable_background_probes: true,
+        mesh_idle_timeout: MeshServer::DEFAULT_IDLE_TIMEOUT,
         kill_switch: Some(kill_switch),
         pair_ledger: Some(pair_ledger),
         mesh_handle,
@@ -519,6 +570,10 @@ async fn run_brain(
         voice_runtime,
         voice_output,
         secret_vault,
+        clef_model_path,
+        clef_mmproj_path,
+        clef_endpoint,
+        screen_watcher_enabled,
         redactor,
         ..BrainConfig::default()
     });
@@ -548,16 +603,85 @@ async fn run_brain(
 }
 
 #[cfg(not(feature = "webui"))]
-async fn run_brain(
-    _ui_port: u16,
-    _mesh_bind: Option<String>,
-    _manifest_path: Option<PathBuf>,
-    _local_spoke_override: Option<String>,
-    _state_dir: Option<PathBuf>,
-    _no_llm: bool,
-    _voice: bool,
-) -> Result<()> {
+async fn run_brain() -> Result<()> {
     bail!("autarky-one brain requires the brain-full/webui feature profile");
+}
+
+#[cfg(feature = "edge")]
+fn parse_pin_state(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" | "1" | "on" | "true" => Ok(true),
+        "low" | "0" | "off" | "false" => Ok(false),
+        other => bail!("invalid pin state {other:?}; expected high or low"),
+    }
+}
+
+#[cfg(feature = "edge")]
+async fn run_mcu(action: McuCliCommand) -> Result<()> {
+    use autarky_core::SerialPortPath;
+    use autarky_runtime::mcu::{McuBridge, McuCommand, McuTelemetry};
+    use std::time::Duration;
+
+    match action {
+        McuCliCommand::Scan => {
+            let ports = McuBridge::scan_usb_serial_ports();
+            if ports.is_empty() {
+                println!("No USB serial MCU bridges detected.");
+            } else {
+                for dev in ports {
+                    println!("{} ({})", dev.port.as_str(), dev.label);
+                }
+            }
+        }
+        McuCliCommand::Ping { port, timeout_ms } => {
+            if timeout_ms == 0 {
+                bail!("--timeout-ms must be greater than zero");
+            }
+            let serial_port = SerialPortPath::parse(&port).context("parse serial port path")?;
+            let reply = McuBridge::send_command_to_port(
+                &serial_port,
+                &McuCommand::Ping,
+                Duration::from_millis(timeout_ms),
+            )
+            .await
+            .with_context(|| format!("ping MCU on {}", serial_port.as_str()))?;
+            match reply {
+                McuTelemetry::Pong => println!("pong"),
+                other => println!("{other:?}"),
+            }
+        }
+        McuCliCommand::SetPin {
+            port,
+            pin,
+            state,
+            timeout_ms,
+        } => {
+            if timeout_ms == 0 {
+                bail!("--timeout-ms must be greater than zero");
+            }
+            let serial_port = SerialPortPath::parse(&port).context("parse serial port path")?;
+            let high = parse_pin_state(&state)?;
+            let reply = McuBridge::send_command_to_port(
+                &serial_port,
+                &McuCommand::SetPin { pin, high },
+                Duration::from_millis(timeout_ms),
+            )
+            .await
+            .with_context(|| format!("set pin {pin} on {}", serial_port.as_str()))?;
+            match reply {
+                McuTelemetry::PinState { pin, high } => {
+                    println!("pin_state pin={pin} high={high}");
+                }
+                other => println!("{other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "edge"))]
+async fn run_mcu(_action: McuCliCommand) -> Result<()> {
+    bail!("autarky-one mcu requires the edge, spoke, or brain-full profile");
 }
 
 #[cfg(feature = "edge")]
@@ -797,18 +921,47 @@ async fn main() -> Result<()> {
             state_dir,
             no_llm,
             voice,
+            screen_watcher,
+            clef_model,
+            clef_mmproj,
+            clef_endpoint,
         } => {
-            run_brain(
-                ui_port,
-                mesh_bind,
-                manifest,
-                local_spoke,
-                state_dir,
-                no_llm,
-                voice,
-            )
-            .await
+            #[cfg(feature = "webui")]
+            {
+                run_brain(BrainRunArgs {
+                    ui_port,
+                    mesh_bind,
+                    manifest_path: manifest,
+                    local_spoke_override: local_spoke,
+                    state_dir_override: state_dir,
+                    no_llm,
+                    enable_voice: voice,
+                    screen_watcher_enabled: screen_watcher,
+                    clef_model_path: clef_model,
+                    clef_mmproj_path: clef_mmproj,
+                    clef_endpoint,
+                })
+                .await
+            }
+            #[cfg(not(feature = "webui"))]
+            {
+                let _ = (
+                    ui_port,
+                    mesh_bind,
+                    manifest,
+                    local_spoke,
+                    state_dir,
+                    no_llm,
+                    voice,
+                    screen_watcher,
+                    clef_model,
+                    clef_mmproj,
+                    clef_endpoint,
+                );
+                run_brain().await
+            }
         }
+        Command::Mcu { action } => run_mcu(action).await,
         Command::Spoke { action } => match action {
             SpokeCommand::Join {
                 pair_uri,

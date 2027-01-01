@@ -610,13 +610,12 @@ textarea:focus-visible,
 }
 
 .badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  display: inline-block;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.45;
   border: 1px solid var(--border-subtle);
   background: var(--bg-recessed);
   color: var(--text-secondary);
@@ -686,6 +685,7 @@ textarea:focus-visible,
 .hw-frame-sm {
   width: 44px;
   height: 34px;
+  flex-shrink: 0;
   border-radius: 6px;
   background: var(--bg-recessed);
   border: 1px solid var(--border-subtle);

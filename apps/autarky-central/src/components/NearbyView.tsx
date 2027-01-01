@@ -12,6 +12,20 @@ interface NearbyViewProps {
   onSetMcuPin: (port: string, pin: number, high: boolean) => void;
 }
 
+const MCU_ERROR_KEYWORDS = [
+  "error",
+  "fail",
+  "timeout",
+  "denied",
+  "halted",
+  "refused",
+] as const;
+
+function mcuStatusTone(status: string): "ok" | "bad" {
+  const lower = status.toLowerCase();
+  return MCU_ERROR_KEYWORDS.some((kw) => lower.includes(kw)) ? "bad" : "ok";
+}
+
 export function NearbyView({
   candidates,
   mcuPorts,
@@ -128,7 +142,7 @@ export function NearbyView({
         </div>
       )}
 
-      <div className="group-card mcu-section" aria-label="USB Serial MCU Bridges">
+      <section className="group-card mcu-section" aria-label="USB Serial MCU Bridges">
         <div className="group-header">
           <div>
             <div className="group-title">USB Serial MCU Bridges</div>
@@ -167,7 +181,7 @@ export function NearbyView({
                     <div className="endpoint-row" style={{ marginTop: "4px" }}>
                       <span className="mono-tag">{entry.port}</span>
                       {entry.lastStatus && (
-                        <span className="badge" data-tone="ok">
+                        <span className="badge" data-tone={mcuStatusTone(entry.lastStatus)}>
                           {entry.lastStatus}
                         </span>
                       )}
@@ -183,6 +197,7 @@ export function NearbyView({
                     type="button"
                     className="ghost-btn"
                     disabled={halted}
+                    aria-label={`Ping ${entry.port}`}
                     onClick={() => onPingMcu(entry.port)}
                   >
                     Ping
@@ -191,6 +206,7 @@ export function NearbyView({
                     type="button"
                     className="ghost-btn"
                     disabled={halted}
+                    aria-label={`Set GPIO 13 high on ${entry.port}`}
                     onClick={() => onSetMcuPin(entry.port, 13, true)}
                   >
                     GPIO 13 High
@@ -199,6 +215,7 @@ export function NearbyView({
                     type="button"
                     className="ghost-btn"
                     disabled={halted}
+                    aria-label={`Set GPIO 13 low on ${entry.port}`}
                     onClick={() => onSetMcuPin(entry.port, 13, false)}
                   >
                     GPIO 13 Low
@@ -208,7 +225,7 @@ export function NearbyView({
             ))}
           </div>
         )}
-      </div>
+      </section>
     </section>
   );
 }

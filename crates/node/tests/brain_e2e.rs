@@ -1623,3 +1623,552 @@ fn cli_binary_subprocess_smoke_commands() {
 
     let _ = std::fs::remove_dir_all(&empty_dir);
 }
+
+#[tokio::test]
+async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
+    use autarky_runtime::screen::{
+        CapturedFrame, FrameCapturer, ScreenCaptureError, ScreenFuture, WindowCaptureMetadata,
+        WindowInspector,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct SwitchableInspector {
+        current: Arc<Mutex<WindowCaptureMetadata>>,
+    }
+
+    impl WindowInspector for SwitchableInspector {
+        fn active_window(
+            &self,
+        ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+            let meta = self.current.lock().expect("inspector lock").clone();
+            Box::pin(async move { Ok(meta) })
+        }
+    }
+
+    struct CountingCapturer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl FrameCapturer for CountingCapturer {
+        fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let jpeg = vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0x01,
+                0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+            ];
+            Box::pin(async move {
+                Ok(CapturedFrame {
+                    jpeg_bytes: jpeg,
+                    width: 16,
+                    height: 16,
+                })
+            })
+        }
+    }
+
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&request_count);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock systemone");
+    let mock_addr = listener.local_addr().expect("mock systemone addr");
+    let app = Router::new().route(
+        "/v1/systemone",
+        post(move || {
+            let counter = Arc::clone(&req_counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "model": "clef-flash-mock",
+                    "answers": {
+                        "actionable": { "type": "noul", "noul": 0.92 },
+                        "recommended_action": {
+                            "type": "choice",
+                            "choice": "notify_warning",
+                            "probabilities": {
+                                "no_action": 0.05,
+                                "notify_warning": 0.85,
+                                "notify_error": 0.05,
+                                "prompt_user": 0.03,
+                                "alert_halted": 0.02
+                            },
+                            "confidence": 0.85
+                        },
+                        "urgency": {
+                            "type": "score",
+                            "score": 2.4,
+                            "legend": {
+                                "0": "calm",
+                                "1": "low",
+                                "2": "moderate",
+                                "3": "high",
+                                "4": "critical"
+                            },
+                            "probabilities": {
+                                "0": 0.05,
+                                "1": 0.1,
+                                "2": 0.4,
+                                "3": 0.35,
+                                "4": 0.1
+                            },
+                            "confidence": 0.8
+                        }
+                    },
+                    "usage": {
+                        "input_tokens": 120,
+                        "output_tokens": 12
+                    }
+                }))
+            }
+        }),
+    );
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let active_window = Arc::new(Mutex::new(WindowCaptureMetadata {
+        app_name: "1Password".to_string(),
+        bundle_id: Some("com.1password.1password".to_string()),
+        window_title: "Vault".to_string(),
+        private_browsing: false,
+    }));
+    let capture_calls = Arc::new(AtomicUsize::new(0));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        screen_inspector: Some(Arc::new(SwitchableInspector {
+            current: Arc::clone(&active_window),
+        })),
+        screen_capturer: Some(Arc::new(CountingCapturer {
+            calls: Arc::clone(&capture_calls),
+        })),
+        clef_endpoint: Some(format!("http://{mock_addr}")),
+        screen_poll_interval: Duration::from_secs(60),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::ToggleScreenWatcher { enabled: true })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let toggle_evt = recv_event(&mut read).await;
+    assert_eq!(toggle_evt["type"], "screen_watcher_updated");
+    assert_eq!(toggle_evt["status"]["enabled"], true);
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let blocked_evt = recv_event(&mut read).await;
+    assert_eq!(blocked_evt["type"], "screen_watcher_updated");
+    assert_eq!(blocked_evt["status"]["blockedCount"], 1);
+    assert_eq!(
+        blocked_evt["status"]["lastVerdict"]["blockedByPrivacy"],
+        true
+    );
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(request_count.load(Ordering::SeqCst), 0);
+
+    *active_window.lock().expect("inspector lock") = WindowCaptureMetadata {
+        app_name: "Terminal".to_string(),
+        bundle_id: Some("com.apple.Terminal".to_string()),
+        window_title: "build log".to_string(),
+        private_browsing: false,
+    };
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let triage_evt = recv_event(&mut read).await;
+    assert_eq!(triage_evt["type"], "screen_watcher_updated");
+    assert_eq!(triage_evt["status"]["blockedCount"], 1);
+    assert_eq!(
+        triage_evt["status"]["lastVerdict"]["blockedByPrivacy"],
+        false
+    );
+    assert_eq!(triage_evt["status"]["lastVerdict"]["actionable"], true);
+    assert_eq!(
+        triage_evt["status"]["lastVerdict"]["recommendedAction"],
+        "notify_warning"
+    );
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerKillSwitch)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_halt = false;
+    let mut saw_paused = false;
+    for _ in 0..4 {
+        let ev = recv_event(&mut read).await;
+        if ev["type"] == "kill_switch_changed" && ev["state"]["halted"] == true {
+            saw_halt = true;
+        } else if ev["type"] == "screen_watcher_updated" && ev["status"]["enabled"] == false {
+            saw_paused = true;
+        }
+        if saw_halt && saw_paused {
+            break;
+        }
+    }
+    assert!(saw_halt && saw_paused, "kill switch must pause screen watcher");
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let halted_evt = recv_event(&mut read).await;
+    assert_eq!(halted_evt["type"], "screen_watcher_updated");
+    assert_eq!(
+        halted_evt["status"]["lastVerdict"]["recommendedAction"],
+        "alert_halted"
+    );
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    mock_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcu_ping_and_set_pin_over_ws_and_path_boundary() {
+    use autarky_core::SerialPortPath;
+    use autarky_runtime::mcu::{McuDeviceDescriptor, McuTransport};
+    use std::ffi::CStr;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::io::FromRawFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut name_buf = [0 as libc::c_char; 256];
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            name_buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    let slave_path_str = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+        .to_string_lossy()
+        .to_string();
+    let serial_port = SerialPortPath::parse(&slave_path_str).expect("pty path passes validation");
+    let label = slave_path_str
+        .rsplit('/')
+        .next()
+        .unwrap_or("pty-mcu")
+        .to_string();
+
+    let mut master_reader = BufReader::new(unsafe { std::fs::File::from_raw_fd(master_fd) });
+    let mut master_writer = master_reader.get_ref().try_clone().expect("clone master fd");
+    let slave_keepalive = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let handled_cmds = Arc::new(AtomicUsize::new(0));
+    let handled_counter = Arc::clone(&handled_cmds);
+    let pty_thread = std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = master_reader.read_line(&mut line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let Ok(cmd) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                break;
+            };
+            handled_counter.fetch_add(1, Ordering::SeqCst);
+            let reply = match cmd["cmd"].as_str() {
+                Some("ping") => r#"{"event":"pong"}"#.to_string(),
+                Some("set_pin") => serde_json::json!({
+                    "event": "pin_state",
+                    "pin": cmd["pin"],
+                    "high": cmd["high"],
+                })
+                .to_string(),
+                _ => r#"{"event":"fault","reason":"unsupported"}"#.to_string(),
+            };
+            if writeln!(master_writer, "{reply}").is_err() {
+                break;
+            }
+            let _ = master_writer.flush();
+        }
+    });
+
+    let descriptor = McuDeviceDescriptor {
+        port: serial_port.clone(),
+        transport: McuTransport::UsbSerial,
+        label,
+    };
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        mcu_port_scanner: Some(Arc::new(move || vec![descriptor.clone()])),
+        mcu_io_timeout: Duration::from_secs(2),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::PingMcu {
+                port: slave_path_str.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ping_evt = recv_event(&mut read).await;
+    assert_eq!(ping_evt["type"], "mcu_ports_updated");
+    assert_eq!(ping_evt["ports"][0]["lastStatus"], "pong");
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::SetMcuPin {
+                port: slave_path_str.clone(),
+                pin: 13,
+                high: true,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let pin_evt = recv_event(&mut read).await;
+    assert_eq!(pin_evt["type"], "mcu_ports_updated");
+    assert_eq!(pin_evt["ports"][0]["lastStatus"], "pin 13 high");
+    assert_eq!(pin_evt["ports"][0]["lastTelemetry"], "gpio13=1");
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::PingMcu {
+                port: "/etc/passwd".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let invalid_evt = recv_event(&mut read).await;
+    assert_eq!(invalid_evt["type"], "error");
+    assert!(invalid_evt["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid serial port"));
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::PingMcu {
+                port: "/dev/cu.undiscovered-999".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let missing_evt = recv_event(&mut read).await;
+    assert_eq!(missing_evt["type"], "error");
+    assert!(missing_evt["message"]
+        .as_str()
+        .unwrap()
+        .contains("not discovered"));
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::TriggerKillSwitch)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let halt_evt = recv_event(&mut read).await;
+    assert_eq!(halt_evt["type"], "kill_switch_changed");
+    let voice_evt = recv_event(&mut read).await;
+    assert_eq!(voice_evt["type"], "voice_state_changed");
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::PingMcu {
+                port: slave_path_str,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let halted_mcu_evt = recv_event(&mut read).await;
+    assert_eq!(halted_mcu_evt["type"], "mcu_ports_updated");
+    assert_eq!(halted_mcu_evt["ports"][0]["lastStatus"], "halted");
+    let halted_err = recv_event(&mut read).await;
+    assert_eq!(halted_err["type"], "error");
+    assert_eq!(handled_cmds.load(Ordering::SeqCst), 2);
+
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    drop(slave_keepalive);
+    let _ = pty_thread.join();
+}
+
+#[test]
+fn cli_mcu_scan_subcommand_exits_cleanly() {
+    let bin = env!("CARGO_BIN_EXE_autarky-one");
+    let out = std::process::Command::new(bin)
+        .args(["mcu", "scan"])
+        .output()
+        .expect("run mcu scan");
+    assert!(
+        out.status.success(),
+        "mcu scan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "expected non-empty output from mcu scan"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mesh_idle_timeout_marks_silent_spoke_offline_in_snapshot() {
+    let base = temp_test_dir("mesh-idle-timeout");
+    let brain_state_dir = base.join("state");
+    let kill_switch = KillSwitchLatch::new();
+    let pair_ledger = PairTokenLedger::new();
+    let brain_identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let idle_timeout = Duration::from_millis(200);
+
+    let mesh_server = MeshServer::bind_loopback_with_idle_timeout_for_tests(
+        brain_identity.clone(),
+        allowlist.clone(),
+        pair_ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+        idle_timeout,
+    )
+    .await
+    .expect("bind loopback mesh server with short idle timeout");
+    let mesh_handle = Arc::new(mesh_server.spawn().expect("spawn mesh server"));
+    let mesh_addr = mesh_handle.local_addr();
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        state_dir: Some(brain_state_dir.clone()),
+        brain_mesh_addr: Some(MeshBindAddr::parse("100.96.0.2:7421").unwrap()),
+        brain_pubkey: brain_identity.public_key_bytes(),
+        mesh_idle_timeout: idle_timeout,
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(pair_ledger),
+        mesh_handle: Some(mesh_handle),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(brain_state_dir.join("allowlist.json")),
+        ..BrainConfig::default()
+    });
+
+    let server = web::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime.clone(),
+    )
+    .await
+    .expect("start brain web server");
+
+    let (_cookie, mut write, mut read) = login_and_connect_ws(&server).await;
+    write
+        .send(Message::Text(
+            serde_json::to_string(&UiCommand::StartPair {
+                class: DeviceClass::RaspberryPi,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let pair_evt = recv_event(&mut read).await;
+    assert_eq!(pair_evt["type"], "pair_invite_issued");
+    let invite = PairInviteUri::parse(pair_evt["uri"].as_str().expect("pair uri"))
+        .expect("parse pair uri");
+
+    let spoke_identity = PeerIdentity::generate();
+    let spoke_id = SpokeId::parse("silent-spoke-1").expect("valid spoke id");
+    let _spoke_client =
+        MeshClient::pair_with_invite_at(&invite, &spoke_identity, spoke_id.clone(), mesh_addr)
+            .await
+            .expect("spoke pairs with brain");
+
+    let paired_evt = recv_event(&mut read).await;
+    assert_eq!(paired_evt["type"], "library_updated");
+    assert!(runtime
+        .ui_snapshot()
+        .library
+        .iter()
+        .any(|d| d.id == spoke_id && d.online));
+
+    let offline_evt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = recv_event(&mut read).await;
+            if ev["type"] == "library_updated" {
+                if let Some(dev) = ev["devices"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|d| d["id"] == "silent-spoke-1"))
+                {
+                    if dev["online"] == false {
+                        return ev;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for silent spoke idle disconnect");
+    assert_eq!(offline_evt["type"], "library_updated");
+    assert!(runtime
+        .ui_snapshot()
+        .library
+        .iter()
+        .any(|d| d.id == spoke_id && !d.online));
+
+    runtime.shutdown().await;
+    server.shutdown_graceful().await;
+    let _ = std::fs::remove_dir_all(&base);
+}

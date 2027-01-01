@@ -304,16 +304,19 @@ export function App() {
       if (capability === "screen_share") {
         setOpenCardMenuId(null);
         closeDevice();
+        setSessionSpokeFilter(null);
         setActiveTab("sessions");
-        if (!client.snapshot.killSwitch.halted) {
+        if (client.snapshot.killSwitch.halted) {
+          showToast("Fleet is halted. Reset kill-switch to triage.", "error");
+        } else if (client.mode !== "live") {
+          showToast("Preview mode. Connect to a live Brain to run screen triage.");
+        } else {
           dispatchCommand({ type: "trigger_screen_triage" });
           showToast("Clef-Flash screen triage requested.");
-        } else {
-          showToast("Fleet is halted. Reset kill-switch to triage.", "error");
         }
       }
     },
-    [client.snapshot.killSwitch.halted, closeDevice, dispatchCommand, showToast],
+    [client.mode, client.snapshot.killSwitch.halted, closeDevice, dispatchCommand, showToast],
   );
 
   const handleSelectTierFilter = useCallback((tier: DeviceTier | "all") => {
@@ -585,12 +588,22 @@ export function App() {
               showToast(`Paired ${name} into Library.`);
             }}
             onPingMcu={(port) => {
+              if (client.mode !== "live") {
+                showToast(`Preview mode. Connect to a live Brain to ping ${port}.`);
+                return;
+              }
               dispatchCommand({ type: "ping_mcu", port });
-              showToast(`Ping sent to ${port}.`);
+              showToast(`Requested ping on ${port}.`);
             }}
             onSetMcuPin={(port, pin, high) => {
+              if (client.mode !== "live") {
+                showToast(
+                  `Preview mode. Connect to a live Brain to set GPIO ${pin} ${high ? "high" : "low"} on ${port}.`,
+                );
+                return;
+              }
               dispatchCommand({ type: "set_mcu_pin", port, pin, high });
-              showToast(`GPIO ${pin} set ${high ? "high" : "low"} on ${port}.`);
+              showToast(`Requested GPIO ${pin} ${high ? "high" : "low"} on ${port}.`);
             }}
           />
         )}
@@ -618,6 +631,10 @@ export function App() {
               );
             }}
             onTriggerScreenTriage={() => {
+              if (client.mode !== "live") {
+                showToast("Preview mode. Connect to a live Brain to run screen triage.");
+                return;
+              }
               dispatchCommand({ type: "trigger_screen_triage" });
               showToast("Clef-Flash screen triage requested.");
             }}
@@ -636,6 +653,7 @@ export function App() {
       {activeDeviceDetail && (
         <DeviceSheet
           detail={activeDeviceDetail}
+          halted={client.snapshot.killSwitch.halted}
           onClose={closeDevice}
           onSetRoute={handleSetRoute}
           onTriggerCapability={handleTriggerCapability}

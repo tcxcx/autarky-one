@@ -183,8 +183,8 @@ export const CAPABILITY_META: Record<
   { label: string; description: string; group: "compute" | "edge" | "mcu" }
 > = {
   screen_share: {
-    label: "Screen Sharing",
-    description: "Live background capture and Evaristo visual takeover",
+    label: "Screen Triage",
+    description: "Privacy-gated Clef-Flash 9B screen check on Brain",
     group: "compute",
   },
   ssh_terminal: {

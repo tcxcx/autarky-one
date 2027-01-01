@@ -204,13 +204,13 @@ end tell
 #[derive(Debug, Default)]
 pub struct MacOsScreenCapturer;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 struct TempCaptureGuard {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl TempCaptureGuard {
     fn create() -> Result<Self, std::io::Error> {
         use rand_core::{OsRng, RngCore};
@@ -237,7 +237,7 @@ impl TempCaptureGuard {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl Drop for TempCaptureGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);

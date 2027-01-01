@@ -146,7 +146,7 @@ export function SessionsView({
         </div>
 
         <div className="sessions-side-stack">
-          <div className="panel" aria-label="Clef-Flash Screen Triage">
+          <section className="panel" aria-label="Clef-Flash Screen Triage">
             <div className="panel-header">
               <h2 className="panel-title">Clef-Flash Screen Triage</h2>
               <span
@@ -212,9 +212,13 @@ export function SessionsView({
                         <span className="mono-tag">{lastVerdict.latencyMs} ms</span>
                       </>
                     )}
-                    <span className="mono-tag">{lastVerdict.appName}</span>
+                    {lastVerdict.appName.trim().length > 0 && (
+                      <span className="mono-tag">{lastVerdict.appName}</span>
+                    )}
                   </div>
-                  <div className="triage-summary">{lastVerdict.summaryLabel}</div>
+                  {lastVerdict.summaryLabel.trim().length > 0 && (
+                    <div className="triage-summary">{lastVerdict.summaryLabel}</div>
+                  )}
                 </div>
               ) : (
                 <div className="triage-empty">
@@ -222,7 +226,7 @@ export function SessionsView({
                 </div>
               )}
             </div>
-          </div>
+          </section>
 
           <div className="panel">
             <div className="panel-header">

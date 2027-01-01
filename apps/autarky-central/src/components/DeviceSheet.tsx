@@ -16,6 +16,7 @@ import { IconChevronRight, IconClose, IconKey, IconShield } from "./Icons";
 
 interface DeviceSheetProps {
   detail: DeviceDetailView;
+  halted: boolean;
   onClose: () => void;
   onSetRoute: (spokeId: string, route: RoutePolicy) => void;
   onTriggerCapability: (spokeId: string, capability: CapabilityAction) => void;
@@ -23,6 +24,7 @@ interface DeviceSheetProps {
 
 export function DeviceSheet({
   detail,
+  halted,
   onClose,
   onSetRoute,
   onTriggerCapability,
@@ -161,11 +163,13 @@ export function DeviceSheet({
                     </div>
                   );
                 }
+                const isHaltedTriage = support === "screen_triage" && halted;
                 return (
                   <button
                     key={capability}
                     type="button"
                     className="capability-row"
+                    disabled={isHaltedTriage}
                     onClick={() => onTriggerCapability(card.id, capability)}
                   >
                     <div>

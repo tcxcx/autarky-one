@@ -1,17 +1,22 @@
 use anyhow::{Context, Result};
 use autarky_core::{
-    AutarkyManifest, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
+    AutarkyManifest, BlockedAppSet, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
     DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetIntent, FleetRoster, HaltSource,
-    KillSwitchLatch, MeshBindAddr, MeshIpAddr, NearbyCandidateView, OpSecretRef, RoutePolicy,
-    RoutePreference, ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
+    KillSwitchLatch, McuPortView, MeshBindAddr, MeshIpAddr, NearbyCandidateView, OpSecretRef,
+    RoutePolicy, RoutePreference, ScreenAction, ScreenTriageView, ScreenWatcherStatus,
+    ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor, SerialPortPath,
     SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary,
     UiCommand, UiEvent, UiSnapshot,
 };
-use autarky_runtime::decisions::DecisionEngine;
+use autarky_runtime::decisions::{resolve_clef_model_paths, ClefSystemOneClient, DecisionEngine};
 use autarky_runtime::fs_util::atomic_write_private;
-use autarky_runtime::mcu::McuBridge;
-use autarky_runtime::mesh::{MeshEvent, MeshServerHandle, PairTokenLedger, PeerAllowlist};
+use autarky_runtime::mcu::{McuBridge, McuCommand, McuDeviceDescriptor, McuError, McuTelemetry};
+use autarky_runtime::mesh::{MeshEvent, MeshServer, MeshServerHandle, PairTokenLedger, PeerAllowlist};
 use autarky_runtime::orca::{AgentFleet, AgentProvider, OrcaProvider, OrcaProviderConfig};
+use autarky_runtime::screen::{
+    FrameCapturer, MacOsScreenCapturer, MacOsWindowInspector, PrivacyGatedScreenPipeline,
+    ScreenCaptureError, ScreenTriageBackend, WindowInspector,
+};
 use autarky_runtime::secrets::SecretVault;
 use autarky_runtime::voice::{
     CpalOutputHandle, MicCaptureStream, VadAction, VadConfig, VadUtteranceDetector, VoiceEvent,
@@ -29,6 +34,10 @@ const MAX_RECENT_TURNS: usize = 50;
 const DEFAULT_PAIR_TTL_SECS: u64 = 600;
 const SECRET_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const USB_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_SCREEN_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_MCU_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CLEF_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CLEF_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SPEAKING_DRAIN_WINDOW_MS: u64 = 15_000;
 const SECURITY_BADGE: &str = "Cloudflare One Mesh · Ed25519 · 1Password Autarky";
 const SECURITY_FOOTER: &str = "End-to-end Ed25519 mutual auth over 100.96.0.0/12 · zero plaintext secrets";
@@ -175,20 +184,12 @@ pub fn build_pair_shell_command(class: DeviceClass, uri: &str, bridge_spoke: &st
         DeviceClass::Microcontroller => {
             format!("Connect MCU via USB to Brain host ({bridge_spoke}); auto-detected in Nearby")
         }
-        DeviceClass::RaspberryPi => {
-            format!("autarky-one spoke join \"{uri}\" --spoke-id pi-node")
-        }
-        DeviceClass::MacStudioOrBook => {
-            format!("autarky-one spoke join \"{uri}\" --spoke-id mac-node")
-        }
-        DeviceClass::LinuxOmarchy => {
-            format!("autarky-one spoke join \"{uri}\" --spoke-id linux-node")
-        }
-        DeviceClass::WindowsPc => {
-            format!("autarky-one spoke join \"{uri}\" --spoke-id win-node")
-        }
-        DeviceClass::Server => {
-            format!("autarky-one spoke join \"{uri}\" --spoke-id server-node")
+        DeviceClass::RaspberryPi
+        | DeviceClass::MacStudioOrBook
+        | DeviceClass::LinuxOmarchy
+        | DeviceClass::WindowsPc
+        | DeviceClass::Server => {
+            format!("autarky-one spoke join \"{uri}\"")
         }
     }
 }
@@ -1994,6 +1995,548 @@ pub fn build_secret_plane_status(
     }
 }
 
+pub type McuPortScanner = Arc<dyn Fn() -> Vec<McuDeviceDescriptor> + Send + Sync>;
+
+struct ScreenWatcherInit {
+    inspector: Option<Arc<dyn WindowInspector>>,
+    capturer: Option<Arc<dyn FrameCapturer>>,
+    triage_backend: Option<Arc<dyn ScreenTriageBackend>>,
+    clef_model_path: Option<PathBuf>,
+    clef_mmproj_path: Option<PathBuf>,
+    clef_endpoint: Option<String>,
+    poll_interval: Duration,
+    kill_switch: KillSwitchLatch,
+    redactor: SecretRedactor,
+    events_tx: broadcast::Sender<UiEvent>,
+}
+
+#[derive(Clone)]
+pub struct ScreenWatcherActor {
+    status_tx: watch::Sender<Arc<ScreenWatcherStatus>>,
+    status_rx: watch::Receiver<Arc<ScreenWatcherStatus>>,
+    status_lock: Arc<AsyncMutex<()>>,
+    pipeline_slot: Arc<AsyncMutex<Option<Arc<PrivacyGatedScreenPipeline>>>>,
+    poll_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    init: Arc<ScreenWatcherInit>,
+}
+
+impl ScreenWatcherActor {
+    fn spawn(init: ScreenWatcherInit, initial_enabled: bool) -> Self {
+        let status = ScreenWatcherStatus {
+            enabled: false,
+            backend: "clef-flash".to_string(),
+            blocked_count: 0,
+            last_verdict: None,
+        };
+        let (status_tx, status_rx) = watch::channel(Arc::new(status));
+        let actor = Self {
+            status_tx,
+            status_rx,
+            status_lock: Arc::new(AsyncMutex::new(())),
+            pipeline_slot: Arc::new(AsyncMutex::new(None)),
+            poll_task: Arc::new(Mutex::new(None)),
+            init: Arc::new(init),
+        };
+        if initial_enabled {
+            let startup_actor = actor.clone();
+            tokio::spawn(async move {
+                let _ = startup_actor.set_enabled(true).await;
+            });
+        }
+        actor
+    }
+
+    pub fn snapshot(&self) -> Arc<ScreenWatcherStatus> {
+        self.status_rx.borrow().clone()
+    }
+
+    fn cancel_poll_task(&self) {
+        if let Ok(mut guard) = self.poll_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn publish_status(
+        &self,
+        enabled: Option<bool>,
+        blocked_count: Option<u64>,
+        last_verdict: Option<ScreenTriageView>,
+    ) -> ScreenWatcherStatus {
+        let _guard = self.status_lock.lock().await;
+        let current = (**self.status_rx.borrow()).clone();
+        let next = ScreenWatcherStatus {
+            enabled: enabled.unwrap_or(current.enabled),
+            backend: current.backend,
+            blocked_count: blocked_count.unwrap_or(current.blocked_count),
+            last_verdict: last_verdict.or(current.last_verdict),
+        };
+        let _ = self.status_tx.send(Arc::new(next.clone()));
+        next
+    }
+
+    async fn ensure_pipeline(&self) -> Result<Arc<PrivacyGatedScreenPipeline>, String> {
+        let mut slot = self.pipeline_slot.lock().await;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let inspector = self
+            .init
+            .inspector
+            .clone()
+            .unwrap_or_else(|| Arc::new(MacOsWindowInspector));
+        let capturer = self
+            .init
+            .capturer
+            .clone()
+            .unwrap_or_else(|| Arc::new(MacOsScreenCapturer));
+        let triage_backend: Arc<dyn ScreenTriageBackend> =
+            if let Some(backend) = self.init.triage_backend.clone() {
+                backend
+            } else if let Some(endpoint) = self.init.clef_endpoint.as_deref() {
+                let client = ClefSystemOneClient::with_endpoint(
+                    endpoint,
+                    None,
+                    DEFAULT_CLEF_REQUEST_TIMEOUT,
+                    self.init.kill_switch.clone(),
+                )
+                .map_err(|err| err.to_string())?;
+                Arc::new(client)
+            } else {
+                let (model_path, mmproj_path) = match (
+                    self.init.clef_model_path.clone(),
+                    self.init.clef_mmproj_path.clone(),
+                ) {
+                    (Some(model), Some(mmproj)) => (model, mmproj),
+                    _ => resolve_clef_model_paths().ok_or_else(|| {
+                        "Clef-Flash model files not found; pass --clef-model and --clef-mmproj"
+                            .to_string()
+                    })?,
+                };
+                let client = ClefSystemOneClient::start_with_llama(
+                    &model_path,
+                    &mmproj_path,
+                    DEFAULT_CLEF_STARTUP_TIMEOUT,
+                    DEFAULT_CLEF_REQUEST_TIMEOUT,
+                    self.init.kill_switch.clone(),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+                Arc::new(client)
+            };
+
+        let pipeline = Arc::new(PrivacyGatedScreenPipeline::new(
+            inspector,
+            capturer,
+            triage_backend,
+            BlockedAppSet::security_defaults(),
+            self.init.kill_switch.clone(),
+            Arc::new(self.init.redactor.clone()),
+        ));
+        *slot = Some(Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
+
+    pub async fn set_enabled(&self, enabled: bool) -> ScreenWatcherStatus {
+        self.cancel_poll_task();
+        let effective_enabled = enabled && !self.init.kill_switch.is_halted();
+        let status = self
+            .publish_status(Some(effective_enabled), None, None)
+            .await;
+
+        if effective_enabled {
+            let actor = self.clone();
+            let interval = self.init.poll_interval.max(Duration::from_millis(50));
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if actor.init.kill_switch.is_halted() || !actor.snapshot().enabled {
+                        break;
+                    }
+                    let next = actor.triage_once().await;
+                    let _ = actor
+                        .init
+                        .events_tx
+                        .send(UiEvent::ScreenWatcherUpdated { status: next });
+                }
+            });
+            if let Ok(mut guard) = self.poll_task.lock() {
+                *guard = Some(handle);
+            }
+        }
+        status
+    }
+
+    pub async fn pause_on_halt(&self) -> Option<ScreenWatcherStatus> {
+        self.cancel_poll_task();
+        if !self.snapshot().enabled {
+            return None;
+        }
+        Some(self.publish_status(Some(false), None, None).await)
+    }
+
+    pub async fn triage_once(&self) -> ScreenWatcherStatus {
+        if self.init.kill_switch.is_halted() {
+            let verdict = ScreenTriageView {
+                actionable: false,
+                actionable_prob: 0.0,
+                recommended_action: ScreenAction::AlertHalted,
+                urgency_score: 0.0,
+                app_name: self.init.redactor.scrub(""),
+                summary_label: self
+                    .init
+                    .redactor
+                    .scrub("Screen triage refused: halted by kill switch"),
+                captured_at_ms: now_epoch_ms(),
+                latency_ms: 0,
+                blocked_by_privacy: false,
+            };
+            return self.publish_status(None, None, Some(verdict)).await;
+        }
+
+        let pipeline = match self.ensure_pipeline().await {
+            Ok(p) => p,
+            Err(err) => {
+                let verdict = ScreenTriageView {
+                    actionable: false,
+                    actionable_prob: 0.0,
+                    recommended_action: ScreenAction::NoAction,
+                    urgency_score: 0.0,
+                    app_name: self.init.redactor.scrub(""),
+                    summary_label: self
+                        .init
+                        .redactor
+                        .scrub(&format!("Clef-Flash unavailable: {err}")),
+                    captured_at_ms: now_epoch_ms(),
+                    latency_ms: 0,
+                    blocked_by_privacy: false,
+                };
+                return self.publish_status(None, None, Some(verdict)).await;
+            }
+        };
+
+        if self.init.kill_switch.is_halted() {
+            let verdict = ScreenTriageView {
+                actionable: false,
+                actionable_prob: 0.0,
+                recommended_action: ScreenAction::AlertHalted,
+                urgency_score: 0.0,
+                app_name: self.init.redactor.scrub(""),
+                summary_label: self
+                    .init
+                    .redactor
+                    .scrub("Screen triage refused: halted by kill switch"),
+                captured_at_ms: now_epoch_ms(),
+                latency_ms: 0,
+                blocked_by_privacy: false,
+            };
+            return self.publish_status(None, None, Some(verdict)).await;
+        }
+
+        match pipeline.capture_and_triage_once("autarky-one brain").await {
+            Ok(verdict) => {
+                let blocked_count = pipeline.blocked_count();
+                self.publish_status(None, Some(blocked_count), Some(verdict))
+                    .await
+            }
+            Err(ScreenCaptureError::Halted) => {
+                let verdict = ScreenTriageView {
+                    actionable: false,
+                    actionable_prob: 0.0,
+                    recommended_action: ScreenAction::AlertHalted,
+                    urgency_score: 0.0,
+                    app_name: self.init.redactor.scrub(""),
+                    summary_label: self
+                        .init
+                        .redactor
+                        .scrub("Screen triage refused: halted by kill switch"),
+                    captured_at_ms: now_epoch_ms(),
+                    latency_ms: 0,
+                    blocked_by_privacy: false,
+                };
+                self.publish_status(None, Some(pipeline.blocked_count()), Some(verdict))
+                    .await
+            }
+            Err(err) => {
+                let verdict = ScreenTriageView {
+                    actionable: false,
+                    actionable_prob: 0.0,
+                    recommended_action: ScreenAction::NoAction,
+                    urgency_score: 0.0,
+                    app_name: self.init.redactor.scrub(""),
+                    summary_label: self
+                        .init
+                        .redactor
+                        .scrub(&format!("Screen triage error: {err}")),
+                    captured_at_ms: now_epoch_ms(),
+                    latency_ms: 0,
+                    blocked_by_privacy: false,
+                };
+                self.publish_status(None, Some(pipeline.blocked_count()), Some(verdict))
+                    .await
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel_poll_task();
+        let _ = self.publish_status(Some(false), None, None).await;
+        let mut slot = self.pipeline_slot.lock().await;
+        slot.take();
+    }
+}
+
+fn descriptors_to_mcu_views(
+    descriptors: Vec<McuDeviceDescriptor>,
+    previous: &[McuPortView],
+) -> Vec<McuPortView> {
+    descriptors
+        .into_iter()
+        .map(|desc| {
+            let port_str = desc.port.as_str().to_string();
+            let prev = previous.iter().find(|item| item.port == port_str);
+            McuPortView {
+                port: port_str,
+                label: desc.label,
+                last_status: prev.and_then(|item| item.last_status.clone()),
+                last_telemetry: prev.and_then(|item| item.last_telemetry.clone()),
+            }
+        })
+        .collect()
+}
+
+fn format_mcu_telemetry(
+    telemetry: McuTelemetry,
+    redactor: &SecretRedactor,
+) -> (String, Option<ScrubbedText>, Option<ScrubbedText>) {
+    match telemetry {
+        McuTelemetry::Pong => ("pong".to_string(), None, None),
+        McuTelemetry::PinState { pin, high } => {
+            let state = if high { "high" } else { "low" };
+            (
+                format!("pin {pin} {state}"),
+                Some(redactor.scrub(&format!("gpio{pin}={}", if high { 1 } else { 0 }))),
+                None,
+            )
+        }
+        McuTelemetry::Reading { sensor, value } => (
+            "reading".to_string(),
+            Some(redactor.scrub(&format!("{sensor}={value}"))),
+            None,
+        ),
+        McuTelemetry::LeaseApplied { target_id } => (
+            "lease applied".to_string(),
+            Some(redactor.scrub(&target_id)),
+            None,
+        ),
+        McuTelemetry::Fault { reason } => {
+            let scrubbed = redactor.scrub(&reason);
+            let status = format!("error: {}", scrubbed.as_str());
+            (status, None, Some(scrubbed))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct McuActor {
+    ports_tx: watch::Sender<Arc<Vec<McuPortView>>>,
+    ports_rx: watch::Receiver<Arc<Vec<McuPortView>>>,
+    ports_lock: Arc<AsyncMutex<()>>,
+    scan_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    io_timeout: Duration,
+    kill_switch: KillSwitchLatch,
+    redactor: SecretRedactor,
+}
+
+impl McuActor {
+    fn spawn(
+        scanner: Option<McuPortScanner>,
+        scan_interval: Option<Duration>,
+        events_tx: broadcast::Sender<UiEvent>,
+        io_timeout: Duration,
+        kill_switch: KillSwitchLatch,
+        redactor: SecretRedactor,
+    ) -> Self {
+        let initial = match &scanner {
+            Some(scan_fn) => descriptors_to_mcu_views(scan_fn(), &[]),
+            None => Vec::new(),
+        };
+        let (ports_tx, ports_rx) = watch::channel(Arc::new(initial));
+        let actor = Self {
+            ports_tx,
+            ports_rx,
+            ports_lock: Arc::new(AsyncMutex::new(())),
+            scan_task: Arc::new(Mutex::new(None)),
+            io_timeout,
+            kill_switch,
+            redactor,
+        };
+
+        if let (Some(scan_fn), Some(interval)) = (scanner, scan_interval) {
+            let scan_actor = actor.clone();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(50)));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let scanner_clone = Arc::clone(&scan_fn);
+                    let descriptors = tokio::task::spawn_blocking(move || scanner_clone())
+                        .await
+                        .unwrap_or_default();
+                    if let Some(updated) = scan_actor.replace_scanned(descriptors).await {
+                        let _ = events_tx.send(UiEvent::McuPortsUpdated { ports: updated });
+                    }
+                }
+            });
+            if let Ok(mut guard) = actor.scan_task.lock() {
+                *guard = Some(handle);
+            }
+        }
+
+        actor
+    }
+
+    pub fn snapshot(&self) -> Arc<Vec<McuPortView>> {
+        self.ports_rx.borrow().clone()
+    }
+
+    async fn replace_scanned(
+        &self,
+        descriptors: Vec<McuDeviceDescriptor>,
+    ) -> Option<Vec<McuPortView>> {
+        let _guard = self.ports_lock.lock().await;
+        let current = (**self.ports_rx.borrow()).clone();
+        let next = descriptors_to_mcu_views(descriptors, &current);
+        if next == current {
+            return None;
+        }
+        let _ = self.ports_tx.send(Arc::new(next.clone()));
+        Some(next)
+    }
+
+    async fn update_port_status(
+        &self,
+        port: &str,
+        status: String,
+        telemetry: Option<ScrubbedText>,
+        keep_existing_telemetry: bool,
+    ) -> Option<Vec<McuPortView>> {
+        let _guard = self.ports_lock.lock().await;
+        let mut next = (**self.ports_rx.borrow()).clone();
+        let entry = next.iter_mut().find(|item| item.port == port)?;
+        entry.last_status = Some(status);
+        if !keep_existing_telemetry || telemetry.is_some() {
+            entry.last_telemetry = telemetry;
+        }
+        let _ = self.ports_tx.send(Arc::new(next.clone()));
+        Some(next)
+    }
+
+    pub async fn execute_command(&self, port: &str, command: McuCommand) -> Vec<UiEvent> {
+        let mut emitted = Vec::new();
+        if self.kill_switch.is_halted() {
+            if let Some(ports) = self
+                .update_port_status(port, "halted".to_string(), None, true)
+                .await
+            {
+                emitted.push(UiEvent::McuPortsUpdated { ports });
+            }
+            emitted.push(UiEvent::Error {
+                message: self
+                    .redactor
+                    .scrub("MCU command refused: fleet is halted"),
+            });
+            return emitted;
+        }
+
+        let serial_port = match SerialPortPath::parse(port) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                emitted.push(UiEvent::Error {
+                    message: self
+                        .redactor
+                        .scrub(&format!("invalid serial port path: {port}")),
+                });
+                return emitted;
+            }
+        };
+
+        let is_discovered = self
+            .snapshot()
+            .iter()
+            .any(|entry| entry.port == serial_port.as_str());
+        if !is_discovered {
+            emitted.push(UiEvent::Error {
+                message: self
+                    .redactor
+                    .scrub(&format!("MCU port not discovered: {}", serial_port.as_str())),
+            });
+            return emitted;
+        }
+
+        match McuBridge::send_command_to_port(&serial_port, &command, self.io_timeout).await {
+            Ok(telemetry) => {
+                let (status, last_telemetry, err_msg) =
+                    format_mcu_telemetry(telemetry, &self.redactor);
+                let keep_existing = last_telemetry.is_none() && err_msg.is_none();
+                if let Some(ports) = self
+                    .update_port_status(
+                        serial_port.as_str(),
+                        status,
+                        last_telemetry,
+                        keep_existing,
+                    )
+                    .await
+                {
+                    emitted.push(UiEvent::McuPortsUpdated { ports });
+                }
+                if let Some(msg) = err_msg {
+                    emitted.push(UiEvent::Error { message: msg });
+                }
+            }
+            Err(McuError::Timeout(_)) => {
+                if let Some(ports) = self
+                    .update_port_status(serial_port.as_str(), "timeout".to_string(), None, true)
+                    .await
+                {
+                    emitted.push(UiEvent::McuPortsUpdated { ports });
+                }
+                emitted.push(UiEvent::Error {
+                    message: self
+                        .redactor
+                        .scrub(&format!("MCU timeout on {}", serial_port.as_str())),
+                });
+            }
+            Err(err) => {
+                let scrubbed = self.redactor.scrub(&err.to_string());
+                if let Some(ports) = self
+                    .update_port_status(
+                        serial_port.as_str(),
+                        format!("error: {}", scrubbed.as_str()),
+                        None,
+                        true,
+                    )
+                    .await
+                {
+                    emitted.push(UiEvent::McuPortsUpdated { ports });
+                }
+                emitted.push(UiEvent::Error { message: scrubbed });
+            }
+        }
+        emitted
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.scan_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 pub struct BrainConfig {
     pub manifest: Option<AutarkyManifest>,
     pub state_dir: Option<PathBuf>,
@@ -2005,6 +2548,7 @@ pub struct BrainConfig {
     pub orca_poll_interval: Duration,
     pub enable_background_probes: bool,
     pub secret_refresh_interval: Duration,
+    pub mesh_idle_timeout: Duration,
     pub kill_switch: Option<KillSwitchLatch>,
     pub pair_ledger: Option<PairTokenLedger>,
     pub mesh_handle: Option<Arc<MeshServerHandle>>,
@@ -2015,6 +2559,17 @@ pub struct BrainConfig {
     pub voice_output: Option<CpalOutputHandle>,
     pub orca_provider: Option<Arc<OrcaProvider>>,
     pub secret_vault: Option<Arc<SecretVault>>,
+    pub screen_inspector: Option<Arc<dyn WindowInspector>>,
+    pub screen_capturer: Option<Arc<dyn FrameCapturer>>,
+    pub screen_triage_backend: Option<Arc<dyn ScreenTriageBackend>>,
+    pub clef_model_path: Option<PathBuf>,
+    pub clef_mmproj_path: Option<PathBuf>,
+    pub clef_endpoint: Option<String>,
+    pub screen_watcher_enabled: bool,
+    pub screen_poll_interval: Duration,
+    pub mcu_port_scanner: Option<McuPortScanner>,
+    pub mcu_scan_interval: Duration,
+    pub mcu_io_timeout: Duration,
     pub redactor: SecretRedactor,
 }
 
@@ -2031,6 +2586,7 @@ impl Default for BrainConfig {
             orca_poll_interval: Duration::from_secs(15),
             enable_background_probes: false,
             secret_refresh_interval: SECRET_REFRESH_INTERVAL,
+            mesh_idle_timeout: MeshServer::DEFAULT_IDLE_TIMEOUT,
             kill_switch: None,
             pair_ledger: None,
             mesh_handle: None,
@@ -2041,6 +2597,17 @@ impl Default for BrainConfig {
             voice_output: None,
             orca_provider: None,
             secret_vault: None,
+            screen_inspector: None,
+            screen_capturer: None,
+            screen_triage_backend: None,
+            clef_model_path: None,
+            clef_mmproj_path: None,
+            clef_endpoint: None,
+            screen_watcher_enabled: false,
+            screen_poll_interval: DEFAULT_SCREEN_POLL_INTERVAL,
+            mcu_port_scanner: None,
+            mcu_scan_interval: USB_SCAN_INTERVAL,
+            mcu_io_timeout: DEFAULT_MCU_IO_TIMEOUT,
             redactor: SecretRedactor::with_default_blocklist(),
         }
     }
@@ -2054,6 +2621,8 @@ pub struct BrainRuntime {
     pub sessions: SessionHubActor,
     pub voice: VoiceTurnActor,
     pub secrets: SecretPlaneActor,
+    pub screen_watcher: ScreenWatcherActor,
+    pub mcu: McuActor,
     turn_ctx: TurnExecutorContext,
     mesh_handle: Option<Arc<MeshServerHandle>>,
     mesh_bridge_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -2125,6 +2694,37 @@ impl BrainRuntime {
             config.enable_background_probes,
             config.secret_refresh_interval,
         );
+        let screen_watcher = ScreenWatcherActor::spawn(
+            ScreenWatcherInit {
+                inspector: config.screen_inspector,
+                capturer: config.screen_capturer,
+                triage_backend: config.screen_triage_backend,
+                clef_model_path: config.clef_model_path,
+                clef_mmproj_path: config.clef_mmproj_path,
+                clef_endpoint: config.clef_endpoint,
+                poll_interval: config.screen_poll_interval,
+                kill_switch: kill_switch.clone(),
+                redactor: config.redactor.clone(),
+                events_tx: events_tx.clone(),
+            },
+            config.screen_watcher_enabled,
+        );
+        let mcu_scanner = config.mcu_port_scanner.or_else(|| {
+            config
+                .enable_background_probes
+                .then(|| -> McuPortScanner { Arc::new(McuBridge::scan_usb_serial_ports) })
+        });
+        let mcu_scan_interval = config
+            .enable_background_probes
+            .then_some(config.mcu_scan_interval);
+        let mcu = McuActor::spawn(
+            mcu_scanner,
+            mcu_scan_interval,
+            events_tx.clone(),
+            config.mcu_io_timeout,
+            kill_switch.clone(),
+            config.redactor.clone(),
+        );
 
         let mesh_bridge_task = if let Some(mesh_handle) = &config.mesh_handle {
             let mut mesh_rx = mesh_handle.subscribe_events();
@@ -2132,6 +2732,7 @@ impl BrainRuntime {
             let mesh_registry = registry.clone();
             let mesh_secrets = secrets.clone();
             let mesh_voice = voice.clone();
+            let mesh_screen = screen_watcher.clone();
             let mesh_kill_switch = kill_switch.clone();
             let mesh_events_tx = events_tx.clone();
             let mesh_allowlist = config.allowlist;
@@ -2201,6 +2802,7 @@ impl BrainRuntime {
                         }
                         Ok(MeshEvent::HaltReceived { epoch, source }) => {
                             mesh_voice.force_stop_now();
+                            let paused_screen = mesh_screen.pause_on_halt().await;
                             if let Some(mesh) = mesh_broadcast.upgrade() {
                                 mesh.broadcast_halt(source, epoch);
                             }
@@ -2210,6 +2812,10 @@ impl BrainRuntime {
                                 listening: false,
                                 speaking: false,
                             });
+                            if let Some(status) = paused_screen {
+                                let _ = mesh_events_tx
+                                    .send(UiEvent::ScreenWatcherUpdated { status });
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -2227,6 +2833,8 @@ impl BrainRuntime {
             sessions,
             voice,
             secrets,
+            screen_watcher,
+            mcu,
             turn_ctx,
             mesh_handle: config.mesh_handle,
             mesh_bridge_task: Arc::new(Mutex::new(mesh_bridge_task)),
@@ -2249,6 +2857,8 @@ impl BrainRuntime {
                 task.abort();
             }
         }
+        self.mcu.shutdown();
+        self.screen_watcher.shutdown().await;
         self.voice.shutdown().await;
     }
 
@@ -2258,19 +2868,16 @@ impl BrainRuntime {
         let sessions = self.sessions.snapshot();
         let voice = self.voice.snapshot();
         let secret_plane = self.secrets.snapshot();
+        let screen_watcher = self.screen_watcher.snapshot();
+        let mcu_ports = self.mcu.snapshot();
 
         UiSnapshot {
             version: reg.version,
             theme: reg.theme,
             kill_switch: self.kill_switch.snapshot(),
             secret_plane: (*secret_plane).clone(),
-            screen_watcher: ScreenWatcherStatus {
-                enabled: false,
-                backend: "clef-flash".to_string(),
-                blocked_count: 0,
-                last_verdict: None,
-            },
-            mcu_ports: Vec::new(),
+            screen_watcher: (*screen_watcher).clone(),
+            mcu_ports: (*mcu_ports).clone(),
             library: reg.library.clone(),
             nearby: (*nearby).clone(),
             sessions: (*sessions).clone(),
@@ -2378,6 +2985,7 @@ impl BrainRuntime {
             UiCommand::TriggerKillSwitch => {
                 let state = self.kill_switch.trip(HaltSource::UiButton);
                 self.voice.force_stop_now();
+                let paused_screen = self.screen_watcher.pause_on_halt().await;
                 if let Some(mesh) = &self.mesh_handle {
                     mesh.broadcast_halt(HaltSource::UiButton, state.epoch);
                 }
@@ -2386,6 +2994,9 @@ impl BrainRuntime {
                     listening: false,
                     speaking: false,
                 });
+                if let Some(status) = paused_screen {
+                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
+                }
             }
             UiCommand::ResetKillSwitch => {
                 let state = self.kill_switch.reset();
@@ -2404,6 +3015,9 @@ impl BrainRuntime {
                     .await;
                 if outcome_label == "halt_automation" {
                     self.voice.force_stop_now();
+                    if let Some(status) = self.screen_watcher.pause_on_halt().await {
+                        emitted.push(UiEvent::ScreenWatcherUpdated { status });
+                    }
                 }
                 let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
                 if let Some(turn) = self
@@ -2414,15 +3028,23 @@ impl BrainRuntime {
                     emitted.push(UiEvent::TurnRecorded { turn });
                 }
             }
-            UiCommand::ToggleScreenWatcher { .. } | UiCommand::TriggerScreenTriage => {
-                emitted.push(UiEvent::Error {
-                    message: self.redactor.scrub("screen watcher is not yet wired"),
-                });
+            UiCommand::ToggleScreenWatcher { enabled } => {
+                let status = self.screen_watcher.set_enabled(enabled).await;
+                emitted.push(UiEvent::ScreenWatcherUpdated { status });
             }
-            UiCommand::PingMcu { .. } | UiCommand::SetMcuPin { .. } => {
-                emitted.push(UiEvent::Error {
-                    message: self.redactor.scrub("mcu control bridge is not yet wired"),
-                });
+            UiCommand::TriggerScreenTriage => {
+                let status = self.screen_watcher.triage_once().await;
+                emitted.push(UiEvent::ScreenWatcherUpdated { status });
+            }
+            UiCommand::PingMcu { port } => {
+                emitted.extend(self.mcu.execute_command(&port, McuCommand::Ping).await);
+            }
+            UiCommand::SetMcuPin { port, pin, high } => {
+                emitted.extend(
+                    self.mcu
+                        .execute_command(&port, McuCommand::SetPin { pin, high })
+                        .await,
+                );
             }
         }
         self.broadcast(emitted)
@@ -2656,18 +3278,15 @@ mod tests {
     #[test]
     fn build_pair_shell_command_uses_honest_commands() {
         let uri = "evaristo://pair?token=pk_abc&brain=100.96.0.2:7421&exp=9999&tier=tier-a&pk=00";
-        for (class, expected_id) in [
-            (DeviceClass::MacStudioOrBook, "mac-node"),
-            (DeviceClass::LinuxOmarchy, "linux-node"),
-            (DeviceClass::WindowsPc, "win-node"),
-            (DeviceClass::Server, "server-node"),
-            (DeviceClass::RaspberryPi, "pi-node"),
+        for class in [
+            DeviceClass::MacStudioOrBook,
+            DeviceClass::LinuxOmarchy,
+            DeviceClass::WindowsPc,
+            DeviceClass::Server,
+            DeviceClass::RaspberryPi,
         ] {
             let cmd = build_pair_shell_command(class, uri, "brain-mac");
-            assert_eq!(
-                cmd,
-                format!("autarky-one spoke join \"{uri}\" --spoke-id {expected_id}")
-            );
+            assert_eq!(cmd, format!("autarky-one spoke join \"{uri}\""));
         }
         let mcu_cmd = build_pair_shell_command(DeviceClass::Microcontroller, uri, "brain-mac");
         assert_eq!(
