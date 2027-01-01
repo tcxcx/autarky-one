@@ -4613,3 +4613,237 @@ async fn phase4_startup_reloads_running_checkpoint_as_paused_scrubbed_without_ex
     runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn phase4_startup_restored_checkpoint_can_steer_resume_and_cancel() {
+    use autarky_core::{
+        FleetIntent, MouseButton, NodeTaskStatus, Norm1000Point, TaskId, UiEvent,
+    };
+    use autarky_runtime::vision_agent::VlmToolCall;
+
+    let base = temp_test_dir("p4-checkpoint-actions");
+    let cp_dir = base.join("checkpoints");
+    std::fs::create_dir_all(&cp_dir).expect("create checkpoints dir");
+    let sha = "a".repeat(64);
+    let cp_9001 = format!(
+        r#"{{
+  "taskId": 9001,
+  "target": {{
+    "spokeId": "node1-mac",
+    "displayId": 1,
+    "sessionBootId": "boot-live-01"
+  }},
+  "goal": "Finish deployment workflow",
+  "status": "paused",
+  "completedSteps": [
+    {{
+      "stepIdx": 0,
+      "actionSummary": "Clicked open button",
+      "fingerprintHex": "aabbccdd",
+      "verified": true,
+      "postFrameSha256Hex": "{sha}",
+      "executedAtMs": 1700000000000
+    }}
+  ],
+  "corrections": [],
+  "updatedAtMs": 1700000001000
+}}"#
+    );
+    let cp_9002 = format!(
+        r#"{{
+  "taskId": 9002,
+  "target": {{
+    "spokeId": "node1-mac",
+    "displayId": 1,
+    "sessionBootId": "boot-stale-99"
+  }},
+  "goal": "Stale reboot checkpoint",
+  "status": "paused",
+  "completedSteps": [
+    {{
+      "stepIdx": 0,
+      "actionSummary": "Old boot step",
+      "fingerprintHex": "11223344",
+      "verified": true,
+      "postFrameSha256Hex": "{sha}",
+      "executedAtMs": 1700000002000
+    }}
+  ],
+  "corrections": [],
+  "updatedAtMs": 1700000003000
+}}"#
+    );
+    std::fs::write(cp_dir.join("task-9001.json"), cp_9001).expect("write cp 9001");
+    std::fs::write(cp_dir.join("task-9002.json"), cp_9002).expect("write cp 9002");
+
+    let host = Arc::new(autarky_runtime::desktop::FakeDesktopHost::new());
+    let local_session = make_desktop_session(Arc::clone(&host), "boot-live-01");
+    let local_spoke = SpokeId::parse("node1-mac").expect("spoke");
+    let vlm = Arc::new(ScriptedVisionModel::new(vec![
+        VlmToolCall::Click {
+            point: Norm1000Point::try_new(500, 500).expect("pt"),
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        VlmToolCall::Done {
+            summary: "resumed step finished".to_string(),
+        },
+    ]));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: local_spoke.clone(),
+        local_desktop_session: Some(local_session),
+        vlm_model: Some(vlm.clone()),
+        ..BrainConfig::default()
+    });
+    let mut events_rx = runtime.subscribe_events();
+    let caps_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < caps_deadline {
+        if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke {
+                break;
+            }
+        }
+    }
+
+    let initial_summary = runtime.workers.summary_for(&local_spoke);
+    assert!(initial_summary.busy);
+    assert_eq!(
+        initial_summary.active_task.as_ref().map(|t| t.task_id),
+        Some(TaskId(9002))
+    );
+
+    let stale_resume = runtime
+        .handle_ui_command(UiCommand::ResumeNodeTask {
+            spoke_id: local_spoke.clone(),
+            task_id: TaskId(9002),
+        })
+        .await;
+    assert!(
+        matches!(stale_resume.first(), Some(UiEvent::Error { .. })),
+        "stale sessionBootId checkpoint resume must fail cleanly: {stale_resume:?}"
+    );
+    assert_eq!(
+        runtime
+            .device_detail("node1-mac")
+            .expect("detail")
+            .recent_tasks
+            .iter()
+            .find(|t| t.task_id == TaskId(9002))
+            .map(|t| t.status),
+        Some(NodeTaskStatus::Paused)
+    );
+
+    let steer_res = runtime
+        .handle_ui_command(UiCommand::SteerNodeTask {
+            spoke_id: local_spoke.clone(),
+            task_id: TaskId(9001),
+            correction: "prefer secondary button Bearer eyJ.steerSecret.sig".to_string(),
+        })
+        .await;
+    assert!(steer_res.is_empty(), "steer restored checkpoint failed: {steer_res:?}");
+    let steered_json =
+        std::fs::read_to_string(cp_dir.join("task-9001.json")).expect("read steered cp 9001");
+    assert!(steered_json.contains("prefer secondary button"));
+    assert!(!steered_json.contains("eyJ.steerSecret.sig"));
+    assert!(steered_json.contains("[REDACTED]"));
+
+    let resume_res = runtime
+        .handle_ui_command(UiCommand::ResumeNodeTask {
+            spoke_id: local_spoke.clone(),
+            task_id: TaskId(9001),
+        })
+        .await;
+    assert!(resume_res.is_empty(), "resume restored checkpoint failed: {resume_res:?}");
+
+    let mut resumed_done = None;
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while resumed_done.is_none() && Instant::now() < done_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke
+                && task.task_id == TaskId(9001)
+                && task.status == NodeTaskStatus::Succeeded
+            {
+                resumed_done = Some(task);
+            }
+        }
+    }
+    let finished = resumed_done.expect("resumed task 9001 must succeed");
+    let step_indices: Vec<u16> = finished.recent_steps.iter().map(|s| s.step_idx).collect();
+    assert_eq!(
+        step_indices,
+        vec![0, 1],
+        "resumed checkpoint must continue at step 1 without repeating step 0"
+    );
+    assert!(
+        vlm.seen_corrections()
+            .iter()
+            .any(|list| list.iter().any(|c| c.contains("prefer secondary button"))),
+        "steered correction must be passed into resumed VLM loop"
+    );
+
+    let cancel_res = runtime
+        .handle_ui_command(UiCommand::CancelNodeTask {
+            spoke_id: local_spoke.clone(),
+            task_id: TaskId(9002),
+        })
+        .await;
+    assert!(cancel_res.is_empty(), "cancel restored checkpoint failed: {cancel_res:?}");
+
+    let summary_after_cancel = runtime.workers.summary_for(&local_spoke);
+    assert!(
+        !summary_after_cancel.busy,
+        "cancelling last restored checkpoint must clear busy flag"
+    );
+    assert!(summary_after_cancel.active_task.is_none());
+    let detail_after_cancel = runtime.device_detail("node1-mac").expect("detail");
+    assert_eq!(
+        detail_after_cancel
+            .recent_tasks
+            .iter()
+            .find(|t| t.task_id == TaskId(9002))
+            .map(|t| t.status),
+        Some(NodeTaskStatus::Cancelled)
+    );
+    let cancelled_json =
+        std::fs::read_to_string(cp_dir.join("task-9002.json")).expect("read cancelled cp 9002");
+    let parsed_cancelled: serde_json::Value =
+        serde_json::from_str(&cancelled_json).expect("parse cancelled cp json");
+    assert_eq!(parsed_cancelled["status"], "cancelled");
+
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(local_spoke.clone()),
+            intent: FleetIntent::StatusSummary,
+            instruction: None,
+        })
+        .await;
+    let followup_deadline = Instant::now() + Duration::from_secs(3);
+    let mut followup_done = false;
+    while !followup_done && Instant::now() < followup_deadline {
+        if let Ok(Ok(UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id == local_spoke
+                && task.task_id != TaskId(9001)
+                && task.task_id != TaskId(9002)
+                && task.status == NodeTaskStatus::Succeeded
+            {
+                followup_done = true;
+            }
+        }
+    }
+    assert!(followup_done, "follow-up task must succeed");
+    let final_summary = runtime.workers.summary_for(&local_spoke);
+    assert!(!final_summary.busy);
+    assert!(final_summary.active_task.is_none());
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}

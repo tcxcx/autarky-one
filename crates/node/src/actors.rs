@@ -2793,15 +2793,29 @@ impl ScreenWatcherActor {
         }
     }
 
-    pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        self.cancel_poll_task();
-        let _ = self.publish_status(Some(false), None, None, None).await;
+    pub async fn is_clef_resident(&self) -> bool {
+        self.triage_backend_slot.lock().await.is_some()
+    }
+
+    pub async fn unload_clef_backend(&self) {
+        let was_enabled = self.snapshot().enabled;
+        let status = self.set_enabled(false).await;
+        if was_enabled && !*self.shutdown_rx.borrow() {
+            let _ = self
+                .init
+                .events_tx
+                .send(UiEvent::ScreenWatcherUpdated { status });
+        }
         let mut slot = self.pipeline_slot.lock().await;
         slot.take();
         drop(slot);
         let mut backend_slot = self.triage_backend_slot.lock().await;
         backend_slot.take();
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.unload_clef_backend().await;
     }
 }
 
@@ -3279,7 +3293,7 @@ impl BrainRuntime {
             mesh_handle: config.mesh_handle.as_ref().map(Arc::downgrade),
             checkpoint_store,
             local_desktop_session: config.local_desktop_session,
-            vlm_model: config.vlm_model,
+            vlm_client_slot: Arc::new(AsyncMutex::new(config.vlm_model)),
             vlm_config: config.vlm_config,
             secret_vault: Arc::clone(&shared_vault_slot),
             redactor: config.redactor.clone(),
@@ -3715,17 +3729,9 @@ impl BrainRuntime {
                             .redactor
                             .scrub("fleet is halted; reset kill-switch before resuming"),
                     });
-                } else if !self.workers.send_desktop_control(
-                    &spoke_id,
-                    task_id,
-                    TaskControlCmd::Resume,
-                ) {
+                } else if let Err(err) = self.workers.resume_desktop_task(&spoke_id, task_id) {
                     emitted.push(UiEvent::Error {
-                        message: self.redactor.scrub(&format!(
-                            "no active desktop task #{} on {}",
-                            task_id.0,
-                            spoke_id.as_str()
-                        )),
+                        message: self.redactor.scrub(&err),
                     });
                 }
             }
@@ -3735,19 +3741,12 @@ impl BrainRuntime {
                 correction,
             } => {
                 let scrubbed = self.redactor.scrub(&correction).as_str().to_string();
-                if !self.workers.send_desktop_control(
-                    &spoke_id,
-                    task_id,
-                    TaskControlCmd::Steer {
-                        correction: scrubbed,
-                    },
-                ) {
+                if let Err(err) = self
+                    .workers
+                    .steer_desktop_task(&spoke_id, task_id, scrubbed)
+                {
                     emitted.push(UiEvent::Error {
-                        message: self.redactor.scrub(&format!(
-                            "no active desktop task #{} on {}",
-                            task_id.0,
-                            spoke_id.as_str()
-                        )),
+                        message: self.redactor.scrub(&err),
                     });
                 }
             }

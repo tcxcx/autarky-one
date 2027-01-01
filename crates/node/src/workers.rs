@@ -5,7 +5,7 @@ use autarky_core::{
     DecisionSource, DesktopTarget, DisplayId, FleetDecisionBatch, FleetId, FleetIntent,
     HaltSource, KillSwitchLatch, NodeEvaristoSummary, NodeTaskSpec, NodeTaskStatus, NodeTaskView,
     OverlayCommand, PolicyConfig, ScreenTriageView, ScrubbedText, SecretRedactor, SpokeId,
-    TaskExecutionLocation, TaskId, TaskOrigin, UiEvent,
+    TaskCheckpoint, TaskCorrection, TaskExecutionLocation, TaskId, TaskOrigin, UiEvent,
 };
 use autarky_runtime::computer_use::{
     ComputerUseConfig, ComputerUseDeps, ComputerUseLoop, LoopExit, LoopProgressEvent,
@@ -25,7 +25,7 @@ use autarky_runtime::vision_agent::{
     VlmPlacementDecision, VlmPlacementPolicy, VlmResidencyMode, VlmServerConfig,
     DEFAULT_CLEF_PEAK_GIB_9B, DEFAULT_STACK_RESERVE_GIB, DEFAULT_VLM_PEAK_GIB_8B,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -100,7 +100,7 @@ pub(crate) struct WorkerExecutionDeps {
     pub mesh_handle: Option<Weak<MeshServerHandle>>,
     pub checkpoint_store: Option<Arc<TaskCheckpointStore>>,
     pub local_desktop_session: Option<Arc<SpokeDesktopSession>>,
-    pub vlm_model: Option<Arc<dyn VisionToolModel>>,
+    pub vlm_client_slot: Arc<tokio::sync::Mutex<Option<Arc<dyn VisionToolModel>>>>,
     pub vlm_config: Option<VlmRuntimeConfig>,
     pub secret_vault: Arc<Mutex<Option<Arc<SecretVault>>>>,
     pub redactor: SecretRedactor,
@@ -108,10 +108,117 @@ pub(crate) struct WorkerExecutionDeps {
     pub remote_task_timeout: Duration,
 }
 
+#[derive(Default)]
+struct DesktopTaskRegistry {
+    controls: Mutex<BTreeMap<(SpokeId, TaskId), TaskControlHandle>>,
+    restored: Mutex<BTreeMap<(SpokeId, TaskId), TaskCheckpoint>>,
+}
+
+impl DesktopTaskRegistry {
+    fn actionable_task_ids_for(&self, spoke_id: &SpokeId) -> BTreeSet<TaskId> {
+        let mut ids = BTreeSet::new();
+        if let Ok(map) = self.controls.lock() {
+            for (sid, tid) in map.keys() {
+                if sid == spoke_id {
+                    ids.insert(*tid);
+                }
+            }
+        }
+        if let Ok(map) = self.restored.lock() {
+            for (sid, tid) in map.keys() {
+                if sid == spoke_id {
+                    ids.insert(*tid);
+                }
+            }
+        }
+        ids
+    }
+
+    fn insert_control(&self, spoke_id: SpokeId, task_id: TaskId, handle: TaskControlHandle) {
+        if let Ok(mut map) = self.controls.lock() {
+            map.insert((spoke_id, task_id), handle);
+        }
+    }
+
+    fn get_control(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskControlHandle> {
+        self.controls
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
+    }
+
+    fn remove_control(&self, spoke_id: &SpokeId, task_id: TaskId) {
+        if let Ok(mut map) = self.controls.lock() {
+            map.remove(&(spoke_id.clone(), task_id));
+        }
+    }
+
+    fn controls_for_spoke(&self, spoke_id: &SpokeId) -> Vec<TaskControlHandle> {
+        self.controls
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|((sid, _), _)| sid == spoke_id)
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn all_controls(&self) -> Vec<TaskControlHandle> {
+        self.controls
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn latest_control_key(&self) -> Option<(SpokeId, TaskId)> {
+        self.controls
+            .lock()
+            .ok()
+            .and_then(|map| map.keys().next_back().cloned())
+    }
+
+    fn insert_restored(&self, spoke_id: SpokeId, task_id: TaskId, checkpoint: TaskCheckpoint) {
+        if let Ok(mut map) = self.restored.lock() {
+            map.insert((spoke_id, task_id), checkpoint);
+        }
+    }
+
+    fn get_restored_clone(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskCheckpoint> {
+        self.restored
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
+    }
+
+    fn remove_restored(&self, spoke_id: &SpokeId, task_id: TaskId) -> Option<TaskCheckpoint> {
+        self.restored
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&(spoke_id.clone(), task_id)))
+    }
+}
+
+enum DesktopLoopEntry {
+    Fresh(ScrubbedText),
+    Resume(Box<TaskCheckpoint>),
+}
+
+struct DesktopLoopLaunch {
+    task_id: TaskId,
+    target: DesktopTarget,
+    origin: TaskOrigin,
+    is_local: bool,
+    executor: Arc<dyn DesktopExecutor>,
+    entry: DesktopLoopEntry,
+    remove_restored_after_register: bool,
+}
+
 #[derive(Clone)]
 pub struct NodeWorkerPool {
     workers: Arc<RwLock<BTreeMap<SpokeId, NodeWorkerHandle>>>,
-    desktop_controls: Arc<Mutex<BTreeMap<(SpokeId, TaskId), TaskControlHandle>>>,
+    desktop_registry: Arc<DesktopTaskRegistry>,
     desktop_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     next_task_id: Arc<AtomicU64>,
     halt_tx: watch::Sender<u64>,
@@ -125,7 +232,7 @@ impl NodeWorkerPool {
         let (shutdown_tx, _) = watch::channel(false);
         let pool = Self {
             workers: Arc::new(RwLock::new(BTreeMap::new())),
-            desktop_controls: Arc::new(Mutex::new(BTreeMap::new())),
+            desktop_registry: Arc::new(DesktopTaskRegistry::default()),
             desktop_tasks: Arc::new(Mutex::new(Vec::new())),
             next_task_id: Arc::new(AtomicU64::new(1)),
             halt_tx,
@@ -162,7 +269,7 @@ impl NodeWorkerPool {
                 .completed_steps
                 .last()
                 .map(|s| s.step_idx.saturating_add(1));
-            let mut recent_steps = cp.completed_steps;
+            let mut recent_steps = cp.completed_steps.clone();
             if recent_steps.len() > MAX_RECENT_DESKTOP_STEPS {
                 let drop_count = recent_steps.len() - MAX_RECENT_DESKTOP_STEPS;
                 recent_steps.drain(..drop_count);
@@ -175,7 +282,7 @@ impl NodeWorkerPool {
                 origin: TaskOrigin::DeviceSheet,
                 location,
                 status: cp.status,
-                instruction: cp.goal,
+                instruction: cp.goal.clone(),
                 summary: Some(self.deps.redactor.scrub("restored paused checkpoint")),
                 started_at_ms: cp.updated_at_ms,
                 updated_at_ms: cp.updated_at_ms,
@@ -185,20 +292,13 @@ impl NodeWorkerPool {
                 pending_consent: None,
                 recent_steps,
             };
+            self.desktop_registry
+                .insert_restored(spoke_id.clone(), cp.task_id, cp);
             let handle = self.ensure_worker(spoke_id.clone());
+            let actionable = self.desktop_registry.actionable_task_ids_for(&spoke_id);
             handle.snapshot_tx.send_modify(|arc| {
                 let next_snapshot = Arc::make_mut(arc);
-                if let Some(pos) = next_snapshot
-                    .recent_tasks
-                    .iter()
-                    .position(|t| t.task_id == view.task_id)
-                {
-                    next_snapshot.recent_tasks.remove(pos);
-                }
-                next_snapshot.recent_tasks.push_front(view.clone());
-                while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
-                    next_snapshot.recent_tasks.pop_back();
-                }
+                insert_recent_task_and_recompute_summary(next_snapshot, &view, &actionable, None);
             });
         }
         if max_task_id > 0 {
@@ -227,6 +327,7 @@ impl NodeWorkerPool {
         let handle = spawn_node_worker(
             spoke_id.clone(),
             Arc::clone(&self.deps),
+            Arc::clone(&self.desktop_registry),
             self.halt_tx.subscribe(),
             self.shutdown_tx.subscribe(),
         );
@@ -277,6 +378,7 @@ impl NodeWorkerPool {
         update_snapshot_and_emit(
             &handle.snapshot_tx,
             &self.deps.events_tx,
+            &self.desktop_registry,
             &spec.spoke_id,
             &view,
             None,
@@ -300,6 +402,7 @@ impl NodeWorkerPool {
                 update_snapshot_and_emit(
                     &handle.snapshot_tx,
                     &self.deps.events_tx,
+                    &self.desktop_registry,
                     &spec.spoke_id,
                     &view,
                     None,
@@ -318,6 +421,7 @@ impl NodeWorkerPool {
                 update_snapshot_and_emit(
                     &handle.snapshot_tx,
                     &self.deps.events_tx,
+                    &self.desktop_registry,
                     &spec.spoke_id,
                     &view,
                     None,
@@ -328,15 +432,10 @@ impl NodeWorkerPool {
         }
     }
 
-    pub fn start_desktop_task(
+    fn resolve_desktop_executor(
         &self,
-        target: DesktopTarget,
-        instruction: ScrubbedText,
-        origin: TaskOrigin,
-    ) -> Result<NodeTaskView, String> {
-        if self.deps.kill_switch.is_halted() {
-            return Err("fleet is halted; reset kill-switch before starting desktop tasks".to_string());
-        }
+        target: &DesktopTarget,
+    ) -> Result<(bool, Arc<dyn DesktopExecutor>), String> {
         let reg = self.deps.registry.snapshot();
         let Some(detail) = reg.details.get(target.spoke_id.as_str()) else {
             return Err(format!("unknown target spoke {}", target.spoke_id.as_str()));
@@ -357,7 +456,6 @@ impl NodeWorkerPool {
                 target.session_boot_id.as_str()
             ));
         }
-
         let is_local = target.spoke_id == self.deps.local_spoke_id;
         let executor: Arc<dyn DesktopExecutor> = if is_local {
             let Some(session) = self.deps.local_desktop_session.clone() else {
@@ -387,14 +485,50 @@ impl NodeWorkerPool {
                 Arc::new(self.deps.redactor.clone()),
             ))
         };
+        Ok((is_local, executor))
+    }
 
-        let task_id = self.alloc_task_id();
+    fn spawn_desktop_loop(&self, launch: DesktopLoopLaunch) -> NodeTaskView {
+        let DesktopLoopLaunch {
+            task_id,
+            target,
+            origin,
+            is_local,
+            executor,
+            entry,
+            remove_restored_after_register,
+        } = launch;
         let handle = self.ensure_worker(target.spoke_id.clone());
         let now_ms = now_epoch_ms();
         let location = if is_local {
             TaskExecutionLocation::LocalBrain
         } else {
             TaskExecutionLocation::RemoteMesh
+        };
+        let (instruction, summary, current_step, recent_steps) = match &entry {
+            DesktopLoopEntry::Fresh(goal) => (
+                goal.clone(),
+                self.deps.redactor.scrub("starting desktop task"),
+                None,
+                Vec::new(),
+            ),
+            DesktopLoopEntry::Resume(cp) => {
+                let mut steps = cp.completed_steps.clone();
+                if steps.len() > MAX_RECENT_DESKTOP_STEPS {
+                    let drop_count = steps.len() - MAX_RECENT_DESKTOP_STEPS;
+                    steps.drain(..drop_count);
+                }
+                let next_step = cp
+                    .completed_steps
+                    .last()
+                    .map(|s| s.step_idx.saturating_add(1));
+                (
+                    cp.goal.clone(),
+                    self.deps.redactor.scrub("resuming desktop task"),
+                    next_step,
+                    steps,
+                )
+            }
         };
         let view = NodeTaskView {
             task_id,
@@ -404,31 +538,36 @@ impl NodeWorkerPool {
             origin,
             location,
             status: NodeTaskStatus::Running,
-            instruction: instruction.clone(),
-            summary: Some(self.deps.redactor.scrub("starting desktop task")),
+            instruction,
+            summary: Some(summary),
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
             latency_ms: None,
             target_display: Some(target.display_id),
-            current_step: None,
+            current_step,
             pending_consent: None,
-            recent_steps: Vec::new(),
+            recent_steps,
         };
 
         let (control_handle, control_rx) = TaskControlChannel::pair(32);
-        if let Ok(mut map) = self.desktop_controls.lock() {
-            map.insert((target.spoke_id.clone(), task_id), control_handle);
+        self.desktop_registry
+            .insert_control(target.spoke_id.clone(), task_id, control_handle);
+        if remove_restored_after_register {
+            let _ = self
+                .desktop_registry
+                .remove_restored(&target.spoke_id, task_id);
         }
         update_snapshot_and_emit(
             &handle.snapshot_tx,
             &self.deps.events_tx,
+            &self.desktop_registry,
             &target.spoke_id,
             &view,
             None,
         );
 
         let deps = Arc::clone(&self.deps);
-        let controls_map = Arc::clone(&self.desktop_controls);
+        let desktop_registry = Arc::clone(&self.desktop_registry);
         let worker_snapshot_tx = handle.snapshot_tx.clone();
         let worker_cancels = Arc::clone(&handle.active_cancels);
         let initial_view = view.clone();
@@ -439,9 +578,7 @@ impl NodeWorkerPool {
             let vlm = match resolve_vlm_model(&deps).await {
                 Ok(model) => model,
                 Err(reason) => {
-                    if let Ok(mut map) = controls_map.lock() {
-                        map.remove(&(target_spoke.clone(), task_id));
-                    }
+                    desktop_registry.remove_control(&target_spoke, task_id);
                     let mut failed = initial_view;
                     failed.status = NodeTaskStatus::Failed;
                     failed.summary = Some(deps.redactor.scrub(&reason));
@@ -451,6 +588,7 @@ impl NodeWorkerPool {
                     update_snapshot_and_emit(
                         &worker_snapshot_tx,
                         &deps.events_tx,
+                        &desktop_registry,
                         &target_spoke,
                         &failed,
                         None,
@@ -462,6 +600,7 @@ impl NodeWorkerPool {
             let (progress_tx, mut progress_rx) = mpsc::channel::<LoopProgressEvent>(64);
             let prog_snapshot_tx = worker_snapshot_tx.clone();
             let prog_events_tx = deps.events_tx.clone();
+            let prog_registry = Arc::clone(&desktop_registry);
             let prog_spoke = target_spoke.clone();
             let prog_redactor = deps.redactor.clone();
             let mut prog_view = initial_view.clone();
@@ -471,6 +610,7 @@ impl NodeWorkerPool {
                     update_snapshot_and_emit(
                         &prog_snapshot_tx,
                         &prog_events_tx,
+                        &prog_registry,
                         &prog_spoke,
                         &prog_view,
                         None,
@@ -493,13 +633,20 @@ impl NodeWorkerPool {
                 clock: None,
             };
 
-            let exit = ComputerUseLoop::new(task_id, target, instruction, loop_deps)
-                .run()
-                .await;
+            let exit = match entry {
+                DesktopLoopEntry::Fresh(goal) => {
+                    ComputerUseLoop::new(task_id, target, goal, loop_deps)
+                        .run()
+                        .await
+                }
+                DesktopLoopEntry::Resume(cp) => {
+                    ComputerUseLoop::resume_from_checkpoint(*cp, loop_deps)
+                        .run()
+                        .await
+                }
+            };
 
-            if let Ok(mut map) = controls_map.lock() {
-                map.remove(&(target_spoke.clone(), task_id));
-            }
+            desktop_registry.remove_control(&target_spoke, task_id);
             if let Ok(mut cancels) = worker_cancels.lock() {
                 cancels.remove(&task_id);
             }
@@ -509,6 +656,7 @@ impl NodeWorkerPool {
             update_snapshot_and_emit(
                 &worker_snapshot_tx,
                 &deps.events_tx,
+                &desktop_registry,
                 &target_spoke,
                 &final_view,
                 None,
@@ -520,7 +668,163 @@ impl NodeWorkerPool {
             tasks.push(join);
         }
 
-        Ok(view)
+        view
+    }
+
+    pub fn start_desktop_task(
+        &self,
+        target: DesktopTarget,
+        instruction: ScrubbedText,
+        origin: TaskOrigin,
+    ) -> Result<NodeTaskView, String> {
+        if self.deps.kill_switch.is_halted() {
+            return Err("fleet is halted; reset kill-switch before starting desktop tasks".to_string());
+        }
+        let (is_local, executor) = self.resolve_desktop_executor(&target)?;
+        let task_id = self.alloc_task_id();
+        Ok(self.spawn_desktop_loop(DesktopLoopLaunch {
+            task_id,
+            target,
+            origin,
+            is_local,
+            executor,
+            entry: DesktopLoopEntry::Fresh(instruction),
+            remove_restored_after_register: false,
+        }))
+    }
+
+    pub fn resume_desktop_task(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+    ) -> Result<(), String> {
+        if self.deps.kill_switch.is_halted() {
+            return Err("fleet is halted; reset kill-switch before resuming".to_string());
+        }
+        if self.send_desktop_control(spoke_id, task_id, TaskControlCmd::Resume) {
+            return Ok(());
+        }
+        let Some(checkpoint) = self.desktop_registry.get_restored_clone(spoke_id, task_id) else {
+            return Err(format!(
+                "no active desktop task #{} on {}",
+                task_id.0,
+                spoke_id.as_str()
+            ));
+        };
+        let (is_local, executor) = self.resolve_desktop_executor(&checkpoint.target)?;
+        let target = checkpoint.target.clone();
+        let _ = self.spawn_desktop_loop(DesktopLoopLaunch {
+            task_id: checkpoint.task_id,
+            target,
+            origin: TaskOrigin::DeviceSheet,
+            is_local,
+            executor,
+            entry: DesktopLoopEntry::Resume(Box::new(checkpoint)),
+            remove_restored_after_register: true,
+        });
+        Ok(())
+    }
+
+    pub fn steer_desktop_task(
+        &self,
+        spoke_id: &SpokeId,
+        task_id: TaskId,
+        correction: String,
+    ) -> Result<(), String> {
+        if self.send_desktop_control(
+            spoke_id,
+            task_id,
+            TaskControlCmd::Steer {
+                correction: correction.clone(),
+            },
+        ) {
+            return Ok(());
+        }
+        let Some(mut checkpoint) = self.desktop_registry.get_restored_clone(spoke_id, task_id)
+        else {
+            return Err(format!(
+                "no active desktop task #{} on {}",
+                task_id.0,
+                spoke_id.as_str()
+            ));
+        };
+        let now_ms = now_epoch_ms();
+        let scrubbed = self.deps.redactor.scrub(&correction);
+        checkpoint.corrections.push(TaskCorrection {
+            text: scrubbed,
+            at_ms: now_ms,
+        });
+        checkpoint.updated_at_ms = now_ms;
+        if let Some(store) = self.deps.checkpoint_store.as_ref() {
+            store
+                .save(&checkpoint)
+                .map_err(|err| format!("failed to persist steered checkpoint: {err}"))?;
+        }
+        self.desktop_registry
+            .insert_restored(spoke_id.clone(), task_id, checkpoint.clone());
+        let handle = self.ensure_worker(spoke_id.clone());
+        let mut view = self.view_for_restored_checkpoint(spoke_id, &checkpoint, &handle);
+        view.updated_at_ms = now_ms;
+        view.summary = Some(self.deps.redactor.scrub("steered restored checkpoint"));
+        update_snapshot_and_emit(
+            &handle.snapshot_tx,
+            &self.deps.events_tx,
+            &self.desktop_registry,
+            spoke_id,
+            &view,
+            None,
+        );
+        Ok(())
+    }
+
+    fn view_for_restored_checkpoint(
+        &self,
+        spoke_id: &SpokeId,
+        cp: &TaskCheckpoint,
+        handle: &NodeWorkerHandle,
+    ) -> NodeTaskView {
+        if let Some(existing) = handle
+            .snapshot_rx
+            .borrow()
+            .recent_tasks
+            .iter()
+            .find(|t| t.task_id == cp.task_id)
+            .cloned()
+        {
+            return existing;
+        }
+        let location = if *spoke_id == self.deps.local_spoke_id {
+            TaskExecutionLocation::LocalBrain
+        } else {
+            TaskExecutionLocation::RemoteMesh
+        };
+        let current_step = cp
+            .completed_steps
+            .last()
+            .map(|s| s.step_idx.saturating_add(1));
+        let mut recent_steps = cp.completed_steps.clone();
+        if recent_steps.len() > MAX_RECENT_DESKTOP_STEPS {
+            let drop_count = recent_steps.len() - MAX_RECENT_DESKTOP_STEPS;
+            recent_steps.drain(..drop_count);
+        }
+        NodeTaskView {
+            task_id: cp.task_id,
+            batch_id: None,
+            spoke_id: spoke_id.clone(),
+            intent: FleetIntent::DesktopControl,
+            origin: TaskOrigin::DeviceSheet,
+            location,
+            status: cp.status,
+            instruction: cp.goal.clone(),
+            summary: Some(self.deps.redactor.scrub("restored paused checkpoint")),
+            started_at_ms: cp.updated_at_ms,
+            updated_at_ms: cp.updated_at_ms,
+            latency_ms: None,
+            target_display: Some(cp.target.display_id),
+            current_step,
+            pending_consent: None,
+            recent_steps,
+        }
     }
 
     pub fn send_desktop_control(
@@ -529,38 +833,20 @@ impl NodeWorkerPool {
         task_id: TaskId,
         cmd: TaskControlCmd,
     ) -> bool {
-        let handle = self
-            .desktop_controls
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned());
-        let Some(handle) = handle else {
+        let Some(handle) = self.desktop_registry.get_control(spoke_id, task_id) else {
             return false;
         };
         handle.try_send(cmd).is_ok()
     }
 
     pub fn notify_user_takeover(&self, spoke_id: &SpokeId) {
-        let matching: Vec<TaskControlHandle> = self
-            .desktop_controls
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|((sid, _), _)| sid == spoke_id)
-                    .map(|(_, h)| h.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for handle in matching {
+        for handle in self.desktop_registry.controls_for_spoke(spoke_id) {
             let _ = handle.try_send(TaskControlCmd::UserTakeover);
         }
     }
 
     pub fn active_desktop_task(&self) -> Option<(SpokeId, TaskId)> {
-        self.desktop_controls
-            .lock()
-            .ok()
-            .and_then(|map| map.keys().next_back().cloned())
+        self.desktop_registry.latest_control_key()
     }
 
     pub async fn clear_overlays(
@@ -613,14 +899,42 @@ impl NodeWorkerPool {
 
     pub fn cancel(&self, spoke_id: &SpokeId, task_id: TaskId) -> bool {
         let desktop_signalled = self
-            .desktop_controls
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&(spoke_id.clone(), task_id)).cloned())
+            .desktop_registry
+            .get_control(spoke_id, task_id)
             .is_some_and(|handle| {
                 handle.cancel();
                 true
             });
+
+        let restored_cancelled = if !desktop_signalled {
+            if let Some(mut cp) = self.desktop_registry.remove_restored(spoke_id, task_id) {
+                let now_ms = now_epoch_ms();
+                cp.status = NodeTaskStatus::Cancelled;
+                cp.updated_at_ms = now_ms;
+                if let Some(store) = self.deps.checkpoint_store.as_ref() {
+                    let _ = store.save(&cp);
+                }
+                let handle = self.ensure_worker(spoke_id.clone());
+                let mut view = self.view_for_restored_checkpoint(spoke_id, &cp, &handle);
+                view.status = NodeTaskStatus::Cancelled;
+                view.summary = Some(self.deps.redactor.scrub("cancelled by user"));
+                view.pending_consent = None;
+                view.updated_at_ms = now_ms;
+                update_snapshot_and_emit(
+                    &handle.snapshot_tx,
+                    &self.deps.events_tx,
+                    &self.desktop_registry,
+                    spoke_id,
+                    &view,
+                    None,
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let handle = self
             .workers
@@ -646,7 +960,7 @@ impl NodeWorkerPool {
             false
         };
 
-        desktop_signalled || local_signalled || remote_signalled
+        desktop_signalled || restored_cancelled || local_signalled || remote_signalled
     }
 
     pub fn halt_all(&self, epoch: u64) {
@@ -654,12 +968,7 @@ impl NodeWorkerPool {
         if let Some(session) = &self.deps.local_desktop_session {
             let _ = session.release_all_held_now();
         }
-        let desktop_handles: Vec<TaskControlHandle> = self
-            .desktop_controls
-            .lock()
-            .map(|map| map.values().cloned().collect())
-            .unwrap_or_default();
-        for handle in desktop_handles {
+        for handle in self.desktop_registry.all_controls() {
             handle.halt();
         }
         let handles: Vec<(SpokeId, NodeWorkerHandle)> = self
@@ -713,12 +1022,7 @@ impl NodeWorkerPool {
         if let Some(session) = &self.deps.local_desktop_session {
             let _ = session.release_all_held_now();
         }
-        let desktop_handles: Vec<TaskControlHandle> = self
-            .desktop_controls
-            .lock()
-            .map(|map| map.values().cloned().collect())
-            .unwrap_or_default();
-        for handle in desktop_handles {
+        for handle in self.desktop_registry.all_controls() {
             handle.cancel();
         }
         let desktop_joins: Vec<tokio::task::JoinHandle<()>> = self
@@ -764,12 +1068,15 @@ impl NodeWorkerPool {
                 }
             }
         }
+        let mut vlm_slot = self.deps.vlm_client_slot.lock().await;
+        vlm_slot.take();
     }
 }
 
 fn spawn_node_worker(
     spoke_id: SpokeId,
     deps: Arc<WorkerExecutionDeps>,
+    desktop_registry: Arc<DesktopTaskRegistry>,
     mut halt_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> NodeWorkerHandle {
@@ -789,6 +1096,7 @@ fn spawn_node_worker(
             cancels: &cancels_for_task,
             snapshot_tx: &tx_for_task,
             events_tx: &deps.events_tx,
+            desktop_registry: &desktop_registry,
             spoke_id: &worker_spoke,
         };
         loop {
@@ -849,7 +1157,14 @@ fn spawn_node_worker(
 
             view.status = NodeTaskStatus::Running;
             view.updated_at_ms = now_epoch_ms();
-            update_snapshot_and_emit(&tx_for_task, &deps.events_tx, &worker_spoke, &view, None);
+            update_snapshot_and_emit(
+                &tx_for_task,
+                &deps.events_tx,
+                &desktop_registry,
+                &worker_spoke,
+                &view,
+                None,
+            );
 
             let (status, summary, verdict) = if spec.spoke_id == deps.local_spoke_id {
                 execute_local_task(&deps, &spec, &mut cancel_rx, &mut halt_rx).await
@@ -878,6 +1193,7 @@ struct WorkerEmitTarget<'a> {
     cancels: &'a Mutex<BTreeMap<TaskId, watch::Sender<bool>>>,
     snapshot_tx: &'a watch::Sender<Arc<NodeWorkerSnapshot>>,
     events_tx: &'a broadcast::Sender<UiEvent>,
+    desktop_registry: &'a DesktopTaskRegistry,
     spoke_id: &'a SpokeId,
 }
 
@@ -899,76 +1215,91 @@ fn finish_task(
     update_snapshot_and_emit(
         target.snapshot_tx,
         target.events_tx,
+        target.desktop_registry,
         target.spoke_id,
         view,
         verdict,
     );
 }
 
+fn insert_recent_task_and_recompute_summary(
+    next_snapshot: &mut NodeWorkerSnapshot,
+    updated_task: &NodeTaskView,
+    actionable_paused: &BTreeSet<TaskId>,
+    verdict: Option<ScreenTriageView>,
+) -> NodeEvaristoSummary {
+    if let Some(pos) = next_snapshot
+        .recent_tasks
+        .iter()
+        .position(|t| t.task_id == updated_task.task_id)
+    {
+        next_snapshot.recent_tasks.remove(pos);
+    }
+    next_snapshot.recent_tasks.push_front(updated_task.clone());
+    while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
+        next_snapshot.recent_tasks.pop_back();
+    }
+
+    let queued_count = next_snapshot
+        .recent_tasks
+        .iter()
+        .filter(|t| t.status == NodeTaskStatus::Queued)
+        .count();
+    let active_task = next_snapshot
+        .recent_tasks
+        .iter()
+        .find(|t| match t.status {
+            NodeTaskStatus::Running | NodeTaskStatus::AwaitingConsent => true,
+            NodeTaskStatus::Paused | NodeTaskStatus::PausedByUserTakeover => {
+                actionable_paused.contains(&t.task_id)
+            }
+            _ => false,
+        })
+        .cloned()
+        .or_else(|| {
+            next_snapshot
+                .recent_tasks
+                .iter()
+                .find(|t| t.status == NodeTaskStatus::Queued)
+                .cloned()
+        });
+    let last_completed_task = next_snapshot
+        .recent_tasks
+        .iter()
+        .find(|t| t.status.is_terminal())
+        .cloned();
+    let last_screen_verdict =
+        verdict.or_else(|| next_snapshot.summary.last_screen_verdict.clone());
+
+    let summary = NodeEvaristoSummary {
+        busy: active_task.is_some(),
+        queued_count: u16::try_from(queued_count).unwrap_or(u16::MAX),
+        active_task,
+        last_completed_task,
+        last_screen_verdict,
+    };
+    next_snapshot.summary = summary.clone();
+    summary
+}
+
 fn update_snapshot_and_emit(
     snapshot_tx: &watch::Sender<Arc<NodeWorkerSnapshot>>,
     events_tx: &broadcast::Sender<UiEvent>,
+    desktop_registry: &DesktopTaskRegistry,
     spoke_id: &SpokeId,
     updated_task: &NodeTaskView,
     verdict: Option<ScreenTriageView>,
 ) {
+    let actionable = desktop_registry.actionable_task_ids_for(spoke_id);
     let mut emitted_summary = None;
     snapshot_tx.send_modify(|arc| {
         let next_snapshot = Arc::make_mut(arc);
-        if let Some(pos) = next_snapshot
-            .recent_tasks
-            .iter()
-            .position(|t| t.task_id == updated_task.task_id)
-        {
-            next_snapshot.recent_tasks.remove(pos);
-        }
-        next_snapshot.recent_tasks.push_front(updated_task.clone());
-        while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
-            next_snapshot.recent_tasks.pop_back();
-        }
-
-        let queued_count = next_snapshot
-            .recent_tasks
-            .iter()
-            .filter(|t| t.status == NodeTaskStatus::Queued)
-            .count();
-        let active_task = next_snapshot
-            .recent_tasks
-            .iter()
-            .find(|t| {
-                matches!(
-                    t.status,
-                    NodeTaskStatus::Running
-                        | NodeTaskStatus::AwaitingConsent
-                        | NodeTaskStatus::Paused
-                        | NodeTaskStatus::PausedByUserTakeover
-                )
-            })
-            .cloned()
-            .or_else(|| {
-                next_snapshot
-                    .recent_tasks
-                    .iter()
-                    .find(|t| t.status == NodeTaskStatus::Queued)
-                    .cloned()
-            });
-        let last_completed_task = next_snapshot
-            .recent_tasks
-            .iter()
-            .find(|t| t.status.is_terminal())
-            .cloned();
-        let last_screen_verdict =
-            verdict.or_else(|| next_snapshot.summary.last_screen_verdict.clone());
-
-        let summary = NodeEvaristoSummary {
-            busy: active_task.is_some(),
-            queued_count: u16::try_from(queued_count).unwrap_or(u16::MAX),
-            active_task,
-            last_completed_task,
-            last_screen_verdict,
-        };
-        next_snapshot.summary = summary.clone();
-        emitted_summary = Some(summary);
+        emitted_summary = Some(insert_recent_task_and_recompute_summary(
+            next_snapshot,
+            updated_task,
+            &actionable,
+            verdict,
+        ));
     });
 
     if let Some(summary) = emitted_summary {
@@ -1644,22 +1975,26 @@ pub fn default_remote_task_timeout() -> Duration {
 }
 
 async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionToolModel>, String> {
-    if let Some(injected) = deps.vlm_model.clone() {
-        return Ok(injected);
+    let mut slot = deps.vlm_client_slot.lock().await;
+    if let Some(cached) = slot.as_ref() {
+        return Ok(Arc::clone(cached));
     }
     let cfg = deps.vlm_config.clone().unwrap_or_default();
     let vault = deps.secret_vault.lock().ok().and_then(|g| g.clone());
     if let Some(endpoint) = cfg.endpoint.as_deref() {
-        let client = OpenAiVisionToolClient::with_endpoint(
-            endpoint,
-            None,
-            cfg.auth,
-            vault,
-            cfg.request_timeout,
-            true,
-        )
-        .map_err(|err| format!("invalid vlm endpoint: {err}"))?;
-        return Ok(Arc::new(client));
+        let client: Arc<dyn VisionToolModel> = Arc::new(
+            OpenAiVisionToolClient::with_endpoint(
+                endpoint,
+                None,
+                cfg.auth,
+                vault,
+                cfg.request_timeout,
+                true,
+            )
+            .map_err(|err| format!("invalid vlm endpoint: {err}"))?,
+        );
+        *slot = Some(Arc::clone(&client));
+        return Ok(client);
     }
     let (model_path, mmproj_path) = match (cfg.model_path, cfg.mmproj_path) {
         (Some(m), Some(mm)) => (m, mm),
@@ -1668,7 +2003,7 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
                 .to_string()
         })?,
     };
-    let clef_resident = deps.screen_watcher.snapshot().enabled;
+    let clef_resident = deps.screen_watcher.is_clef_resident().await;
     let placement = VlmPlacementPolicy::evaluate(
         cfg.residency_mode,
         probe_host_vlm_resources(clef_resident),
@@ -1682,24 +2017,27 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
                 "insufficient memory for VLM: required {required_gib:.2} GiB, budget {available_gib:.2} GiB"
             ));
         }
-        VlmPlacementDecision::ExclusiveSwapRequired { .. } if clef_resident => {
-            let _ = deps.screen_watcher.set_enabled(false).await;
+        VlmPlacementDecision::ExclusiveSwapRequired { .. } => {
+            deps.screen_watcher.unload_clef_backend().await;
         }
         _ => {}
     }
-    let client = OpenAiVisionToolClient::start_with_llama(
-        VlmServerConfig {
-            llama_server_bin: None,
-            model_path,
-            mmproj_path,
-            startup_timeout: cfg.startup_timeout,
-        },
-        cfg.request_timeout,
-        true,
-    )
-    .await
-    .map_err(|err| format!("failed to start local VLM server: {err}"))?;
-    Ok(Arc::new(client))
+    let client: Arc<dyn VisionToolModel> = Arc::new(
+        OpenAiVisionToolClient::start_with_llama(
+            VlmServerConfig {
+                llama_server_bin: None,
+                model_path,
+                mmproj_path,
+                startup_timeout: cfg.startup_timeout,
+            },
+            cfg.request_timeout,
+            true,
+        )
+        .await
+        .map_err(|err| format!("failed to start local VLM server: {err}"))?,
+    );
+    *slot = Some(Arc::clone(&client));
+    Ok(client)
 }
 
 fn apply_loop_progress_event(
@@ -1858,7 +2196,28 @@ fn detect_host_ram_gib() -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_host_vlm_resources;
+    use super::{
+        insert_recent_task_and_recompute_summary, probe_host_vlm_resources, NodeWorkerSnapshot,
+        VlmRuntimeConfig,
+    };
+    use crate::actors::{BrainConfig, BrainRuntime};
+    use autarky_core::{
+        DesktopTarget, DisplayId, FleetIntent, KillSwitchLatch, NodeTaskStatus, NodeTaskView,
+        RedactedFrame, ScreenAction, ScreenTriageView, ScrubbedText, SecretRedactor,
+        SessionBootId, SpokeId, TaskExecutionLocation, TaskId, TaskOrigin, UiCommand, UiEvent,
+    };
+    use autarky_runtime::decisions::DecisionRuntimeError;
+    use autarky_runtime::desktop::{FakeDesktopHost, SpokeDesktopSession};
+    use autarky_runtime::screen::{
+        CapturedFrame, FrameCapturer, ScreenCaptureError, ScreenFuture, ScreenTriageBackend,
+        WindowCaptureMetadata, WindowInspector,
+    };
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
 
     #[test]
     fn probe_host_vlm_resources_reports_positive_ram() {
@@ -1870,5 +2229,274 @@ mod tests {
             assert!(res.unified_memory);
             assert!(res.gpu_vram_gib > 0.0);
         }
+    }
+
+    #[test]
+    fn stale_paused_view_never_latches_active_task_without_actionable_entry() {
+        let spoke = SpokeId::parse("node1-mac").expect("spoke");
+        let paused = NodeTaskView {
+            task_id: TaskId(42),
+            batch_id: None,
+            spoke_id: spoke.clone(),
+            intent: FleetIntent::DesktopControl,
+            origin: TaskOrigin::DeviceSheet,
+            location: TaskExecutionLocation::LocalBrain,
+            status: NodeTaskStatus::Paused,
+            instruction: ScrubbedText::from_static("paused task"),
+            summary: None,
+            started_at_ms: 1,
+            updated_at_ms: 1,
+            latency_ms: None,
+            target_display: Some(DisplayId(1)),
+            current_step: None,
+            pending_consent: None,
+            recent_steps: Vec::new(),
+        };
+        let mut snap = NodeWorkerSnapshot::default();
+        let summary_without =
+            insert_recent_task_and_recompute_summary(&mut snap, &paused, &BTreeSet::new(), None);
+        assert!(!summary_without.busy);
+        assert!(summary_without.active_task.is_none());
+
+        let mut actionable = BTreeSet::new();
+        actionable.insert(TaskId(42));
+        let summary_with =
+            insert_recent_task_and_recompute_summary(&mut snap, &paused, &actionable, None);
+        assert!(summary_with.busy);
+        assert_eq!(summary_with.active_task.map(|t| t.task_id), Some(TaskId(42)));
+    }
+
+    #[tokio::test]
+    async fn unload_clef_backend_drops_resident_backend_and_clears_residency() {
+        struct OkInspector;
+        impl WindowInspector for OkInspector {
+            fn active_window(
+                &self,
+            ) -> ScreenFuture<'_, Result<WindowCaptureMetadata, ScreenCaptureError>> {
+                Box::pin(async {
+                    Ok(WindowCaptureMetadata {
+                        app_name: "Terminal".to_string(),
+                        bundle_id: Some("com.apple.Terminal".to_string()),
+                        window_title: "build".to_string(),
+                        private_browsing: false,
+                    })
+                })
+            }
+        }
+
+        struct OkCapturer;
+        impl FrameCapturer for OkCapturer {
+            fn capture_jpeg(&self) -> ScreenFuture<'_, Result<CapturedFrame, ScreenCaptureError>> {
+                Box::pin(async {
+                    Ok(CapturedFrame {
+                        width: 640,
+                        height: 360,
+                        jpeg_bytes: vec![
+                            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x68, 0x02, 0x80,
+                            0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF,
+                            0xD9,
+                        ],
+                    })
+                })
+            }
+        }
+
+        struct SpyTriageBackend;
+        impl ScreenTriageBackend for SpyTriageBackend {
+            fn triage_screen<'a>(
+                &'a self,
+                _state_summary: &'a str,
+                app_name: &'a str,
+                _frame: &'a RedactedFrame,
+                captured_at_ms: u64,
+                redactor: &'a SecretRedactor,
+            ) -> ScreenFuture<'a, Result<ScreenTriageView, DecisionRuntimeError>> {
+                let app_name = redactor.scrub(app_name);
+                Box::pin(async move {
+                    Ok(ScreenTriageView {
+                        spoke_id: None,
+                        actionable: false,
+                        actionable_prob: 0.0,
+                        recommended_action: ScreenAction::NoAction,
+                        urgency_score: 0.0,
+                        app_name,
+                        summary_label: ScrubbedText::from_static("clear"),
+                        captured_at_ms,
+                        latency_ms: 1,
+                        blocked_by_privacy: false,
+                    })
+                })
+            }
+        }
+
+        let spy = Arc::new(SpyTriageBackend);
+        let runtime = BrainRuntime::spawn(BrainConfig {
+            screen_inspector: Some(Arc::new(OkInspector)),
+            screen_capturer: Some(Arc::new(OkCapturer)),
+            screen_triage_backend: Some(spy.clone()),
+            screen_poll_interval: Duration::from_secs(60),
+            ..BrainConfig::default()
+        });
+
+        let baseline_refs = Arc::strong_count(&spy);
+        assert!(!runtime.screen_watcher.is_clef_resident().await);
+
+        let _ = runtime.screen_watcher.set_enabled(true).await;
+        let _ = runtime.screen_watcher.triage_once().await;
+        assert!(runtime.screen_watcher.is_clef_resident().await);
+        assert!(Arc::strong_count(&spy) > baseline_refs);
+
+        let mut events_rx = runtime.subscribe_events();
+        runtime.screen_watcher.unload_clef_backend().await;
+
+        assert!(!runtime.screen_watcher.is_clef_resident().await);
+        assert!(!runtime.screen_watcher.snapshot().enabled);
+        assert_eq!(Arc::strong_count(&spy), baseline_refs);
+        let saw_disabled = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if let Ok(UiEvent::ScreenWatcherUpdated { status }) = events_rx.recv().await {
+                    if !status.enabled {
+                        return true;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(saw_disabled.is_ok());
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn vlm_client_slot_caches_across_desktop_tasks_and_clears_on_shutdown() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("mock vlm addr");
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "done",
+                                    "arguments": "{\"summary\":\"cached ok\"}"
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "prompt_tokens_details": { "cached_tokens": 5 }
+                    }
+                }))
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let manifest = autarky_core::AutarkyManifest::parse_json(include_str!(
+            "../../core/tests/fixtures/autarky.manifest.json"
+        ))
+        .expect("fixture manifest");
+        let host = Arc::new(FakeDesktopHost::new());
+        let session = Arc::new(SpokeDesktopSession::with_boot_id(
+            host.clone(),
+            host.clone(),
+            host,
+            SessionBootId::parse("boot-cache-01").expect("boot"),
+            KillSwitchLatch::new(),
+            autarky_core::BlockedAppSet::security_defaults(),
+            Arc::new(SecretRedactor::with_default_blocklist()),
+        ));
+        let spoke = SpokeId::parse("node1-mac").expect("spoke");
+        let runtime = BrainRuntime::spawn(BrainConfig {
+            manifest: Some(manifest),
+            local_spoke_id: spoke.clone(),
+            local_desktop_session: Some(session),
+            vlm_config: Some(VlmRuntimeConfig {
+                endpoint: Some(format!("http://{addr}")),
+                request_timeout: Duration::from_secs(5),
+                ..VlmRuntimeConfig::default()
+            }),
+            ..BrainConfig::default()
+        });
+        let mut events_rx = runtime.subscribe_events();
+        let caps_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < caps_deadline {
+            if let Ok(Ok(UiEvent::CapabilitiesUpdated { spoke_id, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if spoke_id == spoke {
+                    break;
+                }
+            }
+        }
+
+        let target = DesktopTarget::new(
+            spoke.clone(),
+            DisplayId(1),
+            SessionBootId::parse("boot-cache-01").expect("boot"),
+        );
+
+        let run_one = runtime
+            .handle_ui_command(UiCommand::StartDesktopTask {
+                target: target.clone(),
+                instruction: "first task".to_string(),
+            })
+            .await;
+        assert!(run_one.is_empty(), "first start failed: {run_one:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first_done = false;
+        while !first_done && Instant::now() < deadline {
+            if let Ok(Ok(UiEvent::NodeTaskUpdated { task, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if task.status == NodeTaskStatus::Succeeded {
+                    first_done = true;
+                }
+            }
+        }
+        assert!(first_done, "first task must succeed");
+        let first_ptr = {
+            let guard = runtime.workers.deps.vlm_client_slot.lock().await;
+            let arc = guard.as_ref().expect("vlm client cached after first task");
+            Arc::as_ptr(arc).cast::<()>() as usize
+        };
+
+        let run_two = runtime
+            .handle_ui_command(UiCommand::StartDesktopTask {
+                target,
+                instruction: "second task".to_string(),
+            })
+            .await;
+        assert!(run_two.is_empty(), "second start failed: {run_two:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut second_done = false;
+        while !second_done && Instant::now() < deadline {
+            if let Ok(Ok(UiEvent::NodeTaskUpdated { task, .. })) =
+                tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+            {
+                if task.status == NodeTaskStatus::Succeeded {
+                    second_done = true;
+                }
+            }
+        }
+        assert!(second_done, "second task must succeed");
+        let second_ptr = {
+            let guard = runtime.workers.deps.vlm_client_slot.lock().await;
+            let arc = guard.as_ref().expect("vlm client still cached");
+            Arc::as_ptr(arc).cast::<()>() as usize
+        };
+        assert_eq!(first_ptr, second_ptr, "vlm_client_slot must reuse cached client");
+
+        runtime.shutdown().await;
+        assert!(runtime.workers.deps.vlm_client_slot.lock().await.is_none());
+        server_task.abort();
     }
 }
