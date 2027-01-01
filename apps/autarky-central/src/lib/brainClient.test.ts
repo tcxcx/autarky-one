@@ -4,6 +4,7 @@ import type {
   DeviceClass,
   McuPortView,
   NearbyCandidateView,
+  NodeTaskView,
   ScreenWatcherStatus,
   SessionSummaryView,
   ThemePreset,
@@ -37,6 +38,8 @@ function makeState(): FleetClientState {
 const SAMPLE_CARD: DeviceCardView = {
   id: "edge-pi-02",
   name: "Edge Pi Two",
+  ordinal: 4,
+  aliases: ["edge-pi-02", "edge pi two"],
   class: "raspberry_pi",
   tier: "tier_b_edge_sbc",
   online: true,
@@ -47,6 +50,28 @@ const SAMPLE_CARD: DeviceCardView = {
   latencyMs: 5,
   activeOrcaSessions: 0,
   evaristoActive: true,
+  evaristo: {
+    busy: false,
+    queuedCount: 0,
+    activeTask: null,
+    lastCompletedTask: null,
+    lastScreenVerdict: null,
+  },
+};
+
+const SAMPLE_TASK: NodeTaskView = {
+  taskId: 7,
+  batchId: 3,
+  spokeId: "edge-pi-02",
+  intent: "screen_triage",
+  origin: "device_sheet",
+  location: "remote_mesh",
+  status: "running",
+  instruction: "triage screen",
+  summary: null,
+  startedAtMs: 1_700_000_000_000,
+  updatedAtMs: 1_700_000_000_050,
+  latencyMs: 50,
 };
 
 const SAMPLE_CANDIDATE: NearbyCandidateView = {
@@ -79,6 +104,7 @@ const SAMPLE_SCREEN_STATUS: ScreenWatcherStatus = {
   backend: "clef-flash",
   blockedCount: 2,
   lastVerdict: {
+    spokeId: "brain-mac",
     actionable: true,
     actionableProb: 0.91,
     recommendedAction: "notify_warning",
@@ -197,7 +223,7 @@ describe("isSnapshot", () => {
 });
 
 describe("isUiEvent", () => {
-  test("accepts all 12 valid UiEvent variants", () => {
+  test("accepts all 14 valid UiEvent variants", () => {
     const validEvents: UiEvent[] = [
       { type: "library_updated", devices: [SAMPLE_CARD] },
       { type: "nearby_updated", candidates: [SAMPLE_CANDIDATE] },
@@ -232,6 +258,25 @@ describe("isUiEvent", () => {
       { type: "turn_recorded", turn: SAMPLE_TURN },
       { type: "screen_watcher_updated", status: SAMPLE_SCREEN_STATUS },
       { type: "mcu_ports_updated", ports: SAMPLE_MCU_PORTS },
+      {
+        type: "fleet_dispatch_planned",
+        batchId: 3,
+        source: "quick_rule_fallback",
+        targetSpokes: ["edge-pi-02"],
+        focusSheet: "edge-pi-02",
+      },
+      {
+        type: "node_task_updated",
+        spokeId: "edge-pi-02",
+        summary: {
+          busy: true,
+          queuedCount: 0,
+          activeTask: SAMPLE_TASK,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
+        task: SAMPLE_TASK,
+      },
       { type: "error", message: "pairing token expired" },
     ];
 
@@ -286,6 +331,23 @@ describe("isUiEvent", () => {
     ).toBe(false);
     expect(isUiEvent({ type: "screen_watcher_updated", status: { enabled: true } })).toBe(false);
     expect(isUiEvent({ type: "mcu_ports_updated", ports: [{ port: 123 }] })).toBe(false);
+    expect(
+      isUiEvent({
+        type: "fleet_dispatch_planned",
+        batchId: 3,
+        source: "invented_source",
+        targetSpokes: ["edge-pi-02"],
+        focusSheet: null,
+      }),
+    ).toBe(false);
+    expect(
+      isUiEvent({
+        type: "node_task_updated",
+        spokeId: "edge-pi-02",
+        summary: { busy: true },
+        task: SAMPLE_TASK,
+      }),
+    ).toBe(false);
     expect(isUiEvent({ type: "error", message: 42 })).toBe(false);
   });
 });
@@ -513,10 +575,22 @@ describe("applyLocalCommand", () => {
     expect(allowedDisable.snapshot.screenWatcher.enabled).toBe(false);
   });
 
-  test("leaves local snapshot intact for live-only screen triage and MCU commands", () => {
+  test("leaves local snapshot intact for live-only node task and MCU commands", () => {
     const initial = makeState();
     expect(
-      applyLocalCommand(initial, { type: "trigger_screen_triage" }),
+      applyLocalCommand(initial, {
+        type: "dispatch_node_task",
+        spokeId: null,
+        intent: "screen_triage",
+        instruction: null,
+      }),
+    ).toBe(initial);
+    expect(
+      applyLocalCommand(initial, {
+        type: "cancel_node_task",
+        spokeId: "edge-pi-02",
+        taskId: 7,
+      }),
     ).toBe(initial);
     expect(
       applyLocalCommand(initial, {

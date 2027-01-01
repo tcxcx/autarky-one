@@ -311,7 +311,12 @@ export function App() {
         } else if (client.mode !== "live") {
           showToast("Preview mode. Connect to a live Brain to run screen triage.");
         } else {
-          dispatchCommand({ type: "trigger_screen_triage" });
+          dispatchCommand({
+            type: "dispatch_node_task",
+            spokeId,
+            intent: "screen_triage",
+            instruction: null,
+          });
           showToast("Clef-Flash screen triage requested.");
         }
       }
@@ -442,7 +447,7 @@ export function App() {
         onToggleMic={handleToggleMic}
         onToggleKillSwitch={handleToggleKillSwitch}
         onBroadcast={(text) => {
-          dispatchCommand({ type: "broadcast_command", text });
+          dispatchCommand({ type: "broadcast_command", text, targetSpoke: null });
           showToast(`Broadcast sent: ${text}`);
         }}
       />
@@ -644,7 +649,12 @@ export function App() {
                 showToast("Preview mode. Connect to a live Brain to run screen triage.");
                 return;
               }
-              dispatchCommand({ type: "trigger_screen_triage" });
+              dispatchCommand({
+                type: "dispatch_node_task",
+                spokeId: null,
+                intent: "screen_triage",
+                instruction: null,
+              });
               showToast("Clef-Flash screen triage requested.");
             }}
           />

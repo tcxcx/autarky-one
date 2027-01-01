@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use autarky_core::{
-    AutarkyManifest, BlockedAppSet, CapabilityAction, DecisionOutcome, DeviceCardView, DeviceClass,
-    DeviceDetailView, DeviceOs, DeviceTier, DiscoverySource, FleetIntent, FleetRoster, HaltSource,
-    KillSwitchLatch, McuPortView, McuStatusTone, MeshBindAddr, MeshIpAddr, NearbyCandidateView,
-    OpSecretRef, RoutePolicy, RoutePreference, ScreenTriageView,
-    ScreenWatcherStatus, ScrubbedText, SecretBindingHealthView, SecretPlaneStatus, SecretRedactor,
-    SerialPortPath, SessionSummaryView, SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId,
-    TurnSummary, UiCommand, UiEvent, UiSnapshot,
+    assign_fleet_ordinals, build_node_aliases, AutarkyManifest, BlockedAppSet, CapabilityAction,
+    DecisionOutcome, DeviceCardView, DeviceClass, DeviceDetailView, DeviceOs, DeviceTier,
+    DiscoverySource, FleetId, FleetIntent, FleetRoster, HaltSource, KillSwitchLatch, McuPortView,
+    McuStatusTone, MeshBindAddr, MeshIpAddr, NearbyCandidateView, NodeEvaristoSummary, OpSecretRef,
+    RoutePolicy, RoutePreference, ScreenTriageView, ScreenWatcherStatus, ScrubbedText,
+    SecretBindingHealthView, SecretPlaneStatus, SecretRedactor, SerialPortPath, SessionSummaryView,
+    SpokeId, SpokenLang, ThemePreset, TopologyNode, TurnId, TurnSummary, UiCommand, UiEvent,
+    UiSnapshot,
 };
 use autarky_runtime::decisions::{resolve_clef_model_paths, ClefSystemOneClient, DecisionEngine};
 use autarky_runtime::fs_util::atomic_write_private;
@@ -55,6 +56,68 @@ fn monotonic_now_ms() -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAddedDevice {
+    id: SpokeId,
+    name: String,
+    #[serde(default)]
+    ordinal: Option<u8>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    class: DeviceClass,
+    tier: DeviceTier,
+    #[serde(default)]
+    mesh_ip: Option<String>,
+    #[serde(default)]
+    local_host: Option<String>,
+    route_policy: RoutePolicy,
+}
+
+impl PersistedAddedDevice {
+    fn from_card(card: &DeviceCardView) -> Self {
+        Self {
+            id: card.id.clone(),
+            name: card.name.clone(),
+            ordinal: card.ordinal,
+            aliases: card.aliases.clone(),
+            class: card.class,
+            tier: card.tier,
+            mesh_ip: card.mesh_ip.clone(),
+            local_host: card.local_host.clone(),
+            route_policy: card.route_policy,
+        }
+    }
+
+    fn into_card(self) -> DeviceCardView {
+        let aliases = build_node_aliases(
+            &self.id,
+            &self.name,
+            self.local_host.as_deref(),
+            &self.aliases,
+        );
+        let mut card = DeviceCardView {
+            id: self.id,
+            name: self.name,
+            ordinal: self.ordinal,
+            aliases,
+            class: self.class,
+            tier: self.tier,
+            online: false,
+            mesh_ip: self.mesh_ip,
+            local_host: self.local_host,
+            active_transport: String::new(),
+            route_policy: self.route_policy,
+            latency_ms: None,
+            active_orca_sessions: 0,
+            evaristo_active: false,
+            evaristo: NodeEvaristoSummary::default(),
+        };
+        card.active_transport = transport_label(&card);
+        card
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedFleetState {
@@ -62,7 +125,7 @@ struct PersistedFleetState {
     #[serde(default)]
     route_overrides: BTreeMap<String, RoutePolicy>,
     #[serde(default)]
-    added_devices: Vec<DeviceCardView>,
+    added_devices: Vec<PersistedAddedDevice>,
 }
 
 fn persist_fleet_state(path: &Path, state: &PersistedFleetState) -> Result<()> {
@@ -194,19 +257,6 @@ pub fn build_pair_shell_command(class: DeviceClass, uri: &str, bridge_spoke: &st
     }
 }
 
-fn extract_node_ordinal(spoke_id: &str) -> Option<u8> {
-    let digits: String = spoke_id
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u8>().ok()
-    }
-}
-
 fn sanitize_candidate_id(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = true;
@@ -247,6 +297,7 @@ fn default_detail(
         capabilities: capabilities_for_class(class),
         secret_health,
         dual_boot_pair,
+        recent_tasks: Vec::new(),
         security_footer: SECURITY_FOOTER.to_string(),
         card,
     }
@@ -316,19 +367,24 @@ fn seed_from_manifest(
                 prefer: RoutePreference::LocalFirst,
             }
         };
+        let local_host = format!("{}.local", spoke.id.as_str());
+        let aliases = build_node_aliases(&spoke.id, spoke.id.as_str(), Some(&local_host), &[]);
         let mut card = DeviceCardView {
             id: spoke.id.clone(),
             name: spoke.id.as_str().to_string(),
+            ordinal: None,
+            aliases,
             class,
             tier,
             online: is_local,
             mesh_ip,
-            local_host: Some(format!("{}.local", spoke.id.as_str())),
+            local_host: Some(local_host),
             active_transport: String::new(),
             route_policy,
             latency_ms: None,
             active_orca_sessions: 0,
             evaristo_active: is_local,
+            evaristo: NodeEvaristoSummary::default(),
         };
         card.active_transport = transport_label(&card);
         let detail = default_detail(
@@ -367,7 +423,7 @@ enum RegistryCmd {
         reply: oneshot::Sender<Option<Vec<DeviceCardView>>>,
     },
     AddDevice {
-        card: DeviceCardView,
+        card: Box<DeviceCardView>,
         secret_health: Vec<SecretBindingHealthView>,
         reply: oneshot::Sender<Vec<DeviceCardView>>,
     },
@@ -408,15 +464,15 @@ impl RegistryOwner {
     fn bump_and_publish(&mut self) {
         self.snapshot.version = self.snapshot.version.saturating_add(1);
         self.snapshot.roster.generation = self.snapshot.version;
-        self.snapshot.roster.nodes = self
+        let mut nodes: Vec<TopologyNode> = self
             .snapshot
             .library
             .iter()
             .map(|card| TopologyNode {
                 id: card.id.clone(),
                 display_name: card.name.clone(),
-                ordinal: extract_node_ordinal(card.id.as_str()),
-                aliases: vec![card.id.as_str().to_string(), card.name.clone()],
+                ordinal: card.ordinal,
+                aliases: card.aliases.clone(),
                 dual_boot_pair: self
                     .snapshot
                     .details
@@ -425,6 +481,14 @@ impl RegistryOwner {
                 online: card.online,
             })
             .collect();
+        assign_fleet_ordinals(&mut nodes);
+        for (card, node) in self.snapshot.library.iter_mut().zip(nodes.iter()) {
+            card.ordinal = node.ordinal;
+            if let Some(detail) = self.snapshot.details.get_mut(card.id.as_str()) {
+                detail.card.ordinal = node.ordinal;
+            }
+        }
+        self.snapshot.roster.nodes = nodes;
         let _ = self.tx_watch.send(Arc::new(self.snapshot.clone()));
     }
 
@@ -491,6 +555,7 @@ impl RegistryOwner {
                 secret_health,
                 reply,
             } => {
+                let card = *card;
                 if let Some(existing) = self
                     .snapshot
                     .library
@@ -506,7 +571,9 @@ impl RegistryOwner {
                     default_detail(card.clone(), None, secret_health),
                 );
                 self.persisted.added_devices.retain(|d| d.id != card.id);
-                self.persisted.added_devices.push(card);
+                self.persisted
+                    .added_devices
+                    .push(PersistedAddedDevice::from_card(&card));
                 self.persist_if_configured();
                 self.bump_and_publish();
                 let _ = reply.send(self.snapshot.library.clone());
@@ -535,14 +602,19 @@ impl RegistryOwner {
                     }
                 } else {
                     let class = class_for_paired_tier(tier);
+                    let local_host = format!("{}.local", spoke_id.as_str());
+                    let aliases =
+                        build_node_aliases(&spoke_id, spoke_id.as_str(), Some(&local_host), &[]);
                     let mut card = DeviceCardView {
                         id: spoke_id.clone(),
                         name: spoke_id.as_str().to_string(),
+                        ordinal: None,
+                        aliases,
                         class,
                         tier,
                         online: true,
                         mesh_ip: mesh_ip.map(|ip| ip.ipv4().to_string()),
-                        local_host: Some(format!("{}.local", spoke_id.as_str())),
+                        local_host: Some(local_host),
                         active_transport: String::new(),
                         route_policy: RoutePolicy::Automatic {
                             prefer: RoutePreference::CloudflareOneFirst,
@@ -550,6 +622,7 @@ impl RegistryOwner {
                         latency_ms: None,
                         active_orca_sessions: 0,
                         evaristo_active: false,
+                        evaristo: NodeEvaristoSummary::default(),
                     };
                     card.active_transport = transport_label(&card);
                     self.snapshot.details.insert(
@@ -558,7 +631,9 @@ impl RegistryOwner {
                     );
                     self.snapshot.library.push(card.clone());
                     self.persisted.added_devices.retain(|d| d.id != card.id);
-                    self.persisted.added_devices.push(card);
+                    self.persisted
+                        .added_devices
+                        .push(PersistedAddedDevice::from_card(&card));
                     self.persist_if_configured();
                 }
                 self.bump_and_publish();
@@ -675,11 +750,12 @@ impl FleetRegistryActor {
 
         for added in &persisted.added_devices {
             if !library.iter().any(|c| c.id == added.id) {
+                let card = added.clone().into_card();
                 details.insert(
-                    added.id.as_str().to_string(),
-                    default_detail(added.clone(), None, binding_views.clone()),
+                    card.id.as_str().to_string(),
+                    default_detail(card.clone(), None, binding_views.clone()),
                 );
-                library.push(added.clone());
+                library.push(card);
             }
         }
 
@@ -694,21 +770,29 @@ impl FleetRegistryActor {
         }
 
         let theme = persisted.theme.unwrap_or(ThemePreset::TokyoNight);
+        let mut nodes: Vec<TopologyNode> = library
+            .iter()
+            .map(|card| TopologyNode {
+                id: card.id.clone(),
+                display_name: card.name.clone(),
+                ordinal: card.ordinal,
+                aliases: card.aliases.clone(),
+                dual_boot_pair: details
+                    .get(card.id.as_str())
+                    .and_then(|d| d.dual_boot_pair.clone()),
+                online: card.online,
+            })
+            .collect();
+        assign_fleet_ordinals(&mut nodes);
+        for (card, node) in library.iter_mut().zip(nodes.iter()) {
+            card.ordinal = node.ordinal;
+            if let Some(detail) = details.get_mut(card.id.as_str()) {
+                detail.card.ordinal = node.ordinal;
+            }
+        }
         let roster = FleetRoster {
             generation: 1,
-            nodes: library
-                .iter()
-                .map(|card| TopologyNode {
-                    id: card.id.clone(),
-                    display_name: card.name.clone(),
-                    ordinal: extract_node_ordinal(card.id.as_str()),
-                    aliases: vec![card.id.as_str().to_string(), card.name.clone()],
-                    dual_boot_pair: details
-                        .get(card.id.as_str())
-                        .and_then(|d| d.dual_boot_pair.clone()),
-                    online: card.online,
-                })
-                .collect(),
+            nodes,
         };
 
         let initial = Arc::new(RegistrySnapshot {
@@ -830,7 +914,7 @@ impl FleetRegistryActor {
         if self
             .cmd_tx
             .send(RegistryCmd::AddDevice {
-                card,
+                card: Box::new(card),
                 secret_health,
                 reply,
             })
@@ -2953,6 +3037,7 @@ impl BrainRuntime {
 
         UiSnapshot {
             version: reg.version,
+            fleet_id: FleetId::default_fleet(),
             theme: reg.theme,
             kill_switch: self.kill_switch.snapshot(),
             secret_plane: (*secret_plane).clone(),
@@ -3013,13 +3098,22 @@ impl BrainRuntime {
                         }
                     };
                     let tier = tier_for_class(candidate.class);
+                    let card_name = if name.trim().is_empty() {
+                        candidate.suggested_name
+                    } else {
+                        name.trim().to_string()
+                    };
+                    let aliases = build_node_aliases(
+                        &spoke_id,
+                        &card_name,
+                        Some(&candidate.endpoint_hint),
+                        &[],
+                    );
                     let mut card = DeviceCardView {
                         id: spoke_id,
-                        name: if name.trim().is_empty() {
-                            candidate.suggested_name
-                        } else {
-                            name.trim().to_string()
-                        },
+                        name: card_name,
+                        ordinal: None,
+                        aliases,
                         class: candidate.class,
                         tier,
                         online: true,
@@ -3038,6 +3132,7 @@ impl BrainRuntime {
                         latency_ms: None,
                         active_orca_sessions: 0,
                         evaristo_active: false,
+                        evaristo: NodeEvaristoSummary::default(),
                     };
                     card.active_transport = transport_label(&card);
                     let health = self.secrets.snapshot().bindings.clone();
@@ -3086,7 +3181,10 @@ impl BrainRuntime {
                 self.registry.set_theme(theme).await;
                 emitted.push(UiEvent::ThemeChanged { theme });
             }
-            UiCommand::BroadcastCommand { text } => {
+            UiCommand::BroadcastCommand {
+                text,
+                target_spoke: _,
+            } => {
                 let started = std::time::Instant::now();
                 let scrubbed = self.redactor.scrub(&text);
                 let outcome_label = self
@@ -3105,12 +3203,22 @@ impl BrainRuntime {
                     emitted.push(UiEvent::TurnRecorded { turn });
                 }
             }
+            UiCommand::DispatchNodeTask {
+                spoke_id: _,
+                intent,
+                instruction: _,
+            } => {
+                if intent == FleetIntent::ScreenTriageActionable {
+                    let status = self.screen_watcher.triage_once().await;
+                    emitted.push(UiEvent::ScreenWatcherUpdated { status });
+                }
+            }
+            UiCommand::CancelNodeTask {
+                spoke_id: _,
+                task_id: _,
+            } => {}
             UiCommand::ToggleScreenWatcher { enabled } => {
                 let status = self.screen_watcher.set_enabled(enabled).await;
-                emitted.push(UiEvent::ScreenWatcherUpdated { status });
-            }
-            UiCommand::TriggerScreenTriage => {
-                let status = self.screen_watcher.triage_once().await;
                 emitted.push(UiEvent::ScreenWatcherUpdated { status });
             }
             UiCommand::PingMcu { port } => {

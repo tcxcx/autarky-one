@@ -1,5 +1,6 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
@@ -216,12 +217,13 @@ pub struct RedactedFrame {
     width: u32,
     height: u32,
     bytes: Arc<[u8]>,
+    sha256: [u8; 32],
     captured_at_ms: u64,
 }
 
 impl RedactedFrame {
-    pub const MAX_WIDTH: u32 = 640;
-    pub const MAX_HEIGHT: u32 = 360;
+    pub const MAX_WIDTH: u32 = 960;
+    pub const MAX_HEIGHT: u32 = 540;
 
     pub fn width(&self) -> u32 {
         self.width
@@ -233,6 +235,10 @@ impl RedactedFrame {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
     }
 
     pub fn captured_at_ms(&self) -> u64 {
@@ -488,10 +494,14 @@ impl SecretRedactor {
         if width > RedactedFrame::MAX_WIDTH || height > RedactedFrame::MAX_HEIGHT {
             return CaptureRedactionOutcome::RejectedOversized { width, height };
         }
+        let digest = Sha256::digest(&bytes);
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&digest);
         CaptureRedactionOutcome::Allowed(RedactedFrame {
             width,
             height,
             bytes: Arc::from(bytes),
+            sha256,
             captured_at_ms,
         })
     }
@@ -758,20 +768,36 @@ mod tests {
     fn window_capture_blocks_sensitive_apps_and_oversized_frames() {
         let redactor = SecretRedactor::with_default_blocklist();
         assert!(matches!(
-            redactor.redact_window_capture("1Password", "Vault", 640, 360, vec![1], 0),
+            redactor.redact_window_capture("1Password", "Vault", 960, 540, vec![1], 0),
             CaptureRedactionOutcome::Blocked { .. }
         ));
         assert!(matches!(
-            redactor.redact_window_capture("Safari", "Private Browsing", 640, 360, vec![1], 0),
+            redactor.redact_window_capture("Safari", "Private Browsing", 960, 540, vec![1], 0),
             CaptureRedactionOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            redactor.redact_window_capture("Ghostty", "orca", 961, 540, vec![1], 0),
+            CaptureRedactionOutcome::RejectedOversized { width: 961, height: 540 }
         ));
         assert!(matches!(
             redactor.redact_window_capture("Ghostty", "orca", 1280, 720, vec![1], 0),
             CaptureRedactionOutcome::RejectedOversized { width: 1280, height: 720 }
         ));
-        assert!(matches!(
-            redactor.redact_window_capture("Ghostty", "orca", 640, 360, vec![1, 2], 42),
-            CaptureRedactionOutcome::Allowed(frame) if frame.captured_at_ms() == 42 && frame.bytes() == [1, 2]
-        ));
+        let frame_a = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 2], 42) {
+            CaptureRedactionOutcome::Allowed(frame) => frame,
+            other => panic!("expected allowed frame, got {other:?}"),
+        };
+        let frame_b = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 2], 99) {
+            CaptureRedactionOutcome::Allowed(frame) => frame,
+            other => panic!("expected allowed frame, got {other:?}"),
+        };
+        let frame_c = match redactor.redact_window_capture("Ghostty", "orca", 960, 540, vec![1, 3], 99) {
+            CaptureRedactionOutcome::Allowed(frame) => frame,
+            other => panic!("expected allowed frame, got {other:?}"),
+        };
+        assert_eq!(frame_a.captured_at_ms(), 42);
+        assert_eq!(frame_a.bytes(), [1, 2]);
+        assert_eq!(frame_a.sha256(), frame_b.sha256());
+        assert_ne!(frame_a.sha256(), frame_c.sha256());
     }
 }

@@ -1,7 +1,8 @@
 use crate::secrecy::{OpSecretRef, SecretError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
@@ -9,6 +10,8 @@ use ts_rs::TS;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum FleetError {
+    #[error("invalid fleet id {0:?}")]
+    InvalidFleetId(String),
     #[error("invalid spoke id {0:?}")]
     InvalidSpokeId(String),
     #[error("invalid repo id {0:?}")]
@@ -27,6 +30,108 @@ pub enum FleetError {
     InvalidManifest(String),
     #[error("plaintext secret rejected in manifest key {0:?}")]
     PlaintextSecretInManifest(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FleetId(String);
+
+impl FleetId {
+    pub const DEFAULT_STR: &'static str = "default";
+
+    pub fn parse(raw: &str) -> Result<Self, FleetError> {
+        let bytes = raw.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= 32
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        if valid {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(FleetError::InvalidFleetId(raw.to_string()))
+        }
+    }
+
+    pub fn default_fleet() -> Self {
+        Self(Self::DEFAULT_STR.to_string())
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0 == Self::DEFAULT_STR
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn session_cookie_name(&self, port: u16) -> String {
+        format!("autarky_session_{}_{}", self.0, port)
+    }
+}
+
+impl Serialize for FleetId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FleetId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        FleetId::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TS for FleetId {
+    type WithoutGenerics = Self;
+    fn name() -> String {
+        "string".to_string()
+    }
+    fn inline() -> String {
+        "string".to_string()
+    }
+    fn inline_flattened() -> String {
+        "string".to_string()
+    }
+    fn decl() -> String {
+        String::new()
+    }
+    fn decl_concrete() -> String {
+        String::new()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetPaths {
+    pub fleet_id: FleetId,
+    pub state_dir: PathBuf,
+    pub lock_file: PathBuf,
+    pub identity_file: PathBuf,
+    pub allowlist_file: PathBuf,
+    pub fleet_state_file: PathBuf,
+    pub runtime_descriptor: PathBuf,
+}
+
+pub fn resolve_fleet_paths(
+    fleet: &FleetId,
+    base_state_dir: &Path,
+    override_dir: Option<PathBuf>,
+) -> FleetPaths {
+    let state_dir = match override_dir {
+        Some(dir) => dir,
+        None if fleet.is_default() => base_state_dir.to_path_buf(),
+        None => base_state_dir.join("fleets").join(fleet.as_str()),
+    };
+    FleetPaths {
+        fleet_id: fleet.clone(),
+        lock_file: state_dir.join("brain.lock"),
+        identity_file: state_dir.join("brain-identity.key"),
+        allowlist_file: state_dir.join("allowlist.json"),
+        fleet_state_file: state_dir.join("fleet-state.json"),
+        runtime_descriptor: state_dir.join("brain-runtime.json"),
+        state_dir,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -274,6 +379,7 @@ pub struct PairInviteUri {
     pub expires_at_ms: u64,
     pub tier: DeviceTier,
     pub brain_pubkey: [u8; 32],
+    pub fleet: Option<FleetId>,
 }
 
 impl PairInviteUri {
@@ -283,7 +389,7 @@ impl PairInviteUri {
             DeviceTier::TierBEdgeSbc => "tier-b",
             DeviceTier::TierCMicrocontroller => "tier-c",
         };
-        format!(
+        let mut uri = format!(
             "evaristo://pair?token={}&brain={}:{}&exp={}&tier={}&pk={}",
             self.token_id.as_str(),
             self.brain_addr.ip().ipv4(),
@@ -291,7 +397,14 @@ impl PairInviteUri {
             self.expires_at_ms,
             tier,
             encode_pubkey_hex(&self.brain_pubkey)
-        )
+        );
+        if let Some(fleet) = &self.fleet {
+            if !fleet.is_default() {
+                uri.push_str("&fleet=");
+                uri.push_str(fleet.as_str());
+            }
+        }
+        uri
     }
 
     pub fn parse(uri: &str) -> Result<Self, FleetError> {
@@ -303,6 +416,7 @@ impl PairInviteUri {
         let mut exp = None;
         let mut tier = None;
         let mut brain_pubkey = None;
+        let mut fleet = None;
 
         for pair in query.split('&') {
             let (k, v) = pair
@@ -331,6 +445,9 @@ impl PairInviteUri {
                             .map_err(|()| FleetError::InvalidPairInviteUri(uri.to_string()))?,
                     )
                 }
+                "fleet" => {
+                    fleet = Some(FleetId::parse(v)?);
+                }
                 _ => {}
             }
         }
@@ -342,6 +459,7 @@ impl PairInviteUri {
             tier: tier.unwrap_or(DeviceTier::TierACompute),
             brain_pubkey: brain_pubkey
                 .ok_or_else(|| FleetError::InvalidPairInviteUri(uri.to_string()))?,
+            fleet,
         })
     }
 }
@@ -634,6 +752,131 @@ pub struct TopologyNode {
 pub struct FleetRoster {
     pub generation: u64,
     pub nodes: Vec<TopologyNode>,
+}
+
+fn explicit_node_prefix_ordinal(spoke_id: &str) -> Option<u8> {
+    let lower = spoke_id.to_ascii_lowercase();
+    for prefix in ["node-", "nodo-", "node", "nodo"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                continue;
+            }
+            let tail = &rest[digits_len..];
+            if tail.is_empty() || tail.starts_with('-') {
+                return rest[..digits_len].parse::<u8>().ok().filter(|n| *n >= 1);
+            }
+        }
+    }
+    None
+}
+
+pub fn assign_fleet_ordinals(nodes: &mut [TopologyNode]) {
+    let id_to_idx: BTreeMap<SpokeId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.id.clone(), idx))
+        .collect();
+    let pairs: Vec<Option<usize>> = nodes
+        .iter()
+        .map(|node| {
+            node.dual_boot_pair
+                .as_ref()
+                .and_then(|pair_id| id_to_idx.get(pair_id).copied())
+        })
+        .collect();
+
+    let mut resolved: Vec<Option<u8>> = vec![None; nodes.len()];
+    let mut claimed: BTreeSet<u8> = BTreeSet::new();
+
+    for idx in 0..nodes.len() {
+        if let Some(ord) = explicit_node_prefix_ordinal(nodes[idx].id.as_str()) {
+            resolved[idx] = Some(ord);
+            claimed.insert(ord);
+        }
+    }
+    for idx in 0..nodes.len() {
+        if let (Some(ord), Some(partner)) = (resolved[idx], pairs[idx]) {
+            if resolved[partner].is_none() {
+                resolved[partner] = Some(ord);
+            }
+        }
+    }
+
+    for idx in 0..nodes.len() {
+        if resolved[idx].is_some() {
+            continue;
+        }
+        if let Some(existing) = nodes[idx].ordinal.filter(|n| *n >= 1) {
+            if !claimed.contains(&existing) {
+                resolved[idx] = Some(existing);
+                claimed.insert(existing);
+                if let Some(partner) = pairs[idx] {
+                    if resolved[partner].is_none() {
+                        resolved[partner] = Some(existing);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut next_free: u8 = 1;
+    for idx in 0..nodes.len() {
+        if resolved[idx].is_some() {
+            continue;
+        }
+        while claimed.contains(&next_free) && next_free < u8::MAX {
+            next_free += 1;
+        }
+        let assigned = next_free;
+        resolved[idx] = Some(assigned);
+        claimed.insert(assigned);
+        if let Some(partner) = pairs[idx] {
+            if resolved[partner].is_none() {
+                resolved[partner] = Some(assigned);
+            }
+        }
+    }
+
+    for (node, ord) in nodes.iter_mut().zip(resolved) {
+        node.ordinal = ord;
+    }
+}
+
+pub fn build_node_aliases(
+    id: &SpokeId,
+    display_name: &str,
+    local_host: Option<&str>,
+    extra_aliases: &[String],
+) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let candidate = raw.trim().to_ascii_lowercase();
+        if candidate.chars().count() < 2 {
+            return;
+        }
+        if seen.insert(candidate.clone()) {
+            out.push(candidate);
+        }
+    };
+
+    push(id.as_str());
+    push(display_name);
+    if let Some(host) = local_host {
+        let trimmed = host.trim();
+        push(trimmed);
+        if let Some(stripped) = trimmed
+            .strip_suffix(".local")
+            .or_else(|| trimmed.strip_suffix(".LOCAL"))
+        {
+            push(stripped);
+        }
+    }
+    for alias in extra_aliases {
+        push(alias);
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1009,11 +1252,36 @@ mod tests {
             expires_at_ms: 1_900_000_000_000,
             tier: DeviceTier::TierBEdgeSbc,
             brain_pubkey: [0xab; 32],
+            fleet: None,
         };
         let encoded = invite.format();
         assert!(encoded.contains("&pk="));
+        assert!(!encoded.contains("&fleet="));
         let decoded = PairInviteUri::parse(&encoded).expect("decoded");
         assert_eq!(decoded, invite);
+
+        let named_invite = PairInviteUri {
+            fleet: Some(FleetId::parse("lab-west").expect("fleet")),
+            ..invite.clone()
+        };
+        let named_encoded = named_invite.format();
+        assert!(named_encoded.ends_with("&fleet=lab-west"));
+        assert_eq!(
+            PairInviteUri::parse(&named_encoded).expect("decoded named"),
+            named_invite
+        );
+
+        let default_invite = PairInviteUri {
+            fleet: Some(FleetId::default_fleet()),
+            ..invite
+        };
+        assert!(!default_invite.format().contains("&fleet="));
+
+        let bad_fleet_uri = format!("{encoded}&fleet=INVALID_FLEET");
+        assert!(matches!(
+            PairInviteUri::parse(&bad_fleet_uri),
+            Err(FleetError::InvalidFleetId(_))
+        ));
 
         let missing_pk =
             "evaristo://pair?token=tok_abc123&brain=100.96.0.2:7421&exp=1900000000000&tier=tier-b";
@@ -1027,6 +1295,143 @@ mod tests {
             "z".repeat(64)
         );
         assert!(PairInviteUri::parse(&non_hex_pk).is_err());
+    }
+
+    #[test]
+    fn fleet_id_validation_and_cookie_scoping() {
+        let default_id = FleetId::default_fleet();
+        assert!(default_id.is_default());
+        assert_eq!(default_id.as_str(), "default");
+        assert_eq!(
+            default_id.session_cookie_name(7420),
+            "autarky_session_default_7420"
+        );
+
+        let lab = FleetId::parse("lab-01").expect("valid fleet id");
+        assert!(!lab.is_default());
+        assert_eq!(lab.session_cookie_name(54102), "autarky_session_lab-01_54102");
+
+        let max_len = "a".repeat(32);
+        assert!(FleetId::parse(&max_len).is_ok());
+        assert!(FleetId::parse(&"a".repeat(33)).is_err());
+        assert!(FleetId::parse("").is_err());
+        assert!(FleetId::parse("-bad").is_err());
+        assert!(FleetId::parse("Upper").is_err());
+        assert!(FleetId::parse("bad_name").is_err());
+        assert!(FleetId::parse("bad/name").is_err());
+    }
+
+    #[test]
+    fn resolve_fleet_paths_preserves_default_and_isolates_named_fleets() {
+        let base = Path::new("/tmp/autarky-state");
+        let default_paths = resolve_fleet_paths(&FleetId::default_fleet(), base, None);
+        assert_eq!(default_paths.state_dir, base);
+        assert_eq!(default_paths.lock_file, base.join("brain.lock"));
+        assert_eq!(default_paths.identity_file, base.join("brain-identity.key"));
+        assert_eq!(default_paths.allowlist_file, base.join("allowlist.json"));
+        assert_eq!(default_paths.fleet_state_file, base.join("fleet-state.json"));
+        assert_eq!(
+            default_paths.runtime_descriptor,
+            base.join("brain-runtime.json")
+        );
+
+        let lab = FleetId::parse("lab").expect("lab");
+        let lab_paths = resolve_fleet_paths(&lab, base, None);
+        assert_eq!(lab_paths.state_dir, base.join("fleets").join("lab"));
+        assert_eq!(
+            lab_paths.fleet_state_file,
+            base.join("fleets").join("lab").join("fleet-state.json")
+        );
+
+        let custom = PathBuf::from("/tmp/custom-override");
+        let override_paths = resolve_fleet_paths(&lab, base, Some(custom.clone()));
+        assert_eq!(override_paths.state_dir, custom);
+        assert_eq!(override_paths.lock_file, custom.join("brain.lock"));
+    }
+
+    #[test]
+    fn assign_fleet_ordinals_prevents_collisions_and_shares_dual_boot() {
+        let mut nodes = vec![
+            TopologyNode {
+                id: SpokeId::parse("rpi-lab-01").expect("id"),
+                display_name: "Pi Lab".to_string(),
+                ordinal: Some(1),
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+            TopologyNode {
+                id: SpokeId::parse("node1-mac").expect("id"),
+                display_name: "Node 1".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+            TopologyNode {
+                id: SpokeId::parse("node-2-hub").expect("id"),
+                display_name: "Node 2".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+            TopologyNode {
+                id: SpokeId::parse("node3-win").expect("id"),
+                display_name: "Node 3 Win".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: Some(SpokeId::parse("node3-omarchy").expect("id")),
+                online: false,
+            },
+            TopologyNode {
+                id: SpokeId::parse("node3-omarchy").expect("id"),
+                display_name: "Node 3 Omarchy".to_string(),
+                ordinal: None,
+                aliases: Vec::new(),
+                dual_boot_pair: Some(SpokeId::parse("node3-win").expect("id")),
+                online: true,
+            },
+            TopologyNode {
+                id: SpokeId::parse("edge-camera").expect("id"),
+                display_name: "Edge Camera".to_string(),
+                ordinal: Some(7),
+                aliases: Vec::new(),
+                dual_boot_pair: None,
+                online: true,
+            },
+        ];
+
+        assign_fleet_ordinals(&mut nodes);
+        let by_id: BTreeMap<&str, Option<u8>> = nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.ordinal))
+            .collect();
+        assert_eq!(by_id["node1-mac"], Some(1));
+        assert_eq!(by_id["node-2-hub"], Some(2));
+        assert_eq!(by_id["node3-win"], Some(3));
+        assert_eq!(by_id["node3-omarchy"], Some(3));
+        assert_eq!(by_id["rpi-lab-01"], Some(4));
+        assert_eq!(by_id["edge-camera"], Some(7));
+    }
+
+    #[test]
+    fn build_node_aliases_deduplicates_strips_local_and_filters_short_noise() {
+        let aliases = build_node_aliases(
+            &SpokeId::parse("node2-mac").expect("id"),
+            "Node 2 Hub",
+            Some("studio-hub.local"),
+            &[
+                "x".to_string(),
+                "  HUB  ".to_string(),
+                "studio-hub".to_string(),
+                "".to_string(),
+            ],
+        );
+        assert_eq!(
+            aliases,
+            vec!["node2-mac", "node 2 hub", "studio-hub.local", "studio-hub", "hub"]
+        );
     }
 
     #[test]

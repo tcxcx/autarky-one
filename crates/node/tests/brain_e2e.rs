@@ -1,6 +1,6 @@
 use autarky_core::{
-    AutarkyManifest, DeviceClass, DeviceTier, KillSwitchLatch, MeshBindAddr, PairInviteUri,
-    RoutePolicy, RoutePreference, SecretRedactor, SpokeId, ThemePreset, UiCommand,
+    AutarkyManifest, DeviceClass, DeviceTier, FleetIntent, KillSwitchLatch, MeshBindAddr,
+    PairInviteUri, RoutePolicy, RoutePreference, SecretRedactor, SpokeId, ThemePreset, UiCommand,
 };
 use autarky_one::actors::{BrainConfig, BrainRuntime};
 use autarky_one::web;
@@ -412,6 +412,7 @@ async fn brain_http_csrf_cookie_embed_and_ws_e2e() {
         .send(Message::Text(
             send_cmd(UiCommand::BroadcastCommand {
                 text: "status ops_secret_leak_42 on node two".to_string(),
+                target_spoke: None,
             })
             .into(),
         ))
@@ -697,6 +698,7 @@ async fn broadcast_command_executes_decision_halt_and_emits_turn_recorded() {
         .send(Message::Text(
             serde_json::to_string(&UiCommand::BroadcastCommand {
                 text: "stop everything right now".to_string(),
+                target_spoke: None,
             })
             .unwrap()
             .into(),
@@ -1781,7 +1783,11 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
 
     write
         .send(Message::Text(
-            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+            serde_json::to_string(&UiCommand::DispatchNodeTask {
+                spoke_id: None,
+                intent: FleetIntent::ScreenTriageActionable,
+                instruction: None,
+            })
                 .unwrap()
                 .into(),
         ))
@@ -1807,7 +1813,11 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
 
     write
         .send(Message::Text(
-            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+            serde_json::to_string(&UiCommand::DispatchNodeTask {
+                spoke_id: None,
+                intent: FleetIntent::ScreenTriageActionable,
+                instruction: None,
+            })
                 .unwrap()
                 .into(),
         ))
@@ -1854,7 +1864,11 @@ async fn screen_watcher_toggle_privacy_block_and_clef_triage_over_ws() {
 
     write
         .send(Message::Text(
-            serde_json::to_string(&UiCommand::TriggerScreenTriage)
+            serde_json::to_string(&UiCommand::DispatchNodeTask {
+                spoke_id: None,
+                intent: FleetIntent::ScreenTriageActionable,
+                instruction: None,
+            })
                 .unwrap()
                 .into(),
         ))
@@ -2328,6 +2342,7 @@ async fn broadcast_screen_triage_intent_runs_live_pipeline_and_clears_errors() {
     let events = runtime
         .handle_ui_command(UiCommand::BroadcastCommand {
             text: "check my screen".to_string(),
+            target_spoke: None,
         })
         .await;
     let saw_triage = events.iter().any(|ev| {

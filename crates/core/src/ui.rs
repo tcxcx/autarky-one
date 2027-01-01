@@ -1,8 +1,10 @@
+use crate::decisions::{DecisionSource, FleetIntent};
 use crate::fleet::{
-    DeviceClass, DeviceTier, KillSwitchState, RoutePolicy, SpokeId,
+    DeviceClass, DeviceTier, FleetId, KillSwitchState, RoutePolicy, SpokeId,
 };
 use crate::screen::{McuPortView, ScreenWatcherStatus};
 use crate::secrecy::ScrubbedText;
+use crate::tasks::{BatchId, NodeEvaristoSummary, NodeTaskView, TaskId};
 use crate::voice::TurnId;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -53,11 +55,13 @@ pub enum SessionStatus {
     Blocked,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCardView {
     pub id: SpokeId,
     pub name: String,
+    pub ordinal: Option<u8>,
+    pub aliases: Vec<String>,
     pub class: DeviceClass,
     pub tier: DeviceTier,
     pub online: bool,
@@ -68,6 +72,7 @@ pub struct DeviceCardView {
     pub latency_ms: Option<u16>,
     pub active_orca_sessions: u16,
     pub evaristo_active: bool,
+    pub evaristo: NodeEvaristoSummary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -88,7 +93,7 @@ pub struct SecretPlaneStatus {
     pub bindings: Vec<SecretBindingHealthView>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDetailView {
     pub card: DeviceCardView,
@@ -99,6 +104,7 @@ pub struct DeviceDetailView {
     pub capabilities: Vec<CapabilityAction>,
     pub secret_health: Vec<SecretBindingHealthView>,
     pub dual_boot_pair: Option<SpokeId>,
+    pub recent_tasks: Vec<NodeTaskView>,
     pub security_footer: String,
 }
 
@@ -155,11 +161,23 @@ pub enum UiCommand {
     },
     BroadcastCommand {
         text: String,
+        #[serde(default)]
+        target_spoke: Option<SpokeId>,
+    },
+    DispatchNodeTask {
+        #[serde(default)]
+        spoke_id: Option<SpokeId>,
+        intent: FleetIntent,
+        #[serde(default)]
+        instruction: Option<String>,
+    },
+    CancelNodeTask {
+        spoke_id: SpokeId,
+        task_id: TaskId,
     },
     ToggleScreenWatcher {
         enabled: bool,
     },
-    TriggerScreenTriage,
     PingMcu {
         port: String,
     },
@@ -208,6 +226,17 @@ pub enum UiEvent {
     McuPortsUpdated {
         ports: Vec<McuPortView>,
     },
+    FleetDispatchPlanned {
+        batch_id: BatchId,
+        source: DecisionSource,
+        target_spokes: Vec<SpokeId>,
+        focus_sheet: Option<SpokeId>,
+    },
+    NodeTaskUpdated {
+        spoke_id: SpokeId,
+        summary: Box<NodeEvaristoSummary>,
+        task: NodeTaskView,
+    },
     Error {
         message: ScrubbedText,
     },
@@ -218,6 +247,7 @@ pub enum UiEvent {
 pub struct UiSnapshot {
     #[ts(type = "number")]
     pub version: u64,
+    pub fleet_id: FleetId,
     pub theme: ThemePreset,
     pub kill_switch: KillSwitchState,
     pub secret_plane: SecretPlaneStatus,
@@ -234,6 +264,7 @@ pub struct UiSnapshot {
 mod tests {
     use super::*;
     use crate::fleet::{HaltSource, RoutePreference};
+    use crate::tasks::{NodeTaskStatus, TaskExecutionLocation, TaskOrigin};
     use crate::voice::SpokenLang;
     use std::path::Path;
 
@@ -268,24 +299,39 @@ mod tests {
         ScreenWatcherStatus::export_all_to(&out_dir).expect("ScreenWatcherStatus");
         crate::screen::McuStatusTone::export_all_to(&out_dir).expect("McuStatusTone");
         McuPortView::export_all_to(&out_dir).expect("McuPortView");
+        BatchId::export_all_to(&out_dir).expect("BatchId");
+        DecisionSource::export_all_to(&out_dir).expect("DecisionSource");
+        FleetIntent::export_all_to(&out_dir).expect("FleetIntent");
+        NodeEvaristoSummary::export_all_to(&out_dir).expect("NodeEvaristoSummary");
+        NodeTaskStatus::export_all_to(&out_dir).expect("NodeTaskStatus");
+        NodeTaskView::export_all_to(&out_dir).expect("NodeTaskView");
+        TaskExecutionLocation::export_all_to(&out_dir).expect("TaskExecutionLocation");
+        TaskId::export_all_to(&out_dir).expect("TaskId");
+        TaskOrigin::export_all_to(&out_dir).expect("TaskOrigin");
         TurnSummary::export_all_to(&out_dir).expect("TurnSummary");
         UiCommand::export_all_to(&out_dir).expect("UiCommand");
         UiEvent::export_all_to(&out_dir).expect("UiEvent");
         UiSnapshot::export_all_to(&out_dir).expect("UiSnapshot");
 
         let exports = [
+            "BatchId",
             "CapabilityAction",
+            "DecisionSource",
             "DeviceCardView",
             "DeviceClass",
             "DeviceDetailView",
             "DeviceOs",
             "DeviceTier",
             "DiscoverySource",
+            "FleetIntent",
             "HaltSource",
             "KillSwitchState",
             "McuPortView",
             "McuStatusTone",
             "NearbyCandidateView",
+            "NodeEvaristoSummary",
+            "NodeTaskStatus",
+            "NodeTaskView",
             "RoutePolicy",
             "RoutePreference",
             "ScreenAction",
@@ -297,6 +343,9 @@ mod tests {
             "SessionStatus",
             "SessionSummaryView",
             "SpokenLang",
+            "TaskExecutionLocation",
+            "TaskId",
+            "TaskOrigin",
             "ThemePreset",
             "TurnId",
             "TurnSummary",
@@ -372,9 +421,46 @@ mod tests {
         assert_eq!(toggle["type"], "toggle_screen_watcher");
         assert_eq!(toggle["enabled"], true);
 
-        let triage = serde_json::to_value(UiCommand::TriggerScreenTriage)
-            .expect("serialize TriggerScreenTriage");
-        assert_eq!(triage["type"], "trigger_screen_triage");
+        let dispatch = serde_json::to_value(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").expect("spoke")),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: Some("check terminal".to_string()),
+        })
+        .expect("serialize DispatchNodeTask");
+        assert_eq!(dispatch["type"], "dispatch_node_task");
+        assert_eq!(dispatch["spokeId"], "node2-mac");
+        assert_eq!(dispatch["intent"], "screen_triage");
+        assert_eq!(dispatch["instruction"], "check terminal");
+
+        let cancel = serde_json::to_value(UiCommand::CancelNodeTask {
+            spoke_id: SpokeId::parse("node2-mac").expect("spoke"),
+            task_id: TaskId(9),
+        })
+        .expect("serialize CancelNodeTask");
+        assert_eq!(cancel["type"], "cancel_node_task");
+        assert_eq!(cancel["spokeId"], "node2-mac");
+        assert_eq!(cancel["taskId"], 9);
+
+        let broadcast = serde_json::to_value(UiCommand::BroadcastCommand {
+            text: "run tests".to_string(),
+            target_spoke: Some(SpokeId::parse("node1-mac").expect("spoke")),
+        })
+        .expect("serialize BroadcastCommand");
+        assert_eq!(broadcast["type"], "broadcast_command");
+        assert_eq!(broadcast["targetSpoke"], "node1-mac");
+
+        let broadcast_legacy: UiCommand = serde_json::from_value(serde_json::json!({
+            "type": "broadcast_command",
+            "text": "status",
+        }))
+        .expect("deserialize legacy BroadcastCommand");
+        assert_eq!(
+            broadcast_legacy,
+            UiCommand::BroadcastCommand {
+                text: "status".to_string(),
+                target_spoke: None,
+            }
+        );
 
         let ping = serde_json::to_value(UiCommand::PingMcu {
             port: "/dev/cu.usbmodem1101".to_string(),
@@ -414,6 +500,7 @@ mod tests {
                 backend: "clef-flash".to_string(),
                 blocked_count: 3,
                 last_verdict: Some(crate::screen::ScreenTriageView {
+                    spoke_id: Some(SpokeId::parse("node1-mac").expect("spoke")),
                     actionable: false,
                     actionable_prob: 0.0,
                     recommended_action: crate::screen::ScreenAction::NoAction,
@@ -459,5 +546,49 @@ mod tests {
         assert_eq!(mcu_json["ports"][0]["lastStatus"], "pong");
         assert_eq!(mcu_json["ports"][0]["lastStatusTone"], "ok");
         assert_eq!(mcu_json["ports"][0]["lastTelemetry"], "temp=23.5C");
+
+        let planned = UiEvent::FleetDispatchPlanned {
+            batch_id: BatchId(12),
+            source: DecisionSource::QuickRuleFallback,
+            target_spokes: vec![SpokeId::parse("node1-mac").expect("spoke")],
+            focus_sheet: Some(SpokeId::parse("node1-mac").expect("spoke")),
+        };
+        let planned_json = serde_json::to_value(&planned).expect("serialize FleetDispatchPlanned");
+        assert_eq!(planned_json["type"], "fleet_dispatch_planned");
+        assert_eq!(planned_json["batchId"], 12);
+        assert_eq!(planned_json["source"], "quick_rule_fallback");
+        assert_eq!(planned_json["targetSpokes"][0], "node1-mac");
+        assert_eq!(planned_json["focusSheet"], "node1-mac");
+
+        let task_view = NodeTaskView {
+            task_id: TaskId(4),
+            batch_id: Some(BatchId(12)),
+            spoke_id: SpokeId::parse("node1-mac").expect("spoke"),
+            intent: FleetIntent::CheckTests,
+            origin: TaskOrigin::QuickBar,
+            location: TaskExecutionLocation::LocalBrain,
+            status: NodeTaskStatus::Succeeded,
+            instruction: ScrubbedText::from_static("run tests"),
+            summary: Some(ScrubbedText::from_static("all green")),
+            started_at_ms: 10,
+            updated_at_ms: 25,
+            latency_ms: Some(15),
+        };
+        let updated = UiEvent::NodeTaskUpdated {
+            spoke_id: SpokeId::parse("node1-mac").expect("spoke"),
+            summary: Box::new(NodeEvaristoSummary {
+                busy: false,
+                queued_count: 0,
+                active_task: None,
+                last_completed_task: Some(task_view.clone()),
+                last_screen_verdict: None,
+            }),
+            task: task_view,
+        };
+        let updated_json = serde_json::to_value(&updated).expect("serialize NodeTaskUpdated");
+        assert_eq!(updated_json["type"], "node_task_updated");
+        assert_eq!(updated_json["spokeId"], "node1-mac");
+        assert_eq!(updated_json["summary"]["busy"], false);
+        assert_eq!(updated_json["task"]["status"], "succeeded");
     }
 }

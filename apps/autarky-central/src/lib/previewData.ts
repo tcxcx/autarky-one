@@ -8,6 +8,7 @@ import { DEFAULT_CAPABILITIES_BY_TIER } from "./catalog";
 
 export const PREVIEW_SNAPSHOT: UiSnapshot = {
   version: 1,
+  fleetId: "default",
   theme: "tokyo_night",
   killSwitch: {
     halted: false,
@@ -62,6 +63,8 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
     {
       id: "brain-mac",
       name: "Brain M4 Pro",
+      ordinal: 1,
+      aliases: ["brain-mac", "brain m4 pro", "brain"],
       class: "mac_studio_or_book",
       tier: "tier_a_compute",
       online: true,
@@ -72,10 +75,19 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: 1,
       activeOrcaSessions: 3,
       evaristoActive: true,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
     {
       id: "studio-mac",
       name: "Studio Mac Hub",
+      ordinal: 2,
+      aliases: ["studio-mac", "studio mac hub", "hub"],
       class: "mac_studio_or_book",
       tier: "tier_a_compute",
       online: true,
@@ -86,10 +98,19 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: 4,
       activeOrcaSessions: 2,
       evaristoActive: false,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
     {
       id: "workstation-win",
       name: "Workstation Win",
+      ordinal: 3,
+      aliases: ["workstation-win", "workstation win", "windows"],
       class: "windows_pc",
       tier: "tier_a_compute",
       online: true,
@@ -100,10 +121,19 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: 1,
       activeOrcaSessions: 1,
       evaristoActive: false,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
     {
       id: "workstation-linux",
       name: "Workstation Linux",
+      ordinal: 3,
+      aliases: ["workstation-linux", "workstation linux", "omarchy"],
       class: "linux_omarchy",
       tier: "tier_a_compute",
       online: false,
@@ -114,10 +144,19 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: null,
       activeOrcaSessions: 0,
       evaristoActive: false,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
     {
       id: "rpi-lab-01",
       name: "Raspberry Pi Lab",
+      ordinal: 4,
+      aliases: ["rpi-lab-01", "raspberry pi lab", "pi"],
       class: "raspberry_pi",
       tier: "tier_b_edge_sbc",
       online: true,
@@ -128,10 +167,19 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: 6,
       activeOrcaSessions: 0,
       evaristoActive: true,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
     {
       id: "arduino-lab",
       name: "Arduino Lab Bridge",
+      ordinal: 5,
+      aliases: ["arduino-lab", "arduino lab bridge", "arduino"],
       class: "microcontroller",
       tier: "tier_c_microcontroller",
       online: true,
@@ -142,6 +190,13 @@ export const PREVIEW_SNAPSHOT: UiSnapshot = {
       latencyMs: 9,
       activeOrcaSessions: 0,
       evaristoActive: false,
+      evaristo: {
+        busy: false,
+        queuedCount: 0,
+        activeTask: null,
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
     },
   ],
   nearby: [
@@ -275,6 +330,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
     capabilities: [...DEFAULT_CAPABILITIES_BY_TIER.tier_a_compute],
     secretHealth: PREVIEW_SNAPSHOT.secretPlane.bindings.slice(0, 3),
     dualBootPair: null,
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
   "studio-mac": {
@@ -297,6 +353,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
       },
     ],
     dualBootPair: null,
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
   "workstation-win": {
@@ -319,6 +376,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
       },
     ],
     dualBootPair: "Workstation Linux (Omarchy)",
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
   "workstation-linux": {
@@ -336,6 +394,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
       },
     ],
     dualBootPair: "Workstation Win (Windows)",
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
   "rpi-lab-01": {
@@ -353,6 +412,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
       },
     ],
     dualBootPair: null,
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
   "arduino-lab": {
@@ -370,6 +430,7 @@ export const PREVIEW_DETAILS: Record<string, DeviceDetailView> = {
       },
     ],
     dualBootPair: null,
+    recentTasks: [],
     securityFooter: PREVIEW_SNAPSHOT.securityBadge,
   },
 };
@@ -400,6 +461,7 @@ export function buildFallbackDetail(
     capabilities: [...DEFAULT_CAPABILITIES_BY_TIER[card.tier]],
     secretHealth: secretPlane.bindings.slice(0, 2),
     dualBootPair: null,
+    recentTasks: [],
     securityFooter: "Secured by Cloudflare One Zero Trust & Ed25519",
   };
 }

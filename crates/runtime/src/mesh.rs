@@ -252,6 +252,7 @@ impl PairTokenLedger {
             expires_at_ms,
             tier,
             brain_pubkey,
+            fleet: None,
         }
     }
 

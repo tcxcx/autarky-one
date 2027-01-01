@@ -2,4 +2,4 @@
 import type { ScreenAction } from "./ScreenAction";
 import type { ScrubbedText } from "./ScrubbedText";
 
-export type ScreenTriageView = { actionable: boolean, actionableProb: number, recommendedAction: ScreenAction, urgencyScore: number, appName: ScrubbedText, summaryLabel: ScrubbedText, capturedAtMs: number, latencyMs: number, blockedByPrivacy: boolean, };
+export type ScreenTriageView = { spokeId: string | null, actionable: boolean, actionableProb: number, recommendedAction: ScreenAction, urgencyScore: number, appName: ScrubbedText, summaryLabel: ScrubbedText, capturedAtMs: number, latencyMs: number, blockedByPrivacy: boolean, };

@@ -1,3 +1,4 @@
+use crate::fleet::SpokeId;
 use crate::secrecy::{ScrubbedText, SecretRedactor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -179,6 +180,7 @@ impl ScreenAction {
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenTriageView {
+    pub spoke_id: Option<SpokeId>,
     pub actionable: bool,
     pub actionable_prob: f32,
     pub recommended_action: ScreenAction,
@@ -189,6 +191,13 @@ pub struct ScreenTriageView {
     pub captured_at_ms: u64,
     pub latency_ms: u32,
     pub blocked_by_privacy: bool,
+}
+
+impl ScreenTriageView {
+    pub fn with_spoke_id(mut self, spoke_id: Option<SpokeId>) -> Self {
+        self.spoke_id = spoke_id;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
@@ -403,6 +412,7 @@ pub fn parse_screen_triage_response(
     };
 
     Ok(ScreenTriageView {
+        spoke_id: None,
         actionable: actionable_prob >= 0.5,
         actionable_prob: actionable_prob as f32,
         recommended_action,
@@ -431,6 +441,7 @@ pub fn blocked_privacy_verdict(
     };
 
     ScreenTriageView {
+        spoke_id: None,
         actionable: false,
         actionable_prob: 0.0,
         recommended_action: ScreenAction::NoAction,

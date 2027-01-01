@@ -1,15 +1,20 @@
 import type {
   CapabilityAction,
+  DecisionSource,
   DeviceCardView,
   DeviceClass,
   DeviceDetailView,
   DeviceTier,
   DiscoverySource,
+  FleetIntent,
   HaltSource,
   KillSwitchState,
   McuPortView,
   McuStatusTone,
   NearbyCandidateView,
+  NodeEvaristoSummary,
+  NodeTaskStatus,
+  NodeTaskView,
   RoutePolicy,
   RoutePreference,
   ScreenAction,
@@ -19,6 +24,8 @@ import type {
   SecretPlaneStatus,
   SessionStatus,
   SessionSummaryView,
+  TaskExecutionLocation,
+  TaskOrigin,
   ThemePreset,
   TurnSummary,
   UiCommand,
@@ -161,6 +168,84 @@ const MCU_STATUS_TONE_SET = makeEnumSet<McuStatusTone>({
   bad: true,
 });
 
+const FLEET_INTENT_SET = makeEnumSet<FleetIntent>({
+  check_tests: true,
+  inspect_logs: true,
+  focus_node: true,
+  sync_git: true,
+  status_summary: true,
+  halt_automation: true,
+  screen_triage: true,
+});
+
+const DECISION_SOURCE_SET = makeEnumSet<DecisionSource>({
+  logprob_model: true,
+  direct_action: true,
+  quick_rule_fallback: true,
+});
+
+const TASK_ORIGIN_SET = makeEnumSet<TaskOrigin>({
+  voice: true,
+  quick_bar: true,
+  device_sheet: true,
+  background_watcher: true,
+});
+
+const TASK_EXECUTION_LOCATION_SET = makeEnumSet<TaskExecutionLocation>({
+  local_brain: true,
+  remote_mesh: true,
+});
+
+const NODE_TASK_STATUS_SET = makeEnumSet<NodeTaskStatus>({
+  queued: true,
+  running: true,
+  succeeded: true,
+  failed: true,
+  cancelled: true,
+  halted: true,
+});
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isNodeTaskView(value: unknown): value is NodeTaskView {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    isFiniteNumber(value.taskId) &&
+    isNullableNumber(value.batchId) &&
+    typeof value.spokeId === "string" &&
+    typeof value.intent === "string" &&
+    FLEET_INTENT_SET.has(value.intent) &&
+    typeof value.origin === "string" &&
+    TASK_ORIGIN_SET.has(value.origin) &&
+    typeof value.location === "string" &&
+    TASK_EXECUTION_LOCATION_SET.has(value.location) &&
+    typeof value.status === "string" &&
+    NODE_TASK_STATUS_SET.has(value.status) &&
+    typeof value.instruction === "string" &&
+    isNullableString(value.summary) &&
+    isFiniteNumber(value.startedAtMs) &&
+    isFiniteNumber(value.updatedAtMs) &&
+    isNullableNumber(value.latencyMs)
+  );
+}
+
+function isNodeEvaristoSummary(value: unknown): value is NodeEvaristoSummary {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    typeof value.busy === "boolean" &&
+    isFiniteNumber(value.queuedCount) &&
+    (value.activeTask === null || isNodeTaskView(value.activeTask)) &&
+    (value.lastCompletedTask === null || isNodeTaskView(value.lastCompletedTask)) &&
+    (value.lastScreenVerdict === null || isScreenTriageView(value.lastScreenVerdict))
+  );
+}
+
 function isThemePreset(value: unknown): value is ThemePreset {
   return typeof value === "string" && THEME_SET.has(value);
 }
@@ -187,6 +272,8 @@ function isDeviceCardView(value: unknown): value is DeviceCardView {
   return (
     typeof value.id === "string" &&
     typeof value.name === "string" &&
+    isNullableNumber(value.ordinal) &&
+    isStringArray(value.aliases) &&
     typeof value.class === "string" &&
     DEVICE_CLASS_SET.has(value.class) &&
     typeof value.tier === "string" &&
@@ -198,7 +285,8 @@ function isDeviceCardView(value: unknown): value is DeviceCardView {
     isRoutePolicy(value.routePolicy) &&
     isNullableNumber(value.latencyMs) &&
     isFiniteNumber(value.activeOrcaSessions) &&
-    typeof value.evaristoActive === "boolean"
+    typeof value.evaristoActive === "boolean" &&
+    isNodeEvaristoSummary(value.evaristo)
   );
 }
 
@@ -287,6 +375,7 @@ function isScreenTriageView(value: unknown): value is ScreenTriageView {
     return false;
   }
   return (
+    isNullableString(value.spokeId) &&
     typeof value.actionable === "boolean" &&
     isFiniteNumber(value.actionableProb) &&
     typeof value.recommendedAction === "string" &&
@@ -334,6 +423,7 @@ export function isSnapshot(value: unknown): value is UiSnapshot {
   }
   return (
     isFiniteNumber(value.version) &&
+    typeof value.fleetId === "string" &&
     isThemePreset(value.theme) &&
     isKillSwitchState(value.killSwitch) &&
     isSecretPlaneStatus(value.secretPlane) &&
@@ -379,6 +469,20 @@ export function isUiEvent(value: unknown): value is UiEvent {
       return isScreenWatcherStatus(value.status);
     case "mcu_ports_updated":
       return Array.isArray(value.ports) && value.ports.every(isMcuPortView);
+    case "fleet_dispatch_planned":
+      return (
+        isFiniteNumber(value.batchId) &&
+        typeof value.source === "string" &&
+        DECISION_SOURCE_SET.has(value.source) &&
+        isStringArray(value.targetSpokes) &&
+        isNullableString(value.focusSheet)
+      );
+    case "node_task_updated":
+      return (
+        typeof value.spokeId === "string" &&
+        isNodeEvaristoSummary(value.summary) &&
+        isNodeTaskView(value.task)
+      );
     case "error":
       return typeof value.message === "string";
     default:
@@ -403,6 +507,8 @@ function isDeviceDetail(value: unknown): value is DeviceDetailView {
     Array.isArray(value.secretHealth) &&
     value.secretHealth.every(isSecretBindingHealthView) &&
     isNullableString(value.dualBootPair) &&
+    Array.isArray(value.recentTasks) &&
+    value.recentTasks.every(isNodeTaskView) &&
     typeof value.securityFooter === "string"
   );
 }
@@ -485,6 +591,24 @@ export function applyUiEvent(
       return {
         ...state,
         snapshot: { ...state.snapshot, mcuPorts: event.ports },
+      };
+    case "fleet_dispatch_planned":
+      return state;
+    case "node_task_updated":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          library: state.snapshot.library.map((card) =>
+            card.id === event.spokeId
+              ? {
+                  ...card,
+                  evaristoActive: event.summary.busy,
+                  evaristo: event.summary,
+                }
+              : card,
+          ),
+        },
       };
     case "error":
       return state;
@@ -604,6 +728,8 @@ export function applyLocalCommand(
       const nextCard: DeviceCardView = {
         id: candidate.candidateId,
         name: command.name.trim() || candidate.suggestedName,
+        ordinal: null,
+        aliases: [candidate.candidateId, (command.name.trim() || candidate.suggestedName).toLowerCase()],
         class: candidate.class,
         tier: meta.tier,
         online: true,
@@ -625,6 +751,13 @@ export function applyLocalCommand(
         latencyMs: candidate.bridgeSpoke ? 9 : 4,
         activeOrcaSessions: 0,
         evaristoActive: false,
+        evaristo: {
+          busy: false,
+          queuedCount: 0,
+          activeTask: null,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
       };
       return {
         ...state,
@@ -670,7 +803,8 @@ export function applyLocalCommand(
         },
       };
     }
-    case "trigger_screen_triage":
+    case "dispatch_node_task":
+    case "cancel_node_task":
     case "ping_mcu":
     case "set_mcu_pin":
       return state;
