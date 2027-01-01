@@ -15,3 +15,9 @@ declare module "bun:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
   export function expect<T>(actual: T): Matchers<T>;
 }
+
+declare const Bun: {
+  file(path: string | URL): {
+    text(): Promise<string>;
+  };
+};

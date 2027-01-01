@@ -1,0 +1,410 @@
+import { describe, expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import type {
+  DeviceDetailView,
+  NodeTaskView,
+  PendingConsentView,
+} from "../generated";
+import { ConsentBanner, formatConsentExpiry } from "../components/ConsentBanner";
+import { DeviceCard } from "../components/DeviceCard";
+import { DeviceSheet } from "../components/DeviceSheet";
+import { SettingsDrawer } from "../components/SettingsDrawer";
+import { THEME_ORDER } from "./catalog";
+import { PREVIEW_DETAILS, PREVIEW_SNAPSHOT } from "./previewData";
+
+const FIXED_NOW_MS = 1_700_000_100_000;
+
+const SAMPLE_CONSENT: PendingConsentView = {
+  consentId: 42,
+  target: {
+    spokeId: "brain-mac",
+    displayId: 2,
+    sessionBootId: "boot-mac-p4-0001",
+  },
+  actionSummary: "Submit terminal deployment command",
+  riskReason: "Modifies remote environment variables",
+  frameSeq: 17,
+  requestedAtMs: FIXED_NOW_MS - 10_000,
+  expiresAtMs: FIXED_NOW_MS + 95_000,
+};
+
+function makeDesktopTask(
+  overrides: Partial<NodeTaskView> = {},
+): NodeTaskView {
+  return {
+    taskId: 501,
+    batchId: null,
+    spokeId: "brain-mac",
+    intent: "desktop_control",
+    origin: "device_sheet",
+    location: "local_brain",
+    status: "running",
+    instruction: "Arrange terminal windows on secondary monitor",
+    summary: "Executing step 1",
+    startedAtMs: FIXED_NOW_MS - 5000,
+    updatedAtMs: FIXED_NOW_MS - 1000,
+    latencyMs: 320,
+    targetDisplay: 2,
+    currentStep: 2,
+    pendingConsent: null,
+    recentSteps: [
+      {
+        stepIdx: 0,
+        actionSummary: "Focused Terminal window",
+        fingerprintHex: "11223344",
+        verified: true,
+        postFrameSha256Hex: "a".repeat(64),
+        executedAtMs: FIXED_NOW_MS - 4000,
+      },
+      {
+        stepIdx: 1,
+        actionSummary: "Moved window to Display #2",
+        fingerprintHex: "55667788",
+        verified: false,
+        postFrameSha256Hex: null,
+        executedAtMs: FIXED_NOW_MS - 2000,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+const noop = () => {};
+
+function renderSheet(detail: DeviceDetailView, halted = false): string {
+  return renderToStaticMarkup(
+    <DeviceSheet
+      detail={detail}
+      batchTargets={[]}
+      halted={halted}
+      nowMs={FIXED_NOW_MS}
+      onClose={noop}
+      onSwitchNode={noop}
+      onSetRoute={noop}
+      onTriggerCapability={noop}
+      onDispatchTask={noop}
+      onSubmitNodePrompt={noop}
+      onCancelTask={noop}
+      onStartDesktopTask={noop}
+      onPauseTask={noop}
+      onResumeTask={noop}
+      onSteerTask={noop}
+      onResolveConsent={noop}
+      onClearOverlays={noop}
+    />,
+  );
+}
+
+describe("ConsentBanner SSR", () => {
+  test("renders active consent target details and enabled approve button", () => {
+    const html = renderToStaticMarkup(
+      <ConsentBanner
+        spokeId="brain-mac"
+        spokeName="Brain M4 Pro"
+        taskId={501}
+        consent={SAMPLE_CONSENT}
+        halted={false}
+        nowMs={FIXED_NOW_MS}
+        onResolve={noop}
+        onInspectNode={noop}
+      />,
+    );
+    expect(html).toContain("Consent Required");
+    expect(html).toContain("brain-mac");
+    expect(html).toContain("Display #2");
+    expect(html).toContain("boot boot-mac");
+    expect(html).toContain("frame #17");
+    expect(html).toContain("Submit terminal deployment command");
+    expect(html).toContain("Modifies remote environment variables");
+    expect(html).toContain("Expires in 1m 35s");
+    expect(html).toContain("Inspect node");
+    expect(html).toMatch(/Approve<\/button>/i);
+    expect(html).toContain('aria-label="Approve consent #42 on Brain M4 Pro"');
+    expect(html).not.toContain('disabled=""');
+  });
+
+  test("marks expired consent and disables Approve while keeping Deny active", () => {
+    const expiredConsent: PendingConsentView = {
+      ...SAMPLE_CONSENT,
+      expiresAtMs: FIXED_NOW_MS - 500,
+    };
+    expect(formatConsentExpiry(expiredConsent.expiresAtMs, FIXED_NOW_MS)).toEqual({
+      expired: true,
+      label: "Expired",
+    });
+    const html = renderToStaticMarkup(
+      <ConsentBanner
+        spokeId="brain-mac"
+        spokeName="Brain M4 Pro"
+        taskId={501}
+        consent={expiredConsent}
+        halted={false}
+        nowMs={FIXED_NOW_MS}
+        onResolve={noop}
+      />,
+    );
+    expect(html).toContain('data-expired="true"');
+    expect(html).toContain("Consent Expired");
+    const approveButtonMatch = html.match(/<button[^>]*aria-label="Approve consent #42 on Brain M4 Pro"[^>]*>/);
+    expect(approveButtonMatch === null).toBe(false);
+    expect(approveButtonMatch?.[0] ?? "").toContain('disabled=""');
+    const denyButtonMatch = html.match(/<button[^>]*aria-label="Deny consent #42 on Brain M4 Pro"[^>]*>/);
+    expect(denyButtonMatch === null).toBe(false);
+    expect(denyButtonMatch?.[0] ?? "").not.toContain('disabled=""');
+  });
+
+  test("disables Approve when kill-switch is halted", () => {
+    const html = renderToStaticMarkup(
+      <ConsentBanner
+        spokeId="brain-mac"
+        spokeName="Brain M4 Pro"
+        taskId={501}
+        consent={SAMPLE_CONSENT}
+        halted
+        nowMs={FIXED_NOW_MS}
+        onResolve={noop}
+      />,
+    );
+    expect(html).toContain('data-halted="true"');
+    expect(html).toContain("Fleet Halted");
+    const approveButtonMatch = html.match(/<button[^>]*aria-label="Approve consent #42 on Brain M4 Pro"[^>]*>/);
+    expect(approveButtonMatch === null).toBe(false);
+    expect(approveButtonMatch?.[0] ?? "").toContain('disabled=""');
+    const denyButtonMatch = html.match(/<button[^>]*aria-label="Deny consent #42 on Brain M4 Pro"[^>]*>/);
+    expect(denyButtonMatch === null).toBe(false);
+    expect(denyButtonMatch?.[0] ?? "").not.toContain('disabled=""');
+  });
+});
+
+describe("DeviceSheet SSR", () => {
+  test("renders dual mixed-DPI display selector, permissions, and Clear Overlays", () => {
+    const html = renderSheet(PREVIEW_DETAILS["brain-mac"]);
+    expect(html).toContain("Display #1");
+    expect(html).toContain("Display #2");
+    expect(html).toContain("1512×982");
+    expect(html).toContain("3024×1964 px");
+    expect(html).toContain("2x");
+    expect(html).toContain("1050×1680");
+    expect(html).toContain("1x");
+    expect(html).toContain("Primary");
+    expect(html).toContain("Screen Recording");
+    expect(html).toContain("Accessibility");
+    expect(html).toContain("Post Input");
+    expect(html).toContain("Listen Input");
+    expect(html).toContain("Granted");
+    expect(html).toContain("Clear Overlays (#1)");
+    expect(html).toContain("Explicit target: brain-mac");
+  });
+
+  test("shows warning badges for UIPI restriction and secure input", () => {
+    const detail: DeviceDetailView = {
+      ...PREVIEW_DETAILS["workstation-win"],
+      permissions: {
+        ...PREVIEW_DETAILS["workstation-win"].permissions,
+        portalRemoteDesktop: "granted",
+        elevatedUipiRestricted: true,
+        secureEventInputActive: true,
+      },
+    };
+    const html = renderSheet(detail);
+    expect(html).toContain("Portal");
+    expect(html).toContain("UIPI Restricted");
+    expect(html).toContain("Secure Input Active");
+  });
+
+  test("disables Start Desktop Task when offline or missing sessionBootId", () => {
+    const offlineHtml = renderSheet(PREVIEW_DETAILS["workstation-linux"]);
+    expect(offlineHtml).toContain("Node is offline.");
+    expect(offlineHtml).toMatch(/aria-label="Desktop task instruction"[^>]*disabled=""/);
+
+    const missingBootDetail: DeviceDetailView = {
+      ...PREVIEW_DETAILS["brain-mac"],
+      sessionBootId: null,
+    };
+    const missingBootHtml = renderSheet(missingBootDetail);
+    expect(missingBootHtml).toContain("Session boot ID unavailable.");
+    expect(missingBootHtml).toMatch(/aria-label="Desktop task instruction"[^>]*disabled=""/);
+  });
+
+  test("renders Pause, Stop, Steer, and Step Timeline for running task", () => {
+    const runningTask = makeDesktopTask({ status: "running" });
+    const detail: DeviceDetailView = {
+      ...PREVIEW_DETAILS["brain-mac"],
+      card: {
+        ...PREVIEW_DETAILS["brain-mac"].card,
+        evaristoActive: true,
+        evaristo: {
+          busy: true,
+          queuedCount: 0,
+          activeTask: runningTask,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
+      },
+      recentTasks: [runningTask],
+    };
+    const html = renderSheet(detail);
+    expect(html).toContain("Pause");
+    expect(html).toContain("Stop");
+    expect(html).toContain("Steer");
+    expect(html).toContain("Step #0");
+    expect(html).toContain("Focused Terminal window");
+    expect(html).toContain("Verified");
+    expect(html).toContain("Step #1");
+    expect(html).toContain("Unverified");
+  });
+
+  test("renders Resume for paused_by_user_takeover and inline ConsentBanner for awaiting_consent", () => {
+    const takeoverTask = makeDesktopTask({ status: "paused_by_user_takeover" });
+    const takeoverDetail: DeviceDetailView = {
+      ...PREVIEW_DETAILS["brain-mac"],
+      card: {
+        ...PREVIEW_DETAILS["brain-mac"].card,
+        evaristo: {
+          busy: true,
+          queuedCount: 0,
+          activeTask: takeoverTask,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
+      },
+      recentTasks: [takeoverTask],
+    };
+    const takeoverHtml = renderSheet(takeoverDetail);
+    expect(takeoverHtml).toContain("Takeover Paused");
+    expect(takeoverHtml).toContain("Resume");
+
+    const consentTask = makeDesktopTask({
+      status: "awaiting_consent",
+      pendingConsent: SAMPLE_CONSENT,
+    });
+    const consentDetail: DeviceDetailView = {
+      ...PREVIEW_DETAILS["brain-mac"],
+      card: {
+        ...PREVIEW_DETAILS["brain-mac"].card,
+        evaristo: {
+          busy: true,
+          queuedCount: 0,
+          activeTask: consentTask,
+          lastCompletedTask: null,
+          lastScreenVerdict: null,
+        },
+      },
+      recentTasks: [consentTask],
+    };
+    const consentHtml = renderSheet(consentDetail);
+    expect(consentHtml).toContain("Awaiting Consent");
+    expect(consentHtml).toContain("Submit terminal deployment command");
+    expect(consentHtml).toContain("Modifies remote environment variables");
+  });
+});
+
+describe("DeviceCard SSR", () => {
+  test("highlights awaiting_consent and paused_by_user_takeover statuses", () => {
+    const consentCard = {
+      ...PREVIEW_SNAPSHOT.library[0],
+      evaristoActive: true,
+      evaristo: {
+        busy: true,
+        queuedCount: 0,
+        activeTask: makeDesktopTask({
+          status: "awaiting_consent",
+          pendingConsent: SAMPLE_CONSENT,
+        }),
+        lastCompletedTask: null,
+        lastScreenVerdict: null,
+      },
+    };
+    const html = renderToStaticMarkup(
+      <DeviceCard
+        card={consentCard}
+        shortcutIndex={1}
+        isBatchTarget={false}
+        viewMode="grid"
+        menuOpen={false}
+        onMenuOpenChange={noop}
+        onOpen={noop}
+        onSetLocalFirst={noop}
+        onSetCloudflareFirst={noop}
+        onCopyEndpoint={noop}
+      />,
+    );
+    expect(html).toContain('data-attention="true"');
+    expect(html).toContain("Awaiting Consent");
+  });
+});
+
+describe("SettingsDrawer SSR", () => {
+  test("renders live synced redactionRules and retentionPolicySummary", () => {
+    const rules = [
+      "com.apple.passwords",
+      "com.apple.securityagent",
+      "com.apple.localauthentication.uiagent",
+      "1password",
+    ];
+    const summary = "RAM-only Zeroizing buffers; scrubbed checkpoints only";
+    const html = renderToStaticMarkup(
+      <SettingsDrawer
+        theme="light"
+        onSelectTheme={noop}
+        mode="live"
+        secretPlane={PREVIEW_SNAPSHOT.secretPlane}
+        redactionRules={rules}
+        retentionPolicySummary={summary}
+        onClose={noop}
+      />,
+    );
+    for (const rule of rules) {
+      expect(html).toContain(rule);
+    }
+    expect(html).toContain(summary);
+    expect(html).toContain("Synced Redaction Rules (4)");
+    expect(html).not.toContain("Wallet Extensions");
+  });
+});
+
+describe("CSS theme token integrity", () => {
+  test("every var(--token) referenced in app.css is defined in :root or all 6 themes", async () => {
+    const appCss = await Bun.file(new URL("../styles/app.css", import.meta.url)).text();
+    const themesCss = await Bun.file(new URL("../styles/themes.css", import.meta.url)).text();
+
+    const extractDefs = (block: string): Set<string> => {
+      const defs = new Set<string>();
+      for (const match of block.matchAll(/(--[a-z0-9-]+)\s*:/gi)) {
+        defs.add(match[1]);
+      }
+      return defs;
+    };
+
+    const rootMatch = themesCss.match(/:root\s*\{([^}]*)\}/);
+    expect(rootMatch === null).toBe(false);
+    const rootDefs = extractDefs(rootMatch?.[1] ?? "");
+
+    const themeDefs = new Map<string, Set<string>>();
+    for (const theme of THEME_ORDER) {
+      const re = new RegExp(`\\[data-theme="${theme}"\\]\\s*\\{([^}]*)\\}`);
+      const match = themesCss.match(re);
+      expect(match === null).toBe(false);
+      themeDefs.set(theme, extractDefs(match?.[1] ?? ""));
+    }
+
+    const usedVars = new Set<string>();
+    for (const match of appCss.matchAll(/var\((--[a-z0-9-]+)/gi)) {
+      usedVars.add(match[1]);
+    }
+    expect(usedVars.size).toBeGreaterThan(10);
+
+    const missing: string[] = [];
+    for (const token of usedVars) {
+      if (rootDefs.has(token)) {
+        continue;
+      }
+      for (const theme of THEME_ORDER) {
+        if (!themeDefs.get(theme)?.has(token)) {
+          missing.push(`${theme}:${token}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+});

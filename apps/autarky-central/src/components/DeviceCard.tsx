@@ -36,14 +36,24 @@ function WorkerStatusBadge({
     const intentLabel = compact
       ? INTENT_META[activeTask.intent].shortLabel
       : INTENT_META[activeTask.intent].label;
-    const verb = activeTask.status === "queued" ? "Queued" : "Running";
+    const statusMeta = TASK_STATUS_META[activeTask.status];
     const queueSuffix = queuedCount > 0 ? ` +${queuedCount}` : "";
+    if (
+      activeTask.status === "awaiting_consent" ||
+      activeTask.status === "paused_by_user_takeover" ||
+      activeTask.status === "paused"
+    ) {
+      return (
+        <span className="badge" data-tone={statusMeta.tone}>
+          {statusMeta.label}
+          {!compact ? `: ${intentLabel}` : ""}
+          {queueSuffix}
+        </span>
+      );
+    }
     return (
-      <span
-        className="badge"
-        data-tone={activeTask.status === "queued" ? "info" : "accent"}
-      >
-        {verb}: {intentLabel}
+      <span className="badge" data-tone={statusMeta.tone}>
+        {statusMeta.label}: {intentLabel}
         {queueSuffix}
       </span>
     );
@@ -172,11 +182,16 @@ export function DeviceCard({
         card.evaristo.activeTask.instruction.trim())
     : "";
 
+  const needsAttention =
+    card.evaristo.activeTask?.status === "awaiting_consent" ||
+    card.evaristo.activeTask?.status === "paused_by_user_takeover";
+
   if (viewMode === "list") {
     return (
       <div
         className="device-row"
         data-batch-target={isBatchTarget ? "true" : undefined}
+        data-attention={needsAttention ? "true" : undefined}
         role="button"
         tabIndex={0}
         onClick={handleCardClick}
@@ -258,6 +273,7 @@ export function DeviceCard({
       className="device-card"
       data-offline={!card.online}
       data-batch-target={isBatchTarget ? "true" : undefined}
+      data-attention={needsAttention ? "true" : undefined}
       role="button"
       tabIndex={0}
       onClick={handleCardClick}

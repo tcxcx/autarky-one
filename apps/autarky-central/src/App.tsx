@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CapabilityAction,
+  ConsentDecision,
+  DesktopTarget,
   DeviceCardView,
   DeviceClass,
   DeviceDetailView,
   DeviceTier,
+  DisplayId,
   FleetIntent,
   RoutePolicy,
   TaskId,
@@ -13,6 +16,7 @@ import type {
 } from "./generated";
 import { AddDeviceModal } from "./components/AddDeviceModal";
 import { BottomDock, type ActiveTab } from "./components/BottomDock";
+import { ConsentBanner } from "./components/ConsentBanner";
 import { DeviceCard } from "./components/DeviceCard";
 import { DeviceSheet } from "./components/DeviceSheet";
 import { NearbyView } from "./components/NearbyView";
@@ -252,6 +256,39 @@ export function App() {
               };
             });
           }
+        } else if (event.type === "capabilities_updated") {
+          if (selectedDeviceIdRef.current === event.spokeId) {
+            setSelectedDetail((prev) => {
+              if (!prev || prev.card.id !== event.spokeId) {
+                return event.detail;
+              }
+              const mergedRecentTasks = mergeRecentTasks(
+                prev.recentTasks,
+                event.detail.recentTasks,
+              );
+              const keepPrevCard = isEvaristoSummaryNewer(
+                prev.card.evaristo,
+                event.detail.card.evaristo,
+              );
+              return {
+                ...event.detail,
+                card: keepPrevCard
+                  ? {
+                      ...event.detail.card,
+                      evaristoActive: prev.card.evaristoActive,
+                      evaristo: prev.card.evaristo,
+                    }
+                  : event.detail.card,
+                recentTasks: mergedRecentTasks,
+              };
+            });
+          }
+        } else if (event.type === "overlays_cleared") {
+          showToast(
+            event.displayId !== null
+              ? `Cleared overlays on ${event.spokeId} Display #${event.displayId}.`
+              : `Cleared overlays on ${event.spokeId}.`,
+          );
         } else if (event.type === "error") {
           showToast(event.message, "error");
         }
@@ -363,11 +400,35 @@ export function App() {
     if (selectedDetail.card.id !== activeDeviceCard.id) {
       return null;
     }
+    const cardTasks = [
+      activeDeviceCard.evaristo.activeTask,
+      activeDeviceCard.evaristo.lastCompletedTask,
+    ].filter((task): task is NonNullable<typeof task> => task !== null);
     return {
       ...selectedDetail,
       card: activeDeviceCard,
+      recentTasks: mergeRecentTasks(selectedDetail.recentTasks, cardTasks),
     };
   }, [activeDeviceCard, selectedDetail]);
+
+  const pendingConsents = useMemo(
+    () =>
+      client.snapshot.library
+        .map((card) => {
+          const active = card.evaristo.activeTask;
+          if (!active || active.status !== "awaiting_consent" || !active.pendingConsent) {
+            return null;
+          }
+          return {
+            spokeId: card.id,
+            spokeName: card.name,
+            taskId: active.taskId,
+            consent: active.pendingConsent,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null),
+    [client.snapshot.library],
+  );
 
   const cycleTheme = useCallback(() => {
     const idx = THEME_ORDER.indexOf(client.snapshot.theme);
@@ -486,6 +547,116 @@ export function App() {
         taskId,
       });
       showToast(`Cancel requested for task #${taskId} on ${spokeId}.`);
+    },
+    [client.mode, dispatchCommand, showToast],
+  );
+
+  const handleStartDesktopTask = useCallback(
+    (target: DesktopTarget, instruction: string) => {
+      if (client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Reset kill-switch to start desktop tasks.", "error");
+        return;
+      }
+      dispatchCommand({
+        type: "start_desktop_task",
+        target,
+        instruction,
+      });
+      showToast(
+        client.mode === "live"
+          ? `Desktop task started on ${target.spokeId} Display #${target.displayId}.`
+          : `Preview: started desktop task on ${target.spokeId} Display #${target.displayId}.`,
+      );
+    },
+    [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handlePauseTask = useCallback(
+    (spokeId: string, taskId: TaskId) => {
+      dispatchCommand({
+        type: "pause_node_task",
+        spokeId,
+        taskId,
+      });
+      showToast(`Paused task #${taskId} on ${spokeId}.`);
+    },
+    [dispatchCommand, showToast],
+  );
+
+  const handleResumeTask = useCallback(
+    (spokeId: string, taskId: TaskId) => {
+      if (client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Reset kill-switch to resume tasks.", "error");
+        return;
+      }
+      dispatchCommand({
+        type: "resume_node_task",
+        spokeId,
+        taskId,
+      });
+      showToast(`Resumed task #${taskId} on ${spokeId}.`);
+    },
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handleSteerTask = useCallback(
+    (spokeId: string, taskId: TaskId, correction: string) => {
+      if (client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Reset kill-switch to steer tasks.", "error");
+        return;
+      }
+      dispatchCommand({
+        type: "steer_node_task",
+        spokeId,
+        taskId,
+        correction,
+      });
+      showToast(`Sent steering correction to task #${taskId} on ${spokeId}.`);
+    },
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handleResolveConsent = useCallback(
+    (
+      spokeId: string,
+      taskId: TaskId,
+      consentId: number,
+      decision: ConsentDecision,
+    ) => {
+      if (decision === "approve" && client.snapshot.killSwitch.halted) {
+        showToast("Fleet is halted. Cannot approve consent while halted.", "error");
+        return;
+      }
+      dispatchCommand({
+        type: "resolve_consent",
+        spokeId,
+        taskId,
+        consentId,
+        decision,
+      });
+      showToast(
+        decision === "approve"
+          ? `Approved consent #${consentId} on ${spokeId}.`
+          : `Denied consent #${consentId} on ${spokeId}.`,
+      );
+    },
+    [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
+  );
+
+  const handleClearOverlays = useCallback(
+    (spokeId: string, displayId: DisplayId | null) => {
+      dispatchCommand({
+        type: "clear_overlays",
+        spokeId,
+        displayId,
+      });
+      if (client.mode !== "live") {
+        showToast(
+          displayId !== null
+            ? `Preview: cleared overlays on ${spokeId} Display #${displayId}.`
+            : `Preview: cleared overlays on ${spokeId}.`,
+        );
+      }
     },
     [client.mode, dispatchCommand, showToast],
   );
@@ -652,6 +823,28 @@ export function App() {
       )}
 
       <main className="main-content">
+        {pendingConsents.length > 0 && (
+          <div className="consent-strip-wrap" aria-label="Pending consent requests">
+            {pendingConsents.map((item) => (
+              <ConsentBanner
+                key={`${item.spokeId}-${item.taskId}-${item.consent.consentId}`}
+                spokeId={item.spokeId}
+                spokeName={item.spokeName}
+                taskId={item.taskId}
+                consent={item.consent}
+                halted={client.snapshot.killSwitch.halted}
+                onResolve={handleResolveConsent}
+                onInspectNode={(spokeId) => {
+                  setSettingsOpen(false);
+                  setAddDeviceOpen(false);
+                  setActiveTab("library");
+                  openDeviceById(spokeId);
+                }}
+              />
+            ))}
+          </div>
+        )}
+
         {activeTab === "library" && (
           <section aria-label="Paired fleet devices">
             <div className="section-header">
@@ -870,6 +1063,12 @@ export function App() {
           onDispatchTask={handleDispatchTask}
           onSubmitNodePrompt={handleSubmitNodePrompt}
           onCancelTask={handleCancelTask}
+          onStartDesktopTask={handleStartDesktopTask}
+          onPauseTask={handlePauseTask}
+          onResumeTask={handleResumeTask}
+          onSteerTask={handleSteerTask}
+          onResolveConsent={handleResolveConsent}
+          onClearOverlays={handleClearOverlays}
         />
       )}
 
@@ -891,6 +1090,8 @@ export function App() {
           onSelectTheme={selectTheme}
           mode={client.mode}
           secretPlane={client.snapshot.secretPlane}
+          redactionRules={client.snapshot.redactionRules}
+          retentionPolicySummary={client.snapshot.retentionPolicySummary}
           onClose={() => setSettingsOpen(false)}
         />
       )}

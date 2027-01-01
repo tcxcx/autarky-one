@@ -6,6 +6,7 @@ import type {
   FleetIntent,
   HaltSource,
   NodeTaskStatus,
+  PermissionState,
   RoutePolicy,
   ScreenAction,
   SessionStatus,
@@ -289,8 +290,8 @@ export const TASK_STATUS_META: Record<
   queued: { label: "Queued", tone: "info" },
   running: { label: "Running", tone: "accent" },
   paused: { label: "Paused", tone: "warn" },
-  paused_by_user_takeover: { label: "Takeover", tone: "warn" },
-  awaiting_consent: { label: "Consent", tone: "warn" },
+  paused_by_user_takeover: { label: "Takeover Paused", tone: "warn" },
+  awaiting_consent: { label: "Awaiting Consent", tone: "warn" },
   succeeded: { label: "Succeeded", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   cancelled: { label: "Cancelled", tone: "muted" },
@@ -377,14 +378,15 @@ export function transportTone(transport: string, online: boolean): "ok" | "info"
   return "ok";
 }
 
-export const REDACTED_APPS: readonly string[] = [
-  "1Password",
-  "Keychain Access",
-  "Bitwarden",
-  "Private Browsing",
-  "Wallet Extensions",
-  "Auth Tokens / .env",
-];
+export const PERMISSION_STATE_META: Record<
+  PermissionState,
+  { label: string; tone: "ok" | "bad" | "warn" | "muted" }
+> = {
+  granted: { label: "Granted", tone: "ok" },
+  denied: { label: "Denied", tone: "bad" },
+  not_applicable: { label: "N/A", tone: "muted" },
+  unknown: { label: "Unknown", tone: "warn" },
+};
 
 export const DEFAULT_CAPABILITIES_BY_TIER: Record<DeviceTier, readonly CapabilityAction[]> = {
   tier_a_compute: [
