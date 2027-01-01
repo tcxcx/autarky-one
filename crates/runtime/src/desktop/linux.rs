@@ -16,7 +16,6 @@ use autarky_core::desktop::{
     OverlayCommand, PermissionPosture, PermissionState, VisibleWindowInfo, WindowSystem,
 };
 use serde::Deserialize;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -49,14 +48,7 @@ fn command_exists(bin: &str) -> bool {
         let Ok(meta) = std::fs::metadata(&candidate) else {
             return false;
         };
-        #[cfg(unix)]
-        {
-            meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            meta.is_file()
-        }
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     })
 }
 
@@ -785,12 +777,8 @@ impl DesktopActuator for LinuxDesktopActuator {
             WindowSystem::WaylandHyprland => {
                 if command_exists("wtype") {
                     run_status("wtype", &["--".to_string(), text])
-                } else if command_exists("ydotool") {
-                    run_status("ydotool", &["type".to_string(), "--".to_string(), text])
                 } else {
-                    Err(ActionError::PermissionDenied {
-                        permission: "portal_remote_desktop".to_string(),
-                    })
+                    run_status("ydotool", &["type".to_string(), "--".to_string(), text])
                 }
             }
             WindowSystem::X11 => run_status(

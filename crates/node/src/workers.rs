@@ -2180,13 +2180,13 @@ async fn resolve_vlm_model(deps: &WorkerExecutionDeps) -> Result<Arc<dyn VisionT
                 .to_string()
         })?,
     };
-    let clef_resident = deps.screen_watcher.is_clef_resident().await;
-    let host_resources = probe_host_vlm_resources(clef_resident).await;
+    let mut host = probe_host_vlm_resources(false).await;
     let mut slot = deps.vlm_client_slot.lock().await;
     if let Some(cached) = slot.as_ref() {
         return Ok(Arc::clone(&cached.client));
     }
-    let placement = VlmPlacementPolicy::evaluate(cfg.residency_mode, host_resources);
+    host.clef_resident = deps.screen_watcher.is_clef_resident().await;
+    let placement = VlmPlacementPolicy::evaluate(cfg.residency_mode, host);
     match placement {
         VlmPlacementDecision::InsufficientMemory {
             required_gib,
