@@ -36,7 +36,7 @@ import type {
 import { CLASS_META, THEME_ORDER, TIER_URI_SLUG } from "./catalog";
 import { buildFallbackDetail, PREVIEW_SNAPSHOT } from "./previewData";
 
-export type ConnectionMode = "connecting" | "live" | "preview";
+export type ConnectionMode = "connecting" | "live" | "reconnecting" | "preview";
 
 export const MAX_RECENT_TURNS = 25;
 export const MAX_RECENT_NODE_TASKS = 20;
@@ -1391,7 +1391,7 @@ export async function fetchDeviceDetail(
   card: DeviceCardView,
   secretPlane: SecretPlaneStatus,
 ): Promise<DeviceDetailView> {
-  if (mode !== "live") {
+  if (mode === "preview") {
     return buildFallbackDetail(card, secretPlane);
   }
   try {
@@ -1413,7 +1413,7 @@ export async function fetchDeviceDetail(
 }
 
 export interface BrainConnectionHandle {
-  send: (command: UiCommand) => void;
+  send: (command: UiCommand) => boolean;
   close: () => void;
 }
 
@@ -1494,7 +1494,6 @@ export function connectBrainClient(callbacks: {
 
       hasBeenLive = true;
       callbacks.onLiveSnapshot(payload);
-      callbacks.onMode("live");
 
       const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = token
@@ -1529,6 +1528,7 @@ export function connectBrainClient(callbacks: {
           socket = null;
         }
         if (!closed) {
+          callbacks.onMode("reconnecting");
           scheduleReconnect();
         }
       };
@@ -1548,9 +1548,11 @@ export function connectBrainClient(callbacks: {
 
   return {
     send: (command: UiCommand) => {
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify(command));
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        return false;
       }
+      socket.send(JSON.stringify(command));
+      return true;
     },
     close: () => {
       closed = true;

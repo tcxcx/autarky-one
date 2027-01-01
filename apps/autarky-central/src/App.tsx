@@ -51,6 +51,16 @@ interface ToastState {
   tone: "info" | "error";
 }
 
+interface CommandFeedback {
+  sent?: string;
+  failed?: string;
+}
+
+const INFO_TOAST_MS = 2800;
+const ERROR_TOAST_MS = 6000;
+const HALT_CONFIRM_TIMEOUT_MS = 2000;
+const NOT_SENT_MESSAGE = "Not sent. No connection to the Brain.";
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -93,6 +103,7 @@ export function App() {
   const modeRef = useRef(client.mode);
   const secretPlaneRef = useRef(client.snapshot.secretPlane);
   const toastTimerRef = useRef<number | null>(null);
+  const haltTimerRef = useRef<number | null>(null);
 
   libraryRef.current = client.snapshot.library;
   fleetIdRef.current = client.snapshot.fleetId;
@@ -108,7 +119,7 @@ export function App() {
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
         toastTimerRef.current = null;
-      }, 2800);
+      }, tone === "error" ? ERROR_TOAST_MS : INFO_TOAST_MS);
     },
     [],
   );
@@ -310,6 +321,10 @@ export function App() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (haltTimerRef.current !== null) {
+        window.clearTimeout(haltTimerRef.current);
+        haltTimerRef.current = null;
+      }
     };
   }, [openDevice, showToast]);
 
@@ -333,29 +348,31 @@ export function App() {
   }, []);
 
   const dispatchCommand = useCallback(
-    (command: UiCommand) => {
+    (command: UiCommand, feedback: CommandFeedback = {}): boolean => {
       if (command.type === "start_pair") {
         pendingPairClassRef.current = command.class;
       }
       if (command.type === "set_theme") {
         saveStoredTheme(command.theme, fleetIdRef.current);
       }
-      if (client.mode === "live") {
-        connectionRef.current?.send(command);
-        setClient((prev) => {
-          if (command.type === "set_theme") {
-            return { ...prev, snapshot: { ...prev.snapshot, theme: command.theme } };
-          }
-          if (command.type === "set_route") {
-            return applyLocalCommand(prev, command);
-          }
-          return prev;
-        });
-      } else {
+      const isPreview = client.mode === "preview";
+      const appliesLocally =
+        isPreview || command.type === "set_theme" || command.type === "set_route";
+      const delivered =
+        isPreview || (connectionRef.current?.send(command) ?? false);
+      if (!delivered && command.type !== "set_theme") {
+        showToast(feedback.failed ?? NOT_SENT_MESSAGE, "error");
+        return false;
+      }
+      if (appliesLocally) {
         setClient((prev) => applyLocalCommand(prev, command));
       }
+      if (feedback.sent) {
+        showToast(feedback.sent);
+      }
+      return true;
     },
-    [client.mode],
+    [client.mode, showToast],
   );
 
   const visibleLibrary = useMemo(() => {
@@ -435,9 +452,11 @@ export function App() {
   const cycleTheme = useCallback(() => {
     const idx = THEME_ORDER.indexOf(client.snapshot.theme);
     const nextTheme = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
-    dispatchCommand({ type: "set_theme", theme: nextTheme });
-    showToast(`Theme: ${THEME_META[nextTheme].label}`);
-  }, [client.snapshot.theme, dispatchCommand, showToast]);
+    dispatchCommand(
+      { type: "set_theme", theme: nextTheme },
+      { sent: `Theme: ${THEME_META[nextTheme].label}` },
+    );
+  }, [client.snapshot.theme, dispatchCommand]);
 
   const selectTheme = useCallback(
     (theme: ThemePreset) => {
@@ -446,22 +465,59 @@ export function App() {
     [dispatchCommand],
   );
 
+  const triggerHalt = useCallback(() => {
+    const isPreview = client.mode === "preview";
+    const delivered = dispatchCommand(
+      { type: "trigger_kill_switch" },
+      {
+        sent: isPreview
+          ? "Preview: halted. No fleet is connected."
+          : "Halt sent. Waiting for the Brain.",
+        failed:
+          "Halt NOT sent. No connection to the Brain. The fleet may still be running.",
+      },
+    );
+    if (!delivered || isPreview) {
+      return;
+    }
+    if (haltTimerRef.current !== null) {
+      window.clearTimeout(haltTimerRef.current);
+    }
+    haltTimerRef.current = window.setTimeout(() => {
+      haltTimerRef.current = null;
+      showToast(
+        "Halt not confirmed by the Brain. The fleet may still be running.",
+        "error",
+      );
+    }, HALT_CONFIRM_TIMEOUT_MS);
+  }, [client.mode, dispatchCommand, showToast]);
+
+  useEffect(() => {
+    if (client.snapshot.killSwitch.halted && haltTimerRef.current !== null) {
+      window.clearTimeout(haltTimerRef.current);
+      haltTimerRef.current = null;
+      showToast("Halt confirmed by the Brain.");
+    }
+  }, [client.snapshot.killSwitch.halted, showToast]);
+
   const handleToggleKillSwitch = useCallback(() => {
     if (client.snapshot.killSwitch.halted) {
-      dispatchCommand({ type: "reset_kill_switch" });
-      showToast("Kill-switch reset. Fleet active.");
+      dispatchCommand({ type: "reset_kill_switch" }, { sent: "Reset requested." });
     } else {
-      dispatchCommand({ type: "trigger_kill_switch" });
-      showToast("Global kill-switch triggered (<10ms).", "error");
+      triggerHalt();
     }
-  }, [client.snapshot.killSwitch.halted, dispatchCommand, showToast]);
+  }, [client.snapshot.killSwitch.halted, dispatchCommand, triggerHalt]);
 
   const handleToggleMic = useCallback(() => {
-    dispatchCommand({ type: "toggle_mic" });
-    showToast(
-      client.listening ? "Evaristo mic muted." : "Evaristo listening (EN / ES).",
+    dispatchCommand(
+      { type: "toggle_mic" },
+      {
+        sent: client.listening
+          ? "Evaristo mic muted."
+          : "Evaristo listening (EN / ES).",
+      },
     );
-  }, [client.listening, dispatchCommand, showToast]);
+  }, [client.listening, dispatchCommand]);
 
   const handleCopy = useCallback(
     (text: string, label: string) => {
@@ -479,10 +535,11 @@ export function App() {
 
   const handleSetRoute = useCallback(
     (spokeId: string, route: RoutePolicy) => {
-      dispatchCommand({ type: "set_route", spokeId, route });
-      showToast(`Route updated for ${spokeId}.`);
+      dispatchCommand({ type: "set_route", spokeId, route }, {
+        sent: `Route updated for ${spokeId}.`,
+      });
     },
-    [dispatchCommand, showToast],
+    [dispatchCommand],
   );
 
   const batchTargetCards = useMemo(() => {
@@ -498,7 +555,7 @@ export function App() {
         showToast("Fleet is halted. Reset kill-switch to run tasks.", "error");
         return;
       }
-      if (client.mode !== "live") {
+      if (client.mode === "preview") {
         showToast(
           `Preview mode. Connect to a live Brain to run ${INTENT_META[intent].label} on ${spokeId}.`,
         );
@@ -509,30 +566,32 @@ export function App() {
         spokeId,
         intent,
         instruction,
+      }, {
+        sent: `${INTENT_META[intent].label} queued on ${spokeId}.`,
       });
-      showToast(`${INTENT_META[intent].label} queued on ${spokeId}.`);
     },
     [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
 
   const handleSubmitNodePrompt = useCallback(
-    (spokeId: string, text: string) => {
+    (spokeId: string, text: string): boolean => {
       if (client.snapshot.killSwitch.halted) {
         showToast("Fleet is halted. Reset kill-switch to send tasks.", "error");
-        return;
+        return false;
       }
-      if (client.mode !== "live") {
+      if (client.mode === "preview") {
         showToast(
           `Preview mode. Connect to a live Brain to dispatch directly to ${spokeId}.`,
         );
-        return;
+        return false;
       }
-      dispatchCommand({
+      return dispatchCommand({
         type: "broadcast_command",
         text,
         targetSpoke: spokeId,
+      }, {
+        sent: `Task sent to ${spokeId}.`,
       });
-      showToast(`Task sent to ${spokeId}.`);
     },
     [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
@@ -543,28 +602,28 @@ export function App() {
         type: "cancel_node_task",
         spokeId,
         taskId,
+      }, {
+        sent: `Cancel requested for task #${taskId} on ${spokeId}.`,
       });
-      showToast(`Cancel requested for task #${taskId} on ${spokeId}.`);
     },
-    [dispatchCommand, showToast],
+    [dispatchCommand],
   );
 
   const handleStartDesktopTask = useCallback(
-    (target: DesktopTarget, instruction: string) => {
+    (target: DesktopTarget, instruction: string): boolean => {
       if (client.snapshot.killSwitch.halted) {
         showToast("Fleet is halted. Reset kill-switch to start desktop tasks.", "error");
-        return;
+        return false;
       }
-      dispatchCommand({
+      return dispatchCommand({
         type: "start_desktop_task",
         target,
         instruction,
+      }, {
+        sent: client.mode === "preview"
+          ? `Preview: started desktop task on ${target.spokeId} Display #${target.displayId}.`
+          : `Desktop task started on ${target.spokeId} Display #${target.displayId}.`,
       });
-      showToast(
-        client.mode === "live"
-          ? `Desktop task started on ${target.spokeId} Display #${target.displayId}.`
-          : `Preview: started desktop task on ${target.spokeId} Display #${target.displayId}.`,
-      );
     },
     [client.mode, client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
@@ -575,10 +634,11 @@ export function App() {
         type: "pause_node_task",
         spokeId,
         taskId,
+      }, {
+        sent: `Paused task #${taskId} on ${spokeId}.`,
       });
-      showToast(`Paused task #${taskId} on ${spokeId}.`);
     },
-    [dispatchCommand, showToast],
+    [dispatchCommand],
   );
 
   const handleResumeTask = useCallback(
@@ -591,25 +651,27 @@ export function App() {
         type: "resume_node_task",
         spokeId,
         taskId,
+      }, {
+        sent: `Resumed task #${taskId} on ${spokeId}.`,
       });
-      showToast(`Resumed task #${taskId} on ${spokeId}.`);
     },
     [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
 
   const handleSteerTask = useCallback(
-    (spokeId: string, taskId: TaskId, correction: string) => {
+    (spokeId: string, taskId: TaskId, correction: string): boolean => {
       if (client.snapshot.killSwitch.halted) {
         showToast("Fleet is halted. Reset kill-switch to steer tasks.", "error");
-        return;
+        return false;
       }
-      dispatchCommand({
+      return dispatchCommand({
         type: "steer_node_task",
         spokeId,
         taskId,
         correction,
+      }, {
+        sent: `Sent steering correction to task #${taskId} on ${spokeId}.`,
       });
-      showToast(`Sent steering correction to task #${taskId} on ${spokeId}.`);
     },
     [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
@@ -631,12 +693,11 @@ export function App() {
         taskId,
         consentId,
         decision,
-      });
-      showToast(
-        decision === "approve"
+      }, {
+        sent: decision === "approve"
           ? `Approved consent #${consentId} on ${spokeId}.`
           : `Denied consent #${consentId} on ${spokeId}.`,
-      );
+      });
     },
     [client.snapshot.killSwitch.halted, dispatchCommand, showToast],
   );
@@ -648,7 +709,7 @@ export function App() {
         spokeId,
         displayId,
       });
-      if (client.mode !== "live") {
+      if (client.mode === "preview") {
         showToast(
           displayId !== null
             ? `Preview: cleared overlays on ${spokeId} Display #${displayId}.`
@@ -723,8 +784,7 @@ export function App() {
           !client.snapshot.killSwitch.halted
         ) {
           event.preventDefault();
-          dispatchCommand({ type: "trigger_kill_switch" });
-          showToast("Global kill-switch triggered (Esc).", "error");
+          triggerHalt();
         }
         return;
       }
@@ -769,13 +829,12 @@ export function App() {
     client.snapshot.killSwitch.halted,
     closeDevice,
     cycleTheme,
-    dispatchCommand,
     openCardMenuId,
     openDevice,
     searchOpen,
     selectedDeviceId,
     settingsOpen,
-    showToast,
+    triggerHalt,
     visibleLibrary,
   ]);
 
@@ -794,22 +853,20 @@ export function App() {
         onOpenAddDevice={() => setAddDeviceOpen(true)}
         onToggleMic={handleToggleMic}
         onToggleKillSwitch={handleToggleKillSwitch}
-        onBroadcast={(text) => {
-          dispatchCommand({ type: "broadcast_command", text, targetSpoke: null });
-          showToast(
-            client.mode === "live"
-              ? `Dispatching: ${text}`
-              : `Preview mode. Recorded turn: ${text}`,
-          );
-        }}
+        onBroadcast={(text) =>
+          dispatchCommand({ type: "broadcast_command", text, targetSpoke: null }, {
+            sent: client.mode === "preview"
+              ? `Preview mode. Recorded turn: ${text}`
+              : `Dispatching: ${text}`,
+          })
+        }
       />
 
       {toast && (
         <div
           className="toast-bar carbon"
           data-tone={toast.tone}
-          role="status"
-          aria-live="polite"
+          role={toast.tone === "error" ? "alert" : "status"}
         >
           {toast.message}
         </div>
@@ -960,26 +1017,29 @@ export function App() {
             mcuPorts={client.snapshot.mcuPorts}
             halted={client.snapshot.killSwitch.halted}
             onPair={(candidateId, name) => {
-              dispatchCommand({ type: "pair_nearby", candidateId, name });
-              showToast(`Paired ${name} into Library.`);
+              dispatchCommand({ type: "pair_nearby", candidateId, name }, {
+                sent: `Paired ${name} into Library.`,
+              });
             }}
             onPingMcu={(port) => {
-              if (client.mode !== "live") {
+              if (client.mode === "preview") {
                 showToast(`Preview mode. Connect to a live Brain to ping ${port}.`);
                 return;
               }
-              dispatchCommand({ type: "ping_mcu", port });
-              showToast(`Requested ping on ${port}.`);
+              dispatchCommand({ type: "ping_mcu", port }, {
+                sent: `Requested ping on ${port}.`,
+              });
             }}
             onSetMcuPin={(port, pin, high) => {
-              if (client.mode !== "live") {
+              if (client.mode === "preview") {
                 showToast(
                   `Preview mode. Connect to a live Brain to set GPIO ${pin} ${high ? "high" : "low"} on ${port}.`,
                 );
                 return;
               }
-              dispatchCommand({ type: "set_mcu_pin", port, pin, high });
-              showToast(`Requested GPIO ${pin} ${high ? "high" : "low"} on ${port}.`);
+              dispatchCommand({ type: "set_mcu_pin", port, pin, high }, {
+                sent: `Requested GPIO ${pin} ${high ? "high" : "low"} on ${port}.`,
+              });
             }}
           />
         )}
@@ -1008,15 +1068,14 @@ export function App() {
                 );
                 return;
               }
-              dispatchCommand({ type: "toggle_screen_watcher", enabled });
-              showToast(
-                enabled
+              dispatchCommand({ type: "toggle_screen_watcher", enabled }, {
+                sent: enabled
                   ? "Clef-Flash screen watcher active."
                   : "Clef-Flash screen watcher paused.",
-              );
+              });
             }}
             onTriggerScreenTriage={() => {
-              if (client.mode !== "live") {
+              if (client.mode === "preview") {
                 showToast("Preview mode. Connect to a live Brain to run screen triage.");
                 return;
               }
@@ -1025,8 +1084,9 @@ export function App() {
                 spokeId: null,
                 intent: "screen_triage",
                 instruction: null,
+              }, {
+                sent: "Clef-Flash screen triage requested.",
               });
-              showToast("Clef-Flash screen triage requested.");
             }}
           />
         )}
@@ -1066,8 +1126,9 @@ export function App() {
         <AddDeviceModal
           invite={client.pairInvite}
           onMintInvite={(deviceClass) => {
-            dispatchCommand({ type: "start_pair", class: deviceClass });
-            showToast("Single-use pairing invite minted.");
+            dispatchCommand({ type: "start_pair", class: deviceClass }, {
+              sent: "Single-use pairing invite minted.",
+            });
           }}
           onCopy={handleCopy}
           onClose={() => setAddDeviceOpen(false)}

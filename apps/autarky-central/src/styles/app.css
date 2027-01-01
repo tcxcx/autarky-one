@@ -352,6 +352,17 @@ summary:focus-visible,
   z-index: 40;
 }
 
+.connection-banner {
+  background: var(--status-warn);
+  color: var(--color-ink-black);
+  padding: 10px var(--gutter);
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 15px;
+  font-weight: var(--font-weight-light);
+}
+
 .emergency-banner {
   background: var(--status-bad);
   color: var(--text-inverse);
