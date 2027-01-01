@@ -27,6 +27,7 @@ import {
   createInitialClientState,
   fetchDeviceDetail,
   loadStoredTheme,
+  mergeRecentTasks,
   saveStoredTheme,
   themeStorageKeyForFleet,
   type BrainConnectionHandle,
@@ -39,8 +40,6 @@ import {
   TIER_META,
   TIER_ORDER,
 } from "./lib/catalog";
-
-const MAX_RECENT_NODE_TASKS = 20;
 
 interface ToastState {
   message: string;
@@ -145,7 +144,28 @@ export function App() {
           detailRequestSeqRef.current === reqSeq &&
           selectedDeviceIdRef.current === detail.card.id
         ) {
-          setSelectedDetail(detail);
+          setSelectedDetail((prev) => {
+            if (!prev || prev.card.id !== detail.card.id) {
+              return detail;
+            }
+            const mergedRecentTasks = mergeRecentTasks(
+              prev.recentTasks,
+              detail.recentTasks,
+            );
+            const newestExistingCard =
+              prev.card.evaristo.activeTask?.updatedAtMs ??
+              prev.card.evaristo.lastCompletedTask?.updatedAtMs ??
+              -1;
+            const newestDetailCard =
+              detail.card.evaristo.activeTask?.updatedAtMs ??
+              detail.card.evaristo.lastCompletedTask?.updatedAtMs ??
+              -1;
+            return {
+              ...detail,
+              card: newestExistingCard > newestDetailCard ? prev.card : detail.card,
+              recentTasks: mergedRecentTasks,
+            };
+          });
         }
       });
     },
@@ -206,12 +226,9 @@ export function App() {
               if (!prev || prev.card.id !== event.spokeId) {
                 return prev;
               }
-              const nextRecentTasks = [
+              const nextRecentTasks = mergeRecentTasks(prev.recentTasks, [
                 event.task,
-                ...prev.recentTasks.filter(
-                  (task) => task.taskId !== event.task.taskId,
-                ),
-              ].slice(0, MAX_RECENT_NODE_TASKS);
+              ]);
               return {
                 ...prev,
                 card: {

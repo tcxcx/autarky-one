@@ -1201,9 +1201,7 @@ async fn mesh_dispatch_runs_parallel_across_spokes_cancels_and_fails_on_disconne
             .dispatch_task(
                 &spoke_b_disc,
                 TaskId(303),
-                RemoteTaskRequest::CaptureScreenForTriage {
-                    state_prefix: "test".to_string(),
-                },
+                RemoteTaskRequest::CaptureScreenForTriage,
                 None,
                 Duration::from_secs(10),
             )

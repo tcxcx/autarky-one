@@ -3205,3 +3205,379 @@ async fn persisted_dynamic_ordinal_survives_brain_restart() {
     rt2.shutdown().await;
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn brain_blocks_localized_bundle_id_remote_frame_before_clef_inference() {
+    use autarky_core::CaptureRedactionOutcome;
+    use autarky_runtime::mesh::RemoteTaskOutcome;
+
+    let clef_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clef_hits_route = Arc::clone(&clef_hits);
+    let clef_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock clef");
+    let clef_addr = clef_listener.local_addr().expect("mock clef addr");
+    let clef_app = Router::new().route(
+        "/v1/systemone",
+        post(move || {
+            let hits = Arc::clone(&clef_hits_route);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Json(serde_json::json!({
+                    "model": "clef-flash-mock",
+                    "answers": {},
+                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                }))
+            }
+        }),
+    );
+    let clef_task = tokio::spawn(async move {
+        let _ = axum::serve(clef_listener, clef_app).await;
+    });
+
+    let base = temp_test_dir("brain-localized-bundle-block");
+    let _ = std::fs::remove_dir_all(&base);
+    let identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        brain_pubkey: identity.public_key_bytes(),
+        kill_switch: Some(kill_switch),
+        pair_ledger: Some(ledger.clone()),
+        mesh_handle: Some(mesh_handle.clone()),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(base.join("allowlist.json")),
+        clef_endpoint: Some(format!("http://{clef_addr}")),
+        ..BrainConfig::default()
+    });
+
+    let invite = ledger.mint(
+        MeshBindAddr::parse("100.96.0.2:7421").expect("mesh bind addr"),
+        identity.public_key_bytes(),
+        DeviceTier::TierACompute,
+        Duration::from_secs(60),
+        autarky_one::actors::now_epoch_ms(),
+    );
+    let spoke_identity = PeerIdentity::generate();
+    let (mut client, _) = MeshClient::pair_with_invite_at(
+        &invite,
+        &spoke_identity,
+        SpokeId::parse("node2-mac").unwrap(),
+        mesh_addr,
+    )
+    .await
+    .expect("pair raw spoke");
+    wait_for_peers_connected(&mesh_handle, &["node2-mac"]).await;
+
+    let jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03, 0x01, 0x11,
+        0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+    ];
+    let frame = match SecretRedactor::with_default_blocklist().redact_window_capture(
+        "Terminal",
+        "term",
+        960,
+        540,
+        jpeg,
+        1_700_000_000_000,
+    ) {
+        CaptureRedactionOutcome::Allowed(frame) => frame,
+        _ => panic!("expected allowed dummy frame for sha256"),
+    };
+    let frame_bytes = frame.bytes().to_vec();
+    let frame_sha = frame.sha256();
+
+    let spoke_task = tokio::spawn(async move {
+        let frame = tokio::time::timeout(Duration::from_secs(3), client.recv_frame())
+            .await
+            .expect("recv dispatch timeout")
+            .expect("recv dispatch");
+        if let MeshClientFrame::TaskDispatch { task_id, .. } = frame {
+            client
+                .send_task_result(
+                    task_id,
+                    RemoteTaskOutcome::ScreenCaptured {
+                        app_name: "Acceso a Llaveros".to_string(),
+                        bundle_id: Some("com.apple.keychainaccess".to_string()),
+                        window_title: "Contrasenas".to_string(),
+                        width: 960,
+                        height: 540,
+                        jpeg_bytes: frame_bytes,
+                        frame_sha256: frame_sha,
+                        captured_at_ms: 1_700_000_000_000,
+                    },
+                )
+                .await
+                .expect("send spoofed captured frame");
+        } else {
+            panic!("expected TaskDispatch");
+        }
+    });
+
+    let mut events_rx = runtime.subscribe_events();
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: None,
+        })
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_blocked = false;
+    while !saw_blocked && Instant::now() < deadline {
+        if let Ok(Ok(autarky_core::UiEvent::NodeTaskUpdated { spoke_id, summary, task })) =
+            tokio::time::timeout(Duration::from_secs(2), events_rx.recv()).await
+        {
+            if spoke_id.as_str() == "node2-mac"
+                && task.status == autarky_core::NodeTaskStatus::Succeeded
+            {
+                let verdict = summary.last_screen_verdict.as_ref().expect("blocked verdict");
+                assert!(verdict.blocked_by_privacy);
+                assert_eq!(task.summary.as_ref().map(|s| s.as_str()), Some("screen_triage:blocked_by_privacy"));
+                saw_blocked = true;
+            }
+        }
+    }
+    assert!(saw_blocked, "brain must block localized keychain bundle_id");
+    assert_eq!(
+        clef_hits.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "pixels for localized blocked bundle_id must never reach Clef-Flash"
+    );
+
+    spoke_task.await.expect("spoke task join");
+    runtime.shutdown().await;
+    clef_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn cancel_and_halt_preempt_inflight_brain_clef_triage() {
+    use autarky_core::CaptureRedactionOutcome;
+    use autarky_runtime::mesh::RemoteTaskOutcome;
+
+    let clef_entered = Arc::new(tokio::sync::Notify::new());
+    let clef_entered_route = Arc::clone(&clef_entered);
+    let clef_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind slow mock clef");
+    let clef_addr = clef_listener.local_addr().expect("slow mock clef addr");
+    let clef_app = Router::new().route(
+        "/v1/systemone",
+        post(move || {
+            let entered = Arc::clone(&clef_entered_route);
+            async move {
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Json(serde_json::json!({
+                    "model": "clef-flash-mock",
+                    "answers": {},
+                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                }))
+            }
+        }),
+    );
+    let clef_task = tokio::spawn(async move {
+        let _ = axum::serve(clef_listener, clef_app).await;
+    });
+
+    let base = temp_test_dir("brain-clef-preempt");
+    let _ = std::fs::remove_dir_all(&base);
+    let identity = PeerIdentity::generate();
+    let allowlist = PeerAllowlist::new();
+    let ledger = PairTokenLedger::new();
+    let kill_switch = KillSwitchLatch::new();
+    let server = MeshServer::bind_loopback_for_tests(
+        identity.clone(),
+        allowlist.clone(),
+        ledger.clone(),
+        kill_switch.clone(),
+        DeviceTier::TierACompute,
+    )
+    .await
+    .expect("bind mesh");
+    let mesh_addr = server.local_addr().expect("mesh addr");
+    let mesh_handle = Arc::new(server.spawn().expect("spawn mesh"));
+
+    let runtime = BrainRuntime::spawn(BrainConfig {
+        manifest: Some(load_fixture_manifest()),
+        state_dir: Some(base.clone()),
+        local_spoke_id: SpokeId::parse("node1-mac").unwrap(),
+        brain_pubkey: identity.public_key_bytes(),
+        kill_switch: Some(kill_switch.clone()),
+        pair_ledger: Some(ledger.clone()),
+        mesh_handle: Some(mesh_handle.clone()),
+        allowlist: Some(allowlist),
+        allowlist_path: Some(base.join("allowlist.json")),
+        clef_endpoint: Some(format!("http://{clef_addr}")),
+        ..BrainConfig::default()
+    });
+
+    let invite = ledger.mint(
+        MeshBindAddr::parse("100.96.0.2:7421").expect("mesh bind addr"),
+        identity.public_key_bytes(),
+        DeviceTier::TierACompute,
+        Duration::from_secs(60),
+        autarky_one::actors::now_epoch_ms(),
+    );
+    let spoke_identity = PeerIdentity::generate();
+    let (mut client, _) = MeshClient::pair_with_invite_at(
+        &invite,
+        &spoke_identity,
+        SpokeId::parse("node2-mac").unwrap(),
+        mesh_addr,
+    )
+    .await
+    .expect("pair raw spoke");
+    wait_for_peers_connected(&mesh_handle, &["node2-mac"]).await;
+
+    let jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03, 0x01, 0x11,
+        0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+    ];
+    let frame = match SecretRedactor::with_default_blocklist().redact_window_capture(
+        "Terminal",
+        "term",
+        960,
+        540,
+        jpeg,
+        1_700_000_000_000,
+    ) {
+        CaptureRedactionOutcome::Allowed(frame) => frame,
+        _ => panic!("expected allowed dummy frame"),
+    };
+    let frame_bytes = frame.bytes().to_vec();
+    let frame_sha = frame.sha256();
+
+    let spoke_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let task_id = loop {
+                match tokio::time::timeout(Duration::from_secs(3), client.recv_frame())
+                    .await
+                    .expect("recv frame timeout")
+                    .expect("recv frame")
+                {
+                    MeshClientFrame::TaskDispatch { task_id, .. } => break task_id,
+                    MeshClientFrame::TaskCancel { .. } | MeshClientFrame::HaltImmediate { .. } => {
+                        continue
+                    }
+                    _ => continue,
+                }
+            };
+            client
+                .send_task_result(
+                    task_id,
+                    RemoteTaskOutcome::ScreenCaptured {
+                        app_name: "Terminal".to_string(),
+                        bundle_id: Some("com.apple.Terminal".to_string()),
+                        window_title: "build".to_string(),
+                        width: 960,
+                        height: 540,
+                        jpeg_bytes: frame_bytes.clone(),
+                        frame_sha256: frame_sha,
+                        captured_at_ms: 1_700_000_000_000,
+                    },
+                )
+                .await
+                .expect("send allowed frame");
+        }
+    });
+
+    let mut events_rx = runtime.subscribe_events();
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), clef_entered.notified())
+        .await
+        .expect("brain must enter Clef HTTP call");
+
+    let cancel_started = Instant::now();
+    let task_id = runtime
+        .device_detail("node2-mac")
+        .expect("detail")
+        .card
+        .evaristo
+        .active_task
+        .expect("active task")
+        .task_id;
+    let _ = runtime
+        .handle_ui_command(UiCommand::CancelNodeTask {
+            spoke_id: SpokeId::parse("node2-mac").unwrap(),
+            task_id,
+        })
+        .await;
+
+    let mut saw_cancelled = false;
+    while !saw_cancelled && cancel_started.elapsed() < Duration::from_secs(2) {
+        if let Ok(Ok(autarky_core::UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id.as_str() == "node2-mac"
+                && task.task_id == task_id
+                && task.status == autarky_core::NodeTaskStatus::Cancelled
+            {
+                saw_cancelled = true;
+            }
+        }
+    }
+    assert!(saw_cancelled, "cancel must preempt inflight Clef triage promptly");
+    assert!(cancel_started.elapsed() < Duration::from_secs(2));
+
+    let _ = runtime
+        .handle_ui_command(UiCommand::DispatchNodeTask {
+            spoke_id: Some(SpokeId::parse("node2-mac").unwrap()),
+            intent: FleetIntent::ScreenTriageActionable,
+            instruction: None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), clef_entered.notified())
+        .await
+        .expect("brain must enter second Clef HTTP call");
+
+    let halt_started = Instant::now();
+    let _ = runtime
+        .handle_ui_command(UiCommand::TriggerKillSwitch)
+        .await;
+
+    let mut saw_halted = false;
+    while !saw_halted && halt_started.elapsed() < Duration::from_secs(2) {
+        if let Ok(Ok(autarky_core::UiEvent::NodeTaskUpdated { spoke_id, task, .. })) =
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv()).await
+        {
+            if spoke_id.as_str() == "node2-mac"
+                && task.task_id != task_id
+                && task.status == autarky_core::NodeTaskStatus::Halted
+            {
+                saw_halted = true;
+            }
+        }
+    }
+    assert!(saw_halted, "halt must preempt inflight Clef triage promptly");
+    assert!(halt_started.elapsed() < Duration::from_secs(2));
+
+    spoke_task.await.expect("spoke task join");
+    runtime.shutdown().await;
+    clef_task.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}

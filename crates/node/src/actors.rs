@@ -1368,16 +1368,14 @@ pub fn detect_spoken_lang(text: &str) -> SpokenLang {
 }
 
 fn short_confirmation_for_outcome(outcome_label: &str, lang: SpokenLang) -> String {
-    if let Some(spoke) = outcome_label.strip_prefix("focus_node:") {
-        if spoke != "unresolved" {
-            return match lang {
-                SpokenLang::En => format!("Focused {spoke}."),
-                SpokenLang::Es => format!("Enfocado {spoke}."),
-            };
-        }
-        return match lang {
-            SpokenLang::En => "Which node should I focus?".to_string(),
-            SpokenLang::Es => "Que nodo debo enfocar?".to_string(),
+    if let Some(raw_count) = outcome_label.strip_prefix("dispatched:") {
+        return match (raw_count.parse::<usize>(), lang) {
+            (Ok(1), SpokenLang::En) => "Task dispatched.".to_string(),
+            (Ok(1), SpokenLang::Es) => "Tarea enviada.".to_string(),
+            (Ok(n), SpokenLang::En) => format!("Dispatched {n} tasks."),
+            (Ok(n), SpokenLang::Es) => format!("Enviadas {n} tareas."),
+            (Err(_), SpokenLang::En) => "Task dispatched.".to_string(),
+            (Err(_), SpokenLang::Es) => "Tarea enviada.".to_string(),
         };
     }
     if outcome_label.starts_with("clarify:") {
@@ -1386,43 +1384,15 @@ fn short_confirmation_for_outcome(outcome_label: &str, lang: SpokenLang) -> Stri
             SpokenLang::Es => "A que nodo te refieres?".to_string(),
         };
     }
-    if outcome_label == "screen_triage:blocked_by_privacy" {
-        return match lang {
-            SpokenLang::En => "Screen blocked by privacy guard.".to_string(),
-            SpokenLang::Es => "Pantalla bloqueada por privacidad.".to_string(),
-        };
-    }
-    if outcome_label == "screen_triage:clear" {
-        return match lang {
-            SpokenLang::En => "Screen looks clear.".to_string(),
-            SpokenLang::Es => "La pantalla se ve despejada.".to_string(),
-        };
-    }
-    if outcome_label.starts_with("screen_triage:error") {
-        return match lang {
-            SpokenLang::En => "Screen triage failed.".to_string(),
-            SpokenLang::Es => "El triaje de pantalla fallo.".to_string(),
-        };
-    }
-    if outcome_label.starts_with("screen_triage:") {
-        return match lang {
-            SpokenLang::En => "Screen needs attention.".to_string(),
-            SpokenLang::Es => "La pantalla requiere atencion.".to_string(),
-        };
-    }
     match (outcome_label, lang) {
-        ("halt_automation", SpokenLang::En) => "Halt active.".to_string(),
-        ("halt_automation", SpokenLang::Es) => "Paro activo.".to_string(),
+        ("halted" | "halt_automation", SpokenLang::En) => "Halt active.".to_string(),
+        ("halted" | "halt_automation", SpokenLang::Es) => "Paro activo.".to_string(),
         ("abstain", SpokenLang::En) => "Could you repeat that?".to_string(),
         ("abstain", SpokenLang::Es) => "Puedes repetir eso?".to_string(),
         ("decision_unavailable", SpokenLang::En) => "Decision engine unavailable.".to_string(),
         ("decision_unavailable", SpokenLang::Es) => "Motor de decisiones no disponible.".to_string(),
         ("broadcast_queued", SpokenLang::En) => "Command received.".to_string(),
         ("broadcast_queued", SpokenLang::Es) => "Comando recibido.".to_string(),
-        ("sync_git:not_implemented", SpokenLang::En) => "Git sync is not available yet.".to_string(),
-        ("sync_git:not_implemented", SpokenLang::Es) => {
-            "La sincronizacion git aun no esta disponible.".to_string()
-        }
         (_, SpokenLang::En) => "Done.".to_string(),
         (_, SpokenLang::Es) => "Listo.".to_string(),
     }
@@ -2071,18 +2041,18 @@ impl SecretPlaneActor {
                 let mut last = initial;
                 let mut ticker = tokio::time::interval(refresh_interval);
                 loop {
-                    ticker.tick().await;
-                    if current_vault.is_none() {
-                        if let Some(rx) = lazy_vault_rx.as_mut() {
-                            match rx.try_recv() {
-                                Ok(loaded) => {
-                                    current_vault = loaded;
-                                    lazy_vault_rx = None;
-                                }
-                                Err(oneshot::error::TryRecvError::Closed) => {
-                                    lazy_vault_rx = None;
-                                }
-                                Err(oneshot::error::TryRecvError::Empty) => {}
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        res = async {
+                            match &mut lazy_vault_rx {
+                                Some(rx) => rx.await,
+                                None => std::future::pending().await,
+                            }
+                        }, if lazy_vault_rx.is_some() => {
+                            lazy_vault_rx = None;
+                            match res {
+                                Ok(Some(loaded)) => current_vault = Some(loaded),
+                                Ok(None) | Err(_) => continue,
                             }
                         }
                     }
@@ -3809,5 +3779,120 @@ mod tests {
         assert!(shutdown_res.is_ok(), "shutdown must not stall behind slow triage");
         let triage_res = tokio::time::timeout(Duration::from_secs(2), triage_task).await;
         assert!(triage_res.is_ok(), "inflight triage must cancel on shutdown");
+    }
+
+    #[test]
+    fn short_confirmation_matches_fleet_dispatcher_outcomes() {
+        assert_eq!(
+            short_confirmation_for_outcome("dispatched:1", SpokenLang::En),
+            "Task dispatched."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("dispatched:1", SpokenLang::Es),
+            "Tarea enviada."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("dispatched:3", SpokenLang::En),
+            "Dispatched 3 tasks."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("dispatched:3", SpokenLang::Es),
+            "Enviadas 3 tareas."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("halted", SpokenLang::En),
+            "Halt active."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("halted", SpokenLang::Es),
+            "Paro activo."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("halt_automation", SpokenLang::En),
+            "Halt active."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("halt_automation", SpokenLang::Es),
+            "Paro activo."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("clarify:[\"node1\",\"node2\"]", SpokenLang::En),
+            "Which node did you mean?"
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("clarify:[\"node1\",\"node2\"]", SpokenLang::Es),
+            "A que nodo te refieres?"
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("abstain", SpokenLang::En),
+            "Could you repeat that?"
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("abstain", SpokenLang::Es),
+            "Puedes repetir eso?"
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("decision_unavailable", SpokenLang::En),
+            "Decision engine unavailable."
+        );
+        assert_eq!(
+            short_confirmation_for_outcome("decision_unavailable", SpokenLang::Es),
+            "Motor de decisiones no disponible."
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_plane_wakes_immediately_when_lazy_vault_resolves() {
+        use autarky_runtime::secrets::{
+            HealthCheckFuture, ResolveFuture, SecretResolverBackend,
+        };
+
+        struct HealthyBackend;
+        impl SecretResolverBackend for HealthyBackend {
+            fn backend_label(&self) -> &'static str {
+                "test-healthy"
+            }
+            fn resolve_all<'a>(&'a self, _refs: &'a [OpSecretRef]) -> ResolveFuture<'a> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn health_check(&self) -> HealthCheckFuture<'_> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let (events_tx, mut events_rx) = broadcast::channel(8);
+        let secret_plane = SecretPlaneActor::spawn_with_lazy_vault(
+            "Autarky".to_string(),
+            vec![OpSecretRef::parse("op://Autarky/Test/token").unwrap()],
+            None,
+            Some(rx),
+            Some(events_tx),
+            true,
+            Duration::from_secs(60),
+        );
+        let vault = Arc::new(
+            SecretVault::open_with_backend(
+                "Autarky",
+                SecretRedactor::with_default_blocklist(),
+                Arc::new(HealthyBackend),
+            )
+            .expect("open test vault"),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(Some(vault));
+
+        let woke = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(UiEvent::SecretPlaneUpdated { secret_plane }) = events_rx.recv().await {
+                    if secret_plane.bindings.iter().all(|b| b.healthy) {
+                        return true;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(woke.is_ok(), "lazy vault must refresh immediately instead of waiting 60s");
+        assert!(secret_plane.snapshot().bindings.iter().all(|b| b.healthy));
     }
 }

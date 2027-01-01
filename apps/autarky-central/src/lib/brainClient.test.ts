@@ -19,7 +19,9 @@ import {
   isSnapshot,
   isUiEvent,
   loadStoredTheme,
+  MAX_RECENT_NODE_TASKS,
   MAX_RECENT_TURNS,
+  mergeRecentTasks,
   saveStoredTheme,
   themeStorageKeyForFleet,
   type ConnectionMode,
@@ -809,5 +811,52 @@ describe("connectBrainClient reconnect behavior", () => {
         writable: true,
       });
     }
+  });
+});
+
+describe("mergeRecentTasks", () => {
+  const makeTask = (
+    taskId: number,
+    updatedAtMs: number,
+    status: NodeTaskView["status"],
+  ): NodeTaskView => ({
+    taskId,
+    batchId: null,
+    spokeId: "node2-mac",
+    intent: "check_tests",
+    origin: "device_sheet",
+    location: "remote_mesh",
+    status,
+    instruction: "run tests",
+    summary: null,
+    startedAtMs: 1000,
+    updatedAtMs,
+    latencyMs: null,
+  });
+
+  test("preserves newer live WS tasks when stale HTTP detail resolves", () => {
+    const existing = [
+      makeTask(2, 2000, "running"),
+      makeTask(1, 1800, "succeeded"),
+    ];
+    const incoming = [
+      makeTask(1, 1200, "running"),
+      makeTask(3, 1500, "succeeded"),
+    ];
+    const merged = mergeRecentTasks(existing, incoming);
+    expect(merged.map((t) => [t.taskId, t.updatedAtMs, t.status])).toEqual([
+      [2, 2000, "running"],
+      [1, 1800, "succeeded"],
+      [3, 1500, "succeeded"],
+    ]);
+  });
+
+  test("caps merged list at MAX_RECENT_NODE_TASKS newest entries", () => {
+    const incoming = Array.from({ length: MAX_RECENT_NODE_TASKS + 5 }, (_, i) =>
+      makeTask(i + 1, 1000 + i, "succeeded"),
+    );
+    const merged = mergeRecentTasks([], incoming);
+    expect(merged).toHaveLength(MAX_RECENT_NODE_TASKS);
+    expect(merged[0]?.taskId).toBe(MAX_RECENT_NODE_TASKS + 5);
   });
 });

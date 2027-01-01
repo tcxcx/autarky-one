@@ -1073,7 +1073,7 @@ fn classify_clause_quick_rule(
     None
 }
 
-pub fn select_sheet_focus(clauses: &[ClauseDecision], _all_targets: &[SpokeId]) -> Option<SpokeId> {
+pub fn select_sheet_focus(clauses: &[ClauseDecision]) -> Option<SpokeId> {
     if clauses.iter().any(|c| {
         matches!(
             c,
@@ -1153,7 +1153,7 @@ pub fn quick_rule_decide(plan: &UtterancePlan) -> FleetDecisionBatch {
         }
     }
 
-    let focus_sheet = select_sheet_focus(&clauses, &plan.all_targets);
+    let focus_sheet = select_sheet_focus(&clauses);
     FleetDecisionBatch {
         source: DecisionSource::QuickRuleFallback,
         canonical_text: plan.canonical_text.clone(),

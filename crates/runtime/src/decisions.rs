@@ -1080,7 +1080,7 @@ impl DecisionEngine {
             });
         }
 
-        let focus_sheet = select_sheet_focus(&clauses, &plan.all_targets);
+        let focus_sheet = select_sheet_focus(&clauses);
         Ok(FleetDecisionBatch {
             source: DecisionSource::LogprobModel,
             canonical_text: plan.canonical_text,

@@ -158,11 +158,9 @@ fn default_spoke_id(pubkey: &[u8; 32]) -> SpokeId {
 }
 
 fn prepare_spoke_join(
-    invite: &PairInviteUri,
     spoke_id_override: Option<String>,
     state_dir: &Path,
 ) -> Result<(PeerIdentity, SpokeId)> {
-    let _ = invite;
     let identity_path = state_dir.join(SPOKE_IDENTITY_FILE);
     let identity = PeerIdentity::load_or_generate(&identity_path)
         .with_context(|| format!("load or generate {}", identity_path.display()))?;
@@ -228,7 +226,7 @@ pub async fn run_spoke_join(
         .or_else(|| invite.fleet.clone())
         .unwrap_or_else(FleetId::default_fleet);
     let dir = crate::resolve_fleet_state_dir(&fleet_id, state_dir);
-    let (identity, spoke_id) = prepare_spoke_join(&invite, spoke_id, &dir)?;
+    let (identity, spoke_id) = prepare_spoke_join(spoke_id, &dir)?;
     let (client, brain_pubkey) = MeshClient::pair_with_invite(&invite, &identity, spoke_id)
         .await
         .context("pair with brain over mesh")?;
@@ -303,7 +301,7 @@ where
 {
     let invite = PairInviteUri::parse(uri).context("parse pair invite URI")?;
     let fleet_id = invite.fleet.clone().unwrap_or_else(FleetId::default_fleet);
-    let (identity, spoke_id) = prepare_spoke_join(&invite, spoke_id, &state_dir)?;
+    let (identity, spoke_id) = prepare_spoke_join(spoke_id, &state_dir)?;
     let (client, brain_pubkey) =
         MeshClient::pair_with_invite_at(&invite, &identity, spoke_id, options.connect_override)
             .await
@@ -461,7 +459,7 @@ async fn execute_spoke_task(
                 }
             }
         }
-        RemoteTaskRequest::CaptureScreenForTriage { state_prefix: _ } => {
+        RemoteTaskRequest::CaptureScreenForTriage => {
             #[cfg(feature = "spoke")]
             {
                 let inspector: Arc<dyn WindowInspector> = hooks

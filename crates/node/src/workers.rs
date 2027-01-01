@@ -1,14 +1,14 @@
 use crate::actors::{now_epoch_ms, FleetRegistryActor, ScreenWatcherActor};
 use autarky_core::{
-    blocked_privacy_verdict, plan_utterance, quick_rule_decide, BatchId, CaptureRedactionOutcome,
-    ClauseDecision, DecisionSource, FleetDecisionBatch, FleetId, FleetIntent, HaltSource,
-    KillSwitchLatch, NodeEvaristoSummary, NodeTaskSpec, NodeTaskStatus, NodeTaskView,
-    ScreenTriageView, ScrubbedText, SecretRedactor, SpokeId, TaskExecutionLocation, TaskId,
-    TaskOrigin, UiEvent,
+    blocked_privacy_verdict, plan_utterance, quick_rule_decide, BatchId, BlockedAppSet,
+    CaptureRedactionOutcome, ClauseDecision, DecisionSource, FleetDecisionBatch, FleetId,
+    FleetIntent, HaltSource, KillSwitchLatch, NodeEvaristoSummary, NodeTaskSpec, NodeTaskStatus,
+    NodeTaskView, ScreenTriageView, ScrubbedText, SecretRedactor, SpokeId, TaskExecutionLocation,
+    TaskId, TaskOrigin, UiEvent,
 };
 use autarky_runtime::decisions::DecisionEngine;
 use autarky_runtime::mesh::{
-    MeshError, MeshServerHandle, RemoteTaskOutcome, RemoteTaskProgress, RemoteTaskRequest,
+    MeshError, MeshServerHandle, RemoteTaskOutcome, RemoteTaskRequest,
 };
 use autarky_runtime::orca::{AgentProvider, OrcaProvider};
 use std::collections::{BTreeMap, VecDeque};
@@ -65,16 +65,19 @@ pub struct NodeWorkerPool {
     workers: Arc<RwLock<BTreeMap<SpokeId, NodeWorkerHandle>>>,
     next_task_id: Arc<AtomicU64>,
     halt_tx: watch::Sender<u64>,
+    shutdown_tx: watch::Sender<bool>,
     deps: Arc<WorkerExecutionDeps>,
 }
 
 impl NodeWorkerPool {
     pub(crate) fn new(deps: Arc<WorkerExecutionDeps>) -> Self {
         let (halt_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             workers: Arc::new(RwLock::new(BTreeMap::new())),
             next_task_id: Arc::new(AtomicU64::new(1)),
             halt_tx,
+            shutdown_tx,
             deps,
         }
     }
@@ -100,6 +103,7 @@ impl NodeWorkerPool {
             spoke_id.clone(),
             Arc::clone(&self.deps),
             self.halt_tx.subscribe(),
+            self.shutdown_tx.subscribe(),
         );
         guard.insert(spoke_id, handle.clone());
         handle
@@ -281,6 +285,7 @@ impl NodeWorkerPool {
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         let handles: Vec<NodeWorkerHandle> = self
             .workers
             .read()
@@ -317,6 +322,7 @@ fn spawn_node_worker(
     spoke_id: SpokeId,
     deps: Arc<WorkerExecutionDeps>,
     mut halt_rx: watch::Receiver<u64>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> NodeWorkerHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::channel(WORKER_MAILBOX_CAPACITY);
     let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(NodeWorkerSnapshot::default()));
@@ -336,7 +342,18 @@ fn spawn_node_worker(
             events_tx: &deps.events_tx,
             spoke_id: &worker_spoke,
         };
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let cmd = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut shutdown_rx) => break,
+                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
             let WorkerRunJob {
                 spec,
                 mut view,
@@ -347,6 +364,17 @@ fn spawn_node_worker(
             };
 
             let started = Instant::now();
+            if *shutdown_rx.borrow() {
+                finish_task(
+                    &emit_target,
+                    &mut view,
+                    NodeTaskStatus::Cancelled,
+                    Some(deps.redactor.scrub("worker shutting down")),
+                    None,
+                    started,
+                );
+                break;
+            }
             if deps.kill_switch.is_halted() {
                 finish_task(
                     &emit_target,
@@ -435,58 +463,64 @@ fn update_snapshot_and_emit(
     updated_task: &NodeTaskView,
     verdict: Option<ScreenTriageView>,
 ) {
-    let mut next_snapshot = (**snapshot_tx.borrow()).clone();
-    if let Some(pos) = next_snapshot
-        .recent_tasks
-        .iter()
-        .position(|t| t.task_id == updated_task.task_id)
-    {
-        next_snapshot.recent_tasks.remove(pos);
-    }
-    next_snapshot.recent_tasks.push_front(updated_task.clone());
-    while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
-        next_snapshot.recent_tasks.pop_back();
-    }
+    let mut emitted_summary = None;
+    snapshot_tx.send_modify(|arc| {
+        let next_snapshot = Arc::make_mut(arc);
+        if let Some(pos) = next_snapshot
+            .recent_tasks
+            .iter()
+            .position(|t| t.task_id == updated_task.task_id)
+        {
+            next_snapshot.recent_tasks.remove(pos);
+        }
+        next_snapshot.recent_tasks.push_front(updated_task.clone());
+        while next_snapshot.recent_tasks.len() > MAX_RECENT_NODE_TASKS {
+            next_snapshot.recent_tasks.pop_back();
+        }
 
-    let queued_count = next_snapshot
-        .recent_tasks
-        .iter()
-        .filter(|t| t.status == NodeTaskStatus::Queued)
-        .count();
-    let active_task = next_snapshot
-        .recent_tasks
-        .iter()
-        .find(|t| t.status == NodeTaskStatus::Running)
-        .cloned()
-        .or_else(|| {
-            next_snapshot
-                .recent_tasks
-                .iter()
-                .find(|t| t.status == NodeTaskStatus::Queued)
-                .cloned()
-        });
-    let last_completed_task = next_snapshot
-        .recent_tasks
-        .iter()
-        .find(|t| t.status.is_terminal())
-        .cloned();
-    let last_screen_verdict = verdict.or_else(|| next_snapshot.summary.last_screen_verdict.clone());
+        let queued_count = next_snapshot
+            .recent_tasks
+            .iter()
+            .filter(|t| t.status == NodeTaskStatus::Queued)
+            .count();
+        let active_task = next_snapshot
+            .recent_tasks
+            .iter()
+            .find(|t| t.status == NodeTaskStatus::Running)
+            .cloned()
+            .or_else(|| {
+                next_snapshot
+                    .recent_tasks
+                    .iter()
+                    .find(|t| t.status == NodeTaskStatus::Queued)
+                    .cloned()
+            });
+        let last_completed_task = next_snapshot
+            .recent_tasks
+            .iter()
+            .find(|t| t.status.is_terminal())
+            .cloned();
+        let last_screen_verdict =
+            verdict.or_else(|| next_snapshot.summary.last_screen_verdict.clone());
 
-    let summary = NodeEvaristoSummary {
-        busy: active_task.is_some(),
-        queued_count: u16::try_from(queued_count).unwrap_or(u16::MAX),
-        active_task,
-        last_completed_task,
-        last_screen_verdict,
-    };
-    next_snapshot.summary = summary.clone();
-    let _ = snapshot_tx.send(Arc::new(next_snapshot));
-
-    let _ = events_tx.send(UiEvent::NodeTaskUpdated {
-        spoke_id: spoke_id.clone(),
-        summary: Box::new(summary),
-        task: updated_task.clone(),
+        let summary = NodeEvaristoSummary {
+            busy: active_task.is_some(),
+            queued_count: u16::try_from(queued_count).unwrap_or(u16::MAX),
+            active_task,
+            last_completed_task,
+            last_screen_verdict,
+        };
+        next_snapshot.summary = summary.clone();
+        emitted_summary = Some(summary);
     });
+
+    if let Some(summary) = emitted_summary {
+        let _ = events_tx.send(UiEvent::NodeTaskUpdated {
+            spoke_id: spoke_id.clone(),
+            summary: Box::new(summary),
+            task: updated_task.clone(),
+        });
+    }
 }
 
 async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
@@ -664,9 +698,7 @@ async fn execute_remote_task(
         spec.spoke_id.as_str()
     );
     let request = match spec.intent {
-        FleetIntent::ScreenTriageActionable => RemoteTaskRequest::CaptureScreenForTriage {
-            state_prefix: state_prefix.clone(),
-        },
+        FleetIntent::ScreenTriageActionable => RemoteTaskRequest::CaptureScreenForTriage,
         FleetIntent::HaltAutomation => {
             return (
                 NodeTaskStatus::Halted,
@@ -680,16 +712,11 @@ async fn execute_remote_task(
         },
     };
 
-    let (progress_tx, mut progress_rx) = mpsc::channel::<RemoteTaskProgress>(8);
-    let drain_handle = tokio::spawn(async move {
-        while progress_rx.recv().await.is_some() {}
-    });
-
     let dispatch_fut = mesh.dispatch_task(
         &spec.spoke_id,
         spec.task_id,
         request,
-        Some(progress_tx),
+        None,
         deps.remote_task_timeout,
     );
 
@@ -697,7 +724,6 @@ async fn execute_remote_task(
         res = dispatch_fut => res,
         _ = wait_for_cancel(cancel_rx) => {
             let _ = mesh.cancel_task(&spec.spoke_id, spec.task_id, "cancelled");
-            drain_handle.abort();
             return (
                 NodeTaskStatus::Cancelled,
                 Some(deps.redactor.scrub("cancelled")),
@@ -706,7 +732,6 @@ async fn execute_remote_task(
         }
         _ = wait_for_halt(halt_rx, &deps.kill_switch) => {
             let _ = mesh.cancel_task(&spec.spoke_id, spec.task_id, "halted");
-            drain_handle.abort();
             return (
                 NodeTaskStatus::Halted,
                 Some(deps.redactor.scrub("halted by kill switch")),
@@ -714,7 +739,6 @@ async fn execute_remote_task(
             );
         }
     };
-    drain_handle.abort();
 
     match outcome {
         Ok(RemoteTaskOutcome::Summary { text, .. }) => (
@@ -762,22 +786,19 @@ async fn execute_remote_task(
         }
         Ok(RemoteTaskOutcome::ScreenCaptured {
             app_name,
-            bundle_id: _,
+            bundle_id,
             window_title,
             width,
             height,
             jpeg_bytes,
             frame_sha256: _,
             captured_at_ms,
-        }) => match deps.redactor.redact_window_capture(
-            &app_name,
-            &window_title,
-            width,
-            height,
-            jpeg_bytes,
-            captured_at_ms,
-        ) {
-            CaptureRedactionOutcome::Blocked { .. } => {
+        }) => {
+            if BlockedAppSet::security_defaults().matches_window_with_bundle(
+                &app_name,
+                bundle_id.as_deref(),
+                &window_title,
+            ) {
                 let verdict = blocked_privacy_verdict(&app_name, captured_at_ms, &deps.redactor)
                     .with_spoke_id(Some(spec.spoke_id.clone()));
                 let status = deps
@@ -785,55 +806,94 @@ async fn execute_remote_task(
                     .record_remote_privacy_block(verdict.clone())
                     .await;
                 let _ = deps.events_tx.send(UiEvent::ScreenWatcherUpdated { status });
-                (
+                return (
                     NodeTaskStatus::Succeeded,
                     Some(deps.redactor.scrub("screen_triage:blocked_by_privacy")),
                     Some(verdict),
-                )
+                );
             }
-            CaptureRedactionOutcome::RejectedOversized { width, height } => (
-                NodeTaskStatus::Failed,
-                Some(
-                    deps.redactor
-                        .scrub(&format!("remote frame {width}x{height} exceeds limit")),
-                ),
-                None,
-            ),
-            CaptureRedactionOutcome::Allowed(frame) => {
-                let status = deps
-                    .screen_watcher
-                    .triage_remote_frame(&spec.spoke_id, &app_name, frame, &state_prefix)
-                    .await;
-                let verdict = status.last_verdict.clone();
-                let _ = deps
-                    .events_tx
-                    .send(UiEvent::ScreenWatcherUpdated { status: status.clone() });
-                if let Some(err) = status.last_error {
-                    (NodeTaskStatus::Failed, Some(err), verdict)
-                } else if let Some(ref v) = verdict {
-                    let label = if v.actionable {
-                        format!(
-                            "screen_triage:{}:{}",
-                            v.recommended_action.as_str(),
-                            v.urgency_score
-                        )
-                    } else {
-                        "screen_triage:clear".to_string()
-                    };
+            match deps.redactor.redact_window_capture(
+                &app_name,
+                &window_title,
+                width,
+                height,
+                jpeg_bytes,
+                captured_at_ms,
+            ) {
+                CaptureRedactionOutcome::Blocked { .. } => {
+                    let verdict = blocked_privacy_verdict(&app_name, captured_at_ms, &deps.redactor)
+                        .with_spoke_id(Some(spec.spoke_id.clone()));
+                    let status = deps
+                        .screen_watcher
+                        .record_remote_privacy_block(verdict.clone())
+                        .await;
+                    let _ = deps.events_tx.send(UiEvent::ScreenWatcherUpdated { status });
                     (
                         NodeTaskStatus::Succeeded,
-                        Some(deps.redactor.scrub(&label)),
-                        verdict,
-                    )
-                } else {
-                    (
-                        NodeTaskStatus::Succeeded,
-                        Some(deps.redactor.scrub("screen_triage:no_verdict")),
-                        None,
+                        Some(deps.redactor.scrub("screen_triage:blocked_by_privacy")),
+                        Some(verdict),
                     )
                 }
+                CaptureRedactionOutcome::RejectedOversized { width, height } => (
+                    NodeTaskStatus::Failed,
+                    Some(
+                        deps.redactor
+                            .scrub(&format!("remote frame {width}x{height} exceeds limit")),
+                    ),
+                    None,
+                ),
+                CaptureRedactionOutcome::Allowed(frame) => {
+                    let triage_fut = deps
+                        .screen_watcher
+                        .triage_remote_frame(&spec.spoke_id, &app_name, frame, &state_prefix);
+                    let status = tokio::select! {
+                        status = triage_fut => status,
+                        _ = wait_for_cancel(cancel_rx) => {
+                            return (
+                                NodeTaskStatus::Cancelled,
+                                Some(deps.redactor.scrub("cancelled")),
+                                None,
+                            );
+                        }
+                        _ = wait_for_halt(halt_rx, &deps.kill_switch) => {
+                            return (
+                                NodeTaskStatus::Halted,
+                                Some(deps.redactor.scrub("halted by kill switch")),
+                                None,
+                            );
+                        }
+                    };
+                    let verdict = status.last_verdict.clone();
+                    let _ = deps
+                        .events_tx
+                        .send(UiEvent::ScreenWatcherUpdated { status: status.clone() });
+                    if let Some(err) = status.last_error {
+                        (NodeTaskStatus::Failed, Some(err), verdict)
+                    } else if let Some(ref v) = verdict {
+                        let label = if v.actionable {
+                            format!(
+                                "screen_triage:{}:{}",
+                                v.recommended_action.as_str(),
+                                v.urgency_score
+                            )
+                        } else {
+                            "screen_triage:clear".to_string()
+                        };
+                        (
+                            NodeTaskStatus::Succeeded,
+                            Some(deps.redactor.scrub(&label)),
+                            verdict,
+                        )
+                    } else {
+                        (
+                            NodeTaskStatus::Succeeded,
+                            Some(deps.redactor.scrub("screen_triage:no_verdict")),
+                            None,
+                        )
+                    }
+                }
             }
-        },
+        }
         Err(MeshError::PeerDisconnected(_)) => (
             NodeTaskStatus::Failed,
             Some(deps.redactor.scrub("spoke offline")),

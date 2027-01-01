@@ -38,6 +38,27 @@ import { buildFallbackDetail, PREVIEW_SNAPSHOT } from "./previewData";
 export type ConnectionMode = "connecting" | "live" | "preview";
 
 export const MAX_RECENT_TURNS = 25;
+export const MAX_RECENT_NODE_TASKS = 20;
+
+export function mergeRecentTasks(
+  existing: readonly NodeTaskView[],
+  incoming: readonly NodeTaskView[],
+  maxCount: number = MAX_RECENT_NODE_TASKS,
+): NodeTaskView[] {
+  const byId = new Map<number, NodeTaskView>();
+  for (const task of incoming) {
+    byId.set(task.taskId, task);
+  }
+  for (const task of existing) {
+    const current = byId.get(task.taskId);
+    if (!current || task.updatedAtMs >= current.updatedAtMs) {
+      byId.set(task.taskId, task);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.taskId - a.taskId)
+    .slice(0, maxCount);
+}
 const PREVIEW_BRAIN_MESH_ADDR = "100.96.0.2:7421";
 const PREVIEW_BRAIN_PUBKEY_HEX = "0123456789abcdef".repeat(4);
 const PREVIEW_INVITE_TTL_MS = 10 * 60 * 1000;

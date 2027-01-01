@@ -356,9 +356,7 @@ pub enum RemoteTaskRequest {
         intent: FleetIntent,
         instruction: String,
     },
-    CaptureScreenForTriage {
-        state_prefix: String,
-    },
+    CaptureScreenForTriage,
     #[cfg(feature = "mcu")]
     McuCommand {
         port: SerialPortPath,
@@ -452,9 +450,7 @@ enum WireTaskRequest {
         intent: FleetIntent,
         instruction: String,
     },
-    CaptureScreenForTriage {
-        state_prefix: String,
-    },
+    CaptureScreenForTriage,
     #[cfg(feature = "mcu")]
     McuCommand {
         port: SerialPortPath,
@@ -511,9 +507,7 @@ impl From<RemoteTaskRequest> for WireTaskRequest {
                 intent,
                 instruction,
             },
-            RemoteTaskRequest::CaptureScreenForTriage { state_prefix } => {
-                Self::CaptureScreenForTriage { state_prefix }
-            }
+            RemoteTaskRequest::CaptureScreenForTriage => Self::CaptureScreenForTriage,
             #[cfg(feature = "mcu")]
             RemoteTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
         }
@@ -530,9 +524,7 @@ impl From<WireTaskRequest> for RemoteTaskRequest {
                 intent,
                 instruction,
             },
-            WireTaskRequest::CaptureScreenForTriage { state_prefix } => {
-                Self::CaptureScreenForTriage { state_prefix }
-            }
+            WireTaskRequest::CaptureScreenForTriage => Self::CaptureScreenForTriage,
             #[cfg(feature = "mcu")]
             WireTaskRequest::McuCommand { port, command } => Self::McuCommand { port, command },
         }
